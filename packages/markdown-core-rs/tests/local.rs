@@ -1892,3 +1892,40 @@ fn table_column_readers_and_ffi() {
         ffi::markdown_core_session_close(c_sess);
     }
 }
+
+#[test]
+fn veiled_reference_probes_rebind_on_def_flips_before_unveil() {
+    let profile = DialectProfile::core();
+    let mut doc = String::new();
+    for idx in 0..400usize {
+        if idx > 0 {
+            doc.push(' ');
+        }
+        doc.push_str("[w][undef]");
+    }
+    doc.push_str(" `end`\n\nafter\n");
+
+    let mut session = Session::open(&doc, profile.clone()).expect("session");
+    // 1. Insert opening backtick at BOF, lazily veiling 400 `[w][undef]` references across ~10 pieces.
+    // 2. While lazily veiled, append `\n[undef]: /resolved "title"\n` at EOF.
+    // 3. Delete opening backtick at BOF, unveiling all 400 `[w][undef]` references (must resolve!).
+    // 4. Re-veil at BOF, delete `[undef]: ...` at EOF while veiled, and unveil again (must revert to unresolved!).
+    let steps = [
+        Edit::insert(0, "`"),
+        Edit::insert(doc.len() + 1, "\n[undef]: /resolved \"title\"\n"),
+        Edit::delete(0, 1),
+        Edit::insert(0, "`"),
+        Edit::delete(
+            doc.len() + 1,
+            doc.len() + 1 + "\n[undef]: /resolved \"title\"\n".len(),
+        ),
+        Edit::delete(0, 1),
+    ];
+    for step in steps {
+        let rev = session.snapshot().revision();
+        let (after, _) = session.submit_edits(rev, &[step]).expect("valid edit");
+        let cur_text = after.text();
+        let fresh = Session::open(&cur_text, profile.clone()).expect("fresh session");
+        checks::check_same(&cur_text, &after, &fresh.snapshot());
+    }
+}

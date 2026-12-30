@@ -460,15 +460,17 @@ impl TextStats {
         }
         let units = UnitStats::from_slice(slice);
         let first = slice.iter().position(|byte| ends_line(*byte));
-        let last = slice.iter().rposition(|byte| ends_line(*byte));
+        let last = first.and_then(|_| slice.iter().rposition(|byte| ends_line(*byte)));
         let head_len = first.unwrap_or(slice.len());
-        let (head, tail, tail_len) = match (first, last) {
-            (Some(first), Some(last)) => (
+        let (head, tail, tail_len) = if let (Some(first), Some(last)) = (first, last) {
+            (
                 LineScan::of(&slice[..first]),
                 LineScan::of(&slice[last + 1..]),
                 slice.len() - last - 1,
-            ),
-            _ => (LineScan::of(slice), LineScan::of(slice), slice.len()),
+            )
+        } else {
+            let scan = LineScan::of(slice);
+            (scan, scan, slice.len())
         };
         let (mut rules, mut fences, mut tails) = (0, 0, 0);
         if let (Some(first), Some(last)) = (first, last) {
@@ -732,6 +734,7 @@ pub struct TextLeaf {
 
 impl TreeItem for TextLeaf {
     type Stats = TextStats;
+    type Tag = ();
 
     fn stats(&self) -> TextStats {
         self.stats
@@ -779,86 +782,127 @@ fn leaves_of(bytes: &[u8]) -> Vec<Arc<TextLeaf>> {
 
 type TextTree = SumTree<TextLeaf>;
 
-/// The text of `left` followed by that of `right`. A chunk at the seam
-/// that is not filled is one with the chunks next to it, so that each
-/// chunk but a lone one stays filled.
-fn text_concat(left: &TextTree, right: &TextTree) -> TextTree {
-    let (Some(last), Some(first)) = (
-        left.count().checked_sub(1).and_then(|at| left.item(at)),
-        right.item(0),
-    ) else {
-        return left.concat(right);
-    };
-    if last.data.len() >= LEAF_MIN && first.data.len() >= LEAF_MIN {
-        return left.concat(right);
+/// Replaces `[span.start, span.end)` in `tree` with `fresh` in a single seam pass,
+/// keeping every chunk filled (`>= LEAF_MIN`) except a lone root chunk.
+fn text_replace(tree: &TextTree, span: Bounds, fresh: &[u8]) -> TextTree {
+    let total = tree.all::<OffsetSum>().0;
+    if total == 0 {
+        return TextTree::from_items(&leaves_of(fresh));
     }
-    let mut left = left.prefix(left.count() - 1);
-    let mut right = right.suffix(1);
-    let mut seam = Vec::with_capacity(last.data.len() + first.data.len());
-    seam.extend_from_slice(&last.data);
-    seam.extend_from_slice(&first.data);
-    while seam.len() < LEAF_MIN {
-        if let Some(leaf) = left.count().checked_sub(1).and_then(|at| left.item(at)) {
-            seam.splice(0..0, leaf.data.iter().copied());
-            left = left.prefix(left.count() - 1);
-        } else if let Some(leaf) = right.item(0) {
+
+    let mut p_lo_cache = None;
+    let (lhs, head_part): (TextTree, &[u8]) = if span.start == 0 {
+        (TextTree::default(), &[])
+    } else if span.start >= total {
+        (tree.clone(), &[])
+    } else {
+        let p_lo = tree
+            .seek(|sum: &OffsetSum| sum.0 > span.start)
+            .expect("a tree with bytes");
+        let cut_lo = span.start - p_lo.before.0;
+        let whole = tree.prefix(p_lo.index);
+        p_lo_cache = Some(p_lo);
+        let item_ref = &p_lo_cache.as_ref().expect("cached").item;
+        if cut_lo == 0 {
+            (whole, &[])
+        } else {
+            (whole, &item_ref.data[..cut_lo])
+        }
+    };
+
+    let (rhs, tail_part): (TextTree, &[u8]) = if span.end >= total {
+        (TextTree::default(), &[])
+    } else if span.end == 0 {
+        (tree.clone(), &[])
+    } else if let Some(ref p_lo) = p_lo_cache {
+        let lo_end = p_lo.before.0 + p_lo.item.data.len();
+        match span.end.cmp(&lo_end) {
+            core::cmp::Ordering::Less => {
+                let cut_hi = span.end - p_lo.before.0;
+                (tree.suffix(p_lo.index + 1), &p_lo.item.data[cut_hi..])
+            }
+            core::cmp::Ordering::Equal => (tree.suffix(p_lo.index + 1), &[]),
+            core::cmp::Ordering::Greater => {
+                let p_hi = tree
+                    .seek(|sum: &OffsetSum| sum.0 > span.end)
+                    .expect("a tree with bytes");
+                let cut_hi = span.end - p_hi.before.0;
+                if cut_hi == 0 {
+                    (tree.suffix(p_hi.index), &[])
+                } else {
+                    let tail_vec = p_hi.item.data[cut_hi..].to_vec();
+                    let mut seam =
+                        Vec::with_capacity(head_part.len() + fresh.len() + tail_vec.len());
+                    seam.extend_from_slice(head_part);
+                    seam.extend_from_slice(fresh);
+                    seam.extend_from_slice(&tail_vec);
+                    return finish_text_seam(lhs, seam, tree.suffix(p_hi.index + 1));
+                }
+            }
+        }
+    } else {
+        let p_hi = tree
+            .seek(|sum: &OffsetSum| sum.0 > span.end)
+            .expect("a tree with bytes");
+        let cut_hi = span.end - p_hi.before.0;
+        if cut_hi == 0 {
+            (tree.suffix(p_hi.index), &[])
+        } else {
+            let tail_vec = p_hi.item.data[cut_hi..].to_vec();
+            let mut seam = Vec::with_capacity(head_part.len() + fresh.len() + tail_vec.len());
+            seam.extend_from_slice(head_part);
+            seam.extend_from_slice(fresh);
+            seam.extend_from_slice(&tail_vec);
+            return finish_text_seam(lhs, seam, tree.suffix(p_hi.index + 1));
+        }
+    };
+
+    let mut seam = Vec::with_capacity(head_part.len() + fresh.len() + tail_part.len());
+    seam.extend_from_slice(head_part);
+    seam.extend_from_slice(fresh);
+    seam.extend_from_slice(tail_part);
+    finish_text_seam(lhs, seam, rhs)
+}
+
+fn finish_text_seam(mut lhs: TextTree, mut seam: Vec<u8>, mut rhs: TextTree) -> TextTree {
+    if let Some(leaf) = lhs.count().checked_sub(1).and_then(|at| lhs.item(at)) {
+        if leaf.data.len() < LEAF_MIN && (!seam.is_empty() || rhs.count() > 0) {
+            let mut combined = Vec::with_capacity(leaf.data.len() + seam.len());
+            combined.extend_from_slice(&leaf.data);
+            combined.extend_from_slice(&seam);
+            seam = combined;
+            lhs = lhs.prefix(lhs.count() - 1);
+        }
+    }
+    if let Some(leaf) = rhs.item(0) {
+        if leaf.data.len() < LEAF_MIN && (!seam.is_empty() || lhs.count() > 0) {
             seam.extend_from_slice(&leaf.data);
-            right = right.suffix(1);
+            rhs = rhs.suffix(1);
+        }
+    }
+    if seam.is_empty() {
+        return lhs.concat(&rhs);
+    }
+    while seam.len() < LEAF_MIN {
+        if let Some(leaf) = lhs.count().checked_sub(1).and_then(|at| lhs.item(at)) {
+            let mut combined = Vec::with_capacity(leaf.data.len() + seam.len());
+            combined.extend_from_slice(&leaf.data);
+            combined.extend_from_slice(&seam);
+            seam = combined;
+            lhs = lhs.prefix(lhs.count() - 1);
+        } else if let Some(leaf) = rhs.item(0) {
+            seam.extend_from_slice(&leaf.data);
+            rhs = rhs.suffix(1);
         } else {
             break;
         }
     }
-    let seam = if seam.len() <= LEAF_MAX {
+    let mid_leaves = if seam.len() <= LEAF_MAX {
         vec![leaf_of(&seam)]
     } else {
         leaves_of(&seam)
     };
-    left.concat(&TextTree::from_items(&seam)).concat(&right)
-}
-
-/// The text of the first `at` bytes of `tree`.
-fn text_before(tree: &TextTree, at: usize) -> TextTree {
-    if at == 0 {
-        return TextTree::default();
-    }
-    if at >= tree.all::<OffsetSum>().0 {
-        return tree.clone();
-    }
-    let place = tree
-        .seek(|sum: &OffsetSum| sum.0 > at)
-        .expect("a tree with bytes");
-    let cut = at - place.before.0;
-    let whole = tree.prefix(place.index);
-    if cut == 0 {
-        whole
-    } else {
-        text_concat(
-            &whole,
-            &TextTree::from_items(&[leaf_of(&place.item.data[..cut])]),
-        )
-    }
-}
-
-/// The text of `tree` from byte `at` on.
-fn text_from(tree: &TextTree, at: usize) -> TextTree {
-    if at == 0 {
-        return tree.clone();
-    }
-    if at >= tree.all::<OffsetSum>().0 {
-        return TextTree::default();
-    }
-    let place = tree
-        .seek(|sum: &OffsetSum| sum.0 > at)
-        .expect("a tree with bytes");
-    let cut = at - place.before.0;
-    if cut == 0 {
-        tree.suffix(place.index)
-    } else {
-        text_concat(
-            &TextTree::from_items(&[leaf_of(&place.item.data[cut..])]),
-            &tree.suffix(place.index + 1),
-        )
-    }
+    lhs.concat(&TextTree::from_items(&mid_leaves)).concat(&rhs)
 }
 
 /// Zero-copy iterator over the text chunks of a byte range of a [`SourceText`].
@@ -1008,6 +1052,13 @@ impl TextStore {
         match self.seek(offset) {
             Some((leaf, before_bytes)) => (&leaf.data, before_bytes),
             None => (&[], self.len_bytes()),
+        }
+    }
+
+    pub fn leaf_str_at(&self, offset: usize) -> (&str, usize) {
+        match self.seek(offset) {
+            Some((leaf, before_bytes)) => (leaf.data.as_str(), before_bytes),
+            None => ("", self.len_bytes()),
         }
     }
 
@@ -2108,23 +2159,13 @@ impl TextStore {
             }
         }
 
-        // From the last edit to the first, so that `head` stays in old coordinates:
-        // `head` is the old text before the edits done, `done` the new text after it.
-        let mut head = self.tree.clone();
-        let mut done = TextTree::default();
+        // From the last edit to the first, so each range stays in old coordinates.
+        let mut next_tree = self.tree.clone();
         for edit in effective.iter().rev() {
-            let kept_after = text_from(&head, edit.range.end);
-            let fresh = text_concat(
-                &TextTree::from_items(&leaves_of(edit.text.as_bytes())),
-                &kept_after,
-            );
-            done = text_concat(&fresh, &done);
-            head = text_before(&head, edit.range.start);
+            next_tree = text_replace(&next_tree, edit.range, edit.text.as_bytes());
         }
 
-        let store = Self {
-            tree: text_concat(&head, &done),
-        };
+        let store = Self { tree: next_tree };
         let map = PositionMap {
             edits: committed,
             stale_spans,
@@ -2493,21 +2534,27 @@ impl HoleList {
 /// execute in `O(log H)` via prefix-summed [`HoleSlice`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LeafCache<'a> {
-    leaf: &'a [u8],
+    leaf: &'a str,
     base: usize,
 }
 
 impl<'a> LeafCache<'a> {
     pub const fn new() -> Self {
-        Self { leaf: &[], base: 0 }
+        Self { leaf: "", base: 0 }
     }
 
     #[inline]
     pub fn leaf_at(&mut self, store: &'a TextStore, offset: usize) -> (&'a [u8], usize) {
+        let (s, b) = self.leaf_str_at(store, offset);
+        (s.as_bytes(), b)
+    }
+
+    #[inline]
+    pub fn leaf_str_at(&mut self, store: &'a TextStore, offset: usize) -> (&'a str, usize) {
         if offset >= self.base && offset < self.base + self.leaf.len() {
             (self.leaf, self.base)
         } else {
-            let (leaf, base) = store.leaf_at(offset);
+            let (leaf, base) = store.leaf_str_at(offset);
             self.leaf = leaf;
             self.base = base;
             (leaf, base)
@@ -2517,13 +2564,13 @@ impl<'a> LeafCache<'a> {
     #[inline]
     pub fn byte_at(&mut self, store: &'a TextStore, offset: usize) -> Option<u8> {
         if offset >= self.base && offset < self.base + self.leaf.len() {
-            Some(self.leaf[offset - self.base])
+            Some(self.leaf.as_bytes()[offset - self.base])
         } else {
-            let (leaf, base) = store.leaf_at(offset);
+            let (leaf, base) = store.leaf_str_at(offset);
             if offset >= base && offset < base + leaf.len() {
                 self.leaf = leaf;
                 self.base = base;
-                Some(leaf[offset - base])
+                Some(leaf.as_bytes()[offset - base])
             } else {
                 None
             }
@@ -2534,6 +2581,8 @@ impl<'a> LeafCache<'a> {
 #[derive(Clone, Copy, Debug)]
 pub struct RopeCursor<'a> {
     store: &'a TextStore,
+    leaf_str: &'a str,
+    leaf_base: usize,
     chunk: &'a [u8],
     chunk_base: usize,
     pos: usize,
@@ -2588,6 +2637,8 @@ impl<'a> RopeCursor<'a> {
         let rem_hole_bytes = holes.bytes_in_window(hole_idx, limit_last_idx, limit);
         let mut cur = Self {
             store,
+            leaf_str: "",
+            leaf_base: pos,
             chunk: &[],
             chunk_base: pos,
             pos,
@@ -2598,24 +2649,29 @@ impl<'a> RopeCursor<'a> {
             rem_hole_bytes,
         };
         if cur.pos < cur.limit {
-            let (leaf, base) = cache.leaf_at(store, cur.pos);
-            cur.reload_chunk_from_leaf(leaf, base);
+            let (leaf_s, base) = cache.leaf_str_at(store, cur.pos);
+            cur.reload_chunk_from_leaf(leaf_s, base);
         }
         cur
     }
 
     fn reload_chunk(&mut self) {
         if self.pos < self.limit {
-            let (leaf, base) = self.store.leaf_at(self.pos);
-            self.reload_chunk_from_leaf(leaf, base);
+            let (leaf_s, base) = self.store.leaf_str_at(self.pos);
+            self.reload_chunk_from_leaf(leaf_s, base);
         } else {
+            self.leaf_str = "";
+            self.leaf_base = self.pos;
             self.chunk = &[];
             self.chunk_base = self.pos;
         }
     }
 
     #[inline]
-    fn reload_chunk_from_leaf(&mut self, leaf: &'a [u8], base: usize) {
+    fn reload_chunk_from_leaf(&mut self, leaf_s: &'a str, base: usize) {
+        self.leaf_str = leaf_s;
+        self.leaf_base = base;
+        let leaf = leaf_s.as_bytes();
         let spans = self.holes.spans();
         let floor = if self.hole_idx > 0 {
             base.max(spans[self.hole_idx - 1].bounds.end)
@@ -2735,27 +2791,27 @@ impl<'a> RopeCursor<'a> {
         if offset >= self.chunk_base {
             let rel = offset - self.chunk_base;
             if let Some(&b0) = self.chunk.get(rel) {
-                let width = if b0 < 0x80 {
-                    1
-                } else if b0 < 0xE0 {
+                if b0 < 0x80 {
+                    return Some(b0 as char);
+                }
+                let width = if b0 < 0xE0 {
                     2
                 } else if b0 < 0xF0 {
                     3
                 } else {
                     4
                 };
-                if rel + width <= self.chunk.len() {
-                    return core::str::from_utf8(&self.chunk[rel..rel + width])
-                        .ok()?
-                        .chars()
-                        .next();
+                if rel + width <= self.chunk.len() && offset >= self.leaf_base {
+                    let s = offset - self.leaf_base;
+                    return self.leaf_str.get(s..s + width)?.chars().next();
                 }
             }
         }
         let b0 = self.peek_at(offset)?;
-        let width = if b0 < 0x80 {
-            1
-        } else if b0 < 0xE0 {
+        if b0 < 0x80 {
+            return Some(b0 as char);
+        }
+        let width = if b0 < 0xE0 {
             2
         } else if b0 < 0xF0 {
             3
@@ -2838,22 +2894,30 @@ impl<'a> RopeCursor<'a> {
             }
             self.store.byte_at(at)
         };
+        let last_b = byte_at_pos(offset - 1)?;
+        if last_b < 0x80 {
+            return Some(last_b as char);
+        }
         let mut back = 1usize;
         while back < 4 && offset - back > floor {
-            let b = byte_at_pos(offset - back)?;
+            let b = if back == 1 {
+                last_b
+            } else {
+                byte_at_pos(offset - back)?
+            };
             if (b & 0xC0) != 0x80 {
                 break;
             }
             back += 1;
         }
         let start = offset - back;
-        if start >= self.chunk_base && offset <= self.chunk_base + self.chunk.len() {
-            let from = start - self.chunk_base;
-            let to = offset - self.chunk_base;
-            return core::str::from_utf8(&self.chunk[from..to])
-                .ok()?
-                .chars()
-                .next_back();
+        if start >= self.chunk_base
+            && offset <= self.chunk_base + self.chunk.len()
+            && start >= self.leaf_base
+        {
+            let from = start - self.leaf_base;
+            let to = offset - self.leaf_base;
+            return self.leaf_str.get(from..to)?.chars().next_back();
         }
         let mut buf = [0u8; 4];
         for (idx, slot) in buf.iter_mut().enumerate().take(back) {
@@ -3070,6 +3134,8 @@ impl<'a> RopeCursor<'a> {
                 let end_rel = (bounds.end - self.chunk_base).min(self.chunk.len());
                 return Self {
                     store: self.store,
+                    leaf_str: self.leaf_str,
+                    leaf_base: self.leaf_base,
                     chunk: &self.chunk[..end_rel],
                     chunk_base: self.chunk_base,
                     pos: bounds.start,
@@ -3133,6 +3199,9 @@ impl<'a> RopeCursor<'a> {
         if bounds.start >= bounds.end {
             return String::new();
         }
+        if let Some(s) = self.chunk_str(bounds) {
+            return s.to_owned();
+        }
         if bounds.start >= self.chunk_base && bounds.end <= self.chunk_base + self.chunk.len() {
             let s = bounds.start - self.chunk_base;
             let e = bounds.end - self.chunk_base;
@@ -3146,6 +3215,34 @@ impl<'a> RopeCursor<'a> {
         let mut buf = Vec::new();
         self.read_into(bounds, &mut buf);
         String::from_utf8(buf).expect("valid UTF-8 slice")
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn chunk_slice(&self, bounds: Bounds) -> Option<&'a [u8]> {
+        (bounds.start <= bounds.end
+            && bounds.start >= self.chunk_base
+            && bounds.end <= self.chunk_base + self.chunk.len())
+        .then(|| {
+            let s = bounds.start - self.chunk_base;
+            let e = bounds.end - self.chunk_base;
+            &self.chunk[s..e]
+        })
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn chunk_str(&self, bounds: Bounds) -> Option<&'a str> {
+        (bounds.start <= bounds.end
+            && bounds.start >= self.chunk_base
+            && bounds.end <= self.chunk_base + self.chunk.len()
+            && bounds.start >= self.leaf_base)
+            .then(|| {
+                let s = bounds.start - self.leaf_base;
+                let e = bounds.end - self.leaf_base;
+                self.leaf_str.get(s..e)
+            })
+            .flatten()
     }
 
     pub fn read_into(&self, bounds: Bounds, out: &mut Vec<u8>) {

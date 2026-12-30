@@ -316,7 +316,7 @@ fn lower(view: &LowerView<'_>, state: ElemState, _children: Vec<Node>) -> Kind {
     let full_literal = if view.whole_in_window {
         view.unescape_host(&view.raw_str())
     } else {
-        view.unescape_host(&view.text.slice_str(view.actual_bounds))
+        view.unescape_host(&view.slice_in(view.actual_bounds))
     };
     let dest = if state.flag == 1 {
         format!("http://{full_literal}")

@@ -36,6 +36,9 @@ fn shell_of(_view: &LowerView<'_>, _state: ElemState, _sealed: bool) -> (Kind, u
 }
 
 fn piece_literal(view: &LowerView<'_>) -> (Bounds, String) {
+    if view.omit_text_data {
+        return (view.bounds, String::new());
+    }
     let close_mark = RecTag::delimiter(MarkRole::Close, MarkState::Paired);
     let inner_start = view
         .text
@@ -280,6 +283,11 @@ fn lower_block(
 }
 
 fn lower(view: &LowerView<'_>, _state: ElemState, _children: Vec<Node>) -> Kind {
+    if view.omit_text_data {
+        return Kind::Metadata {
+            fields: Box::default(),
+        };
+    }
     let close_tag = RecTag::delimiter(MarkRole::Close, MarkState::Paired);
     let body_start = view
         .text

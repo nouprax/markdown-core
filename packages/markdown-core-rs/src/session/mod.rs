@@ -3,6 +3,7 @@
 
 pub mod driver;
 pub mod index;
+pub(crate) mod part;
 pub mod profile;
 pub mod read;
 pub mod scope;
@@ -16,7 +17,8 @@ pub use crate::text::{
 };
 pub use crate::util::classes::normalize_label;
 use driver::{
-    commit_transaction, open_initial, CommitInput, DriverState, FaultSwitch, IdSource, Outcome,
+    commit_transaction, open_forced_cuts, open_initial, CommitInput, DriverState, FaultSwitch,
+    IdSource, Outcome,
 };
 pub use profile::{
     Base, CustomInlineFn, CustomInlineMatch, DialectProfile, Feature, FeatureSet, Phase,
@@ -286,6 +288,15 @@ impl Snapshot {
             .map(read::Plan::into_nodes)
     }
 
+    /// Structural skeleton of [`Snapshot::tile_nodes_in`] with text literals omitted (`O(log B + part)`).
+    #[doc(hidden)]
+    pub fn tile_skeleton_in(&self, tile: usize, bounds: Bounds) -> Option<TileNodes> {
+        let reader = self.reader();
+        reader
+            .plan_part(reader.part_in(tile, bounds)?, true)
+            .map(read::Plan::into_nodes)
+    }
+
     /// The tokens of the part of tile `tile` that
     /// [`Snapshot::tile_nodes_in`] reads for `bounds`, which partition that
     /// part, in source order: those of the tile, each as much of it as is
@@ -521,6 +532,94 @@ impl Snapshot {
         self.reader().materialize_ast()
     }
 
+    /// Winning definitions `(DefKey, destination, title, abs_bounds)` sorted by key.
+    #[doc(hidden)]
+    pub fn resolved_defs(&self) -> Vec<(crate::contract::DefKey, String, Option<String>, Bounds)> {
+        self.state
+            .relations
+            .resolved_defs()
+            .into_iter()
+            .map(|(def_id, owner, dest, title, rel_bounds)| {
+                let piece_start = self
+                    .state
+                    .relations
+                    .owner_order(owner)
+                    .and_then(|ord| self.state.tree.piece_at_order_key(*ord))
+                    .map_or(0, |(_, start, _)| start);
+                (
+                    def_id,
+                    dest,
+                    title,
+                    Bounds::new(piece_start + rel_bounds.start, piece_start + rel_bounds.end),
+                )
+            })
+            .collect()
+    }
+
+    /// `(BraTransfer, DelimTransfer)` seam summaries across all pieces in document order.
+    #[doc(hidden)]
+    pub fn piece_transfers(
+        &self,
+    ) -> Vec<(
+        crate::kernel::seam::BraTransfer,
+        crate::kernel::seam::DelimTransfer,
+    )> {
+        self.state
+            .tree
+            .records(0)
+            .map(|rec| (rec.seam.bra.clone(), rec.seam.delim.clone()))
+            .collect()
+    }
+
+    /// Loads `(resume_at, BraState)` at `host.start` from the live [`tree::TileTree`].
+    #[doc(hidden)]
+    pub fn load_host_bra_state(&self, host: Bounds) -> (usize, crate::kernel::probe::BraState) {
+        let Some((piece_idx, piece_start, _)) = self.state.tree.piece_at_byte(host.start) else {
+            return (host.start, crate::kernel::probe::BraState::default());
+        };
+        let chain_start = self
+            .state
+            .tree
+            .chain_span_of(piece_idx, 0)
+            .map_or(piece_idx, |r| r.start);
+        let state = self.state.tree.compose_bra_in_chain(chain_start, piece_idx);
+        (piece_start.max(host.start), state)
+    }
+
+    /// Advances `state` across kept Stage-A bracket subtrees in `[at, host_end)` in `O(log B)`.
+    #[doc(hidden)]
+    pub fn step_kept_bra_subtree(
+        &self,
+        at: usize,
+        host_end: usize,
+        state: &mut crate::kernel::probe::BraState,
+    ) -> Option<usize> {
+        use crate::kernel::probe::SpanOps;
+        let tile_ahead = tree::TileAhead {
+            store: &self.state.text,
+            tree: &self.state.tree,
+            relations: &self.state.relations,
+        };
+        tile_ahead.step_kept_bra_subtree(at, host_end, state)
+    }
+
+    /// Advances `state` across kept Stage-B delimiter subtrees in `[at, host_end)` in `O(log B)`.
+    #[doc(hidden)]
+    pub fn step_kept_delim_subtree(
+        &self,
+        at: usize,
+        host_end: usize,
+        state: &mut crate::kernel::probe::DelimState,
+    ) -> Option<usize> {
+        use crate::kernel::probe::SpanOps;
+        let tile_ahead = tree::TileAhead {
+            store: &self.state.text,
+            tree: &self.state.tree,
+            relations: &self.state.relations,
+        };
+        tile_ahead.step_kept_delim_subtree(at, host_end, state)
+    }
+
     /// Convert UTF-8 byte [`Bounds`] into 1-based line/column [`Scope`] in `unit`.
     ///
     /// # Errors
@@ -590,6 +689,34 @@ impl Session {
             unit,
             ids,
             switches,
+        })
+    }
+
+    /// Open a session placing rope chunk cuts and CDC-safe piece cuts at `cuts`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError`] if initialization fails.
+    #[doc(hidden)]
+    pub fn open_with_forced_cuts(
+        source: &str,
+        profile: DialectProfile,
+        cuts: &[usize],
+    ) -> Result<Self, SessionError> {
+        let shared_profile = profile.into_shared();
+        let mut ids = IdSource::default();
+        let (state, counters) = open_forced_cuts(source, &shared_profile, cuts, &mut ids);
+        let current = Snapshot {
+            revision: Revision(1),
+            profile: shared_profile,
+            state: Arc::new(state),
+            counters,
+        };
+        Ok(Self {
+            current,
+            unit: Unit::Utf8,
+            ids,
+            switches: FaultSwitch::default(),
         })
     }
 

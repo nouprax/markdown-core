@@ -67,76 +67,7 @@ impl Node {
     /// The nodes this node owns, in canonical walk order.
     pub fn owned(&self) -> Vec<&Node> {
         let mut list: Vec<&Node> = vec![];
-        match &self.kind {
-            Kind::Document { metadata, content } => {
-                list.extend(metadata.iter().map(|node| &**node));
-                list.extend(content);
-            }
-            Kind::Callout { title, content, .. } => {
-                list.extend(title.iter().flatten());
-                list.extend(content);
-            }
-            Kind::Paragraph { content }
-            | Kind::Heading { content, .. }
-            | Kind::ListItem { content, .. }
-            | Kind::TableCell { content }
-            | Kind::DirectiveLabel { content }
-            | Kind::Emphasis { content }
-            | Kind::Strong { content }
-            | Kind::Strikethrough { content }
-            | Kind::Mark { content }
-            | Kind::Insertion { content }
-            | Kind::Span { content }
-            | Kind::Superscript { content }
-            | Kind::Subscript { content }
-            | Kind::Link { content, .. }
-            | Kind::Embed { content, .. }
-            | Kind::Footnote { content, .. } => list.extend(content),
-            Kind::List { items, .. } => list.extend(items),
-            Kind::Table { head, content, .. } => {
-                list.extend(head);
-                list.extend(content);
-            }
-            Kind::TableRow { cells } => list.extend(cells),
-            Kind::DirectiveBlock { label, content, .. } => {
-                list.extend(label.iter().map(|node| &**node));
-                list.extend(content);
-            }
-            Kind::Directive { label, .. } => list.extend(label.iter().map(|node| &**node)),
-            Kind::Cite { citations } => list.extend(citations),
-            Kind::DefinitionList { definitions } => list.extend(definitions),
-            Kind::Definition { term, bodies, .. } => {
-                list.extend(term);
-                list.extend(bodies.iter().flatten());
-            }
-            Kind::Citation {
-                referent,
-                prefix,
-                suffix,
-            } => {
-                if let Referent::Footnote(Note::Inline(note)) = referent {
-                    list.push(note);
-                }
-                list.extend(prefix);
-                list.extend(suffix);
-            }
-            Kind::ThematicBreak
-            | Kind::CodeBlock { .. }
-            | Kind::HtmlBlock { .. }
-            | Kind::FormulaBlock { .. }
-            | Kind::Text { .. }
-            | Kind::SoftBreak
-            | Kind::LineBreak
-            | Kind::Code { .. }
-            | Kind::Html { .. }
-            | Kind::CrossLink { .. }
-            | Kind::CrossEmbed { .. }
-            | Kind::Comment { .. }
-            | Kind::Formula { .. }
-            | Kind::Topic { .. }
-            | Kind::Metadata { .. }
-            | Kind::Reference { .. } => {}
-        }
+        self.kind.each(|node| list.push(node));
         list
     }
 
@@ -189,7 +120,91 @@ impl Kind {
     }
 
     /// Call `visit` on each node this node owns, in canonical walk order.
-    fn each_mut<'a>(&'a mut self, mut visit: impl FnMut(&'a mut Node)) {
+    pub(crate) fn each<'a>(&'a self, mut visit: impl FnMut(&'a Node)) {
+        match self {
+            Kind::Document { metadata, content } => {
+                if let Some(node) = metadata {
+                    visit(node);
+                }
+                content.iter().for_each(visit);
+            }
+            Kind::Callout { title, content, .. } => {
+                title.iter().flatten().for_each(&mut visit);
+                content.iter().for_each(visit);
+            }
+            Kind::Paragraph { content }
+            | Kind::Heading { content, .. }
+            | Kind::ListItem { content, .. }
+            | Kind::TableCell { content }
+            | Kind::DirectiveLabel { content }
+            | Kind::Emphasis { content }
+            | Kind::Strong { content }
+            | Kind::Strikethrough { content }
+            | Kind::Mark { content }
+            | Kind::Insertion { content }
+            | Kind::Span { content }
+            | Kind::Superscript { content }
+            | Kind::Subscript { content }
+            | Kind::Link { content, .. }
+            | Kind::Embed { content, .. }
+            | Kind::Footnote { content, .. }
+            | Kind::List { items: content, .. }
+            | Kind::TableRow { cells: content }
+            | Kind::Cite { citations: content }
+            | Kind::DefinitionList {
+                definitions: content,
+            } => content.iter().for_each(visit),
+            Kind::Table { head, content, .. } => {
+                head.iter().for_each(&mut visit);
+                content.iter().for_each(visit);
+            }
+            Kind::DirectiveBlock { label, content, .. } => {
+                if let Some(node) = label {
+                    visit(node);
+                }
+                content.iter().for_each(visit);
+            }
+            Kind::Directive { label, .. } => {
+                if let Some(node) = label {
+                    visit(node);
+                }
+            }
+            Kind::Definition { term, bodies, .. } => {
+                term.iter().for_each(&mut visit);
+                bodies.iter().flatten().for_each(visit);
+            }
+            Kind::Citation {
+                referent,
+                prefix,
+                suffix,
+            } => {
+                if let Referent::Footnote(Note::Inline(note)) = referent {
+                    visit(note);
+                }
+                prefix.iter().for_each(&mut visit);
+                suffix.iter().for_each(visit);
+            }
+            Kind::ThematicBreak
+            | Kind::CodeBlock { .. }
+            | Kind::HtmlBlock { .. }
+            | Kind::FormulaBlock { .. }
+            | Kind::Text { .. }
+            | Kind::SoftBreak
+            | Kind::LineBreak
+            | Kind::Code { .. }
+            | Kind::Html { .. }
+            | Kind::CrossLink { .. }
+            | Kind::CrossEmbed { .. }
+            | Kind::Comment { .. }
+            | Kind::Formula { .. }
+            | Kind::Topic { .. }
+            | Kind::Metadata { .. }
+            | Kind::Reference { .. } => {}
+        }
+    }
+
+    /// Call `visit` on each node this node owns, mutably, in canonical walk order.
+    pub(crate) fn each_mut<'a>(&'a mut self, mut visit: impl FnMut(&'a mut Node)) {
         match self {
             Kind::Document { metadata, content } => {
                 if let Some(node) = metadata {

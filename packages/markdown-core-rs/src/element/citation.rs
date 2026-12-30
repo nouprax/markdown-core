@@ -1040,14 +1040,24 @@ fn scan_prior_cite_ctx(
         return ctx;
     }
 
-    let stop_mask = ByteMask::of(b";[]");
+    let stop_mask = ByteMask::of(b";[]@");
     let mut started = false;
     let mut saw_own_open = false;
     let mut in_ref_atom_depth: Option<usize> = None;
 
     let mut p_idx = start_p;
     while p_idx <= end_p {
-        let Some((p_bounds, p_tape, p_aux)) = wt.piece_tape_at(p_idx) else {
+        let mut scratch = [TapeRec {
+            tag: RecTag::SPACE,
+            flag: 0,
+            rule_or_depth: 0,
+            rel_start: 0,
+            rel_end: 0,
+            link: crate::contract::NONE_LINK,
+        }];
+        let vacant_aux = TapeAux::default();
+        let Some((p_bounds, p_tape, p_aux)) = wt.piece_tape_at(p_idx, &mut scratch, &vacant_aux)
+        else {
             p_idx += 1;
             continue;
         };
@@ -1233,7 +1243,17 @@ fn step_window_child_stack(
     let mut started = win_start > view.actual_bounds.start;
     let mut p_idx = start_p;
     while p_idx <= end_p {
-        let Some((p_bounds, p_tape, p_aux)) = wt.piece_tape_at(p_idx) else {
+        let mut scratch = [TapeRec {
+            tag: RecTag::SPACE,
+            flag: 0,
+            rule_or_depth: 0,
+            rel_start: 0,
+            rel_end: 0,
+            link: crate::contract::NONE_LINK,
+        }];
+        let vacant_aux = TapeAux::default();
+        let Some((p_bounds, p_tape, p_aux)) = wt.piece_tape_at(p_idx, &mut scratch, &vacant_aux)
+        else {
             p_idx += 1;
             continue;
         };
@@ -1304,11 +1324,21 @@ fn scan_ahead_cite_ref(
         return None;
     }
 
-    let stop_mask = ByteMask::of(b";[]");
+    let stop_mask = ByteMask::of(b";[]@");
     let mut had_content = false;
     let mut p_idx = start_p;
     while p_idx <= end_p {
-        let Some((p_bounds, p_tape, p_aux)) = wt.piece_tape_at(p_idx) else {
+        let mut scratch = [TapeRec {
+            tag: RecTag::SPACE,
+            flag: 0,
+            rule_or_depth: 0,
+            rel_start: 0,
+            rel_end: 0,
+            link: crate::contract::NONE_LINK,
+        }];
+        let vacant_aux = TapeAux::default();
+        let Some((p_bounds, p_tape, p_aux)) = wt.piece_tape_at(p_idx, &mut scratch, &vacant_aux)
+        else {
             p_idx += 1;
             continue;
         };
@@ -1757,9 +1787,7 @@ fn coalesce_inline(
         return Some(node);
     }
 
-    let draft_is_ws = draft
-        .as_ref()
-        .is_none_or(|d| d.literal.bytes().all(|b| matches!(b, b' ' | b'\t')));
+    let draft_is_ws = draft.as_ref().is_none_or(|d| d.all_ws);
     if !draft_is_ws {
         return Some(node);
     }

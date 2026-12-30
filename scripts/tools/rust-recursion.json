@@ -46,8 +46,7 @@
                 "core::ptr::drop_glue::<markdown_core::sum::TreeNode<markdown_core::session::index::DefCandidate>>",
                 "core::ptr::drop_glue::<markdown_core::sum::TreeNode<markdown_core::session::index::HostDep>>",
                 "core::ptr::drop_glue::<markdown_core::sum::TreeNode<markdown_core::kernel::probe::BraEntry>>",
-                "core::ptr::drop_glue::<markdown_core::sum::TreeNode<markdown_core::kernel::probe::DelimEntry>>",
-                "core::ptr::drop_glue::<markdown_core::sum::TreeNode<markdown_core::kernel::seam::SeamPiece>>"
+                "core::ptr::drop_glue::<markdown_core::sum::TreeNode<markdown_core::kernel::probe::DelimEntry>>"
             ]
         },
         {
@@ -85,6 +84,12 @@
             "status": "bounded",
             "why": "replace_same calls itself on children of the node overlapping the replaced span, one tier lower each time. A tree node holds 4 to 8 children one tier lower (a root holds what there is), so the tier count is logarithmic in the count of items: at most 32 for any tree a 64-bit address space holds.",
             "functions": ["markdown_core::sum::replace_same::"]
+        },
+        {
+            "id": "sum-tree-tag-node-range",
+            "status": "bounded",
+            "why": "tag_node_range calls itself on the at most two edge children of the node overlapping the tagged span, one tier lower each time. A tree node holds 4 to 8 children one tier lower (a root holds what there is), so the tier count is logarithmic in the count of items: at most 32 for any tree a 64-bit address space holds.",
+            "functions": ["markdown_core::sum::tag_node_range::"]
         }
     ]
 }

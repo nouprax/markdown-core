@@ -615,6 +615,13 @@ impl PhaseTable {
     pub fn is_prose_fallback(&self, rule: RuleId) -> bool {
         self.prose_fallback == Some(rule)
     }
+
+    #[inline]
+    pub fn splits_section_scope(&self, rule: RuleId) -> bool {
+        self.spec_of(rule)
+            .and_then(|s| s.inline)
+            .is_some_and(|ih| ih.splits_section_scope)
+    }
 }
 
 fn topo_sort_phase(

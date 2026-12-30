@@ -32,10 +32,6 @@ fn shell_of(view: &LowerView<'_>, state: ElemState, sealed: bool) -> (Kind, u32,
     )
 }
 
-const fn canonical_tile_state(state: ElemState) -> ElemState {
-    ElemState { word_a: 0, ..state }
-}
-
 pub const SPEC: ElementSpec = ElementSpec {
     id: RuleId::DIRECTIVE_CONTAINER,
     name: "directive_container",
@@ -47,7 +43,6 @@ pub const SPEC: ElementSpec = ElementSpec {
     requires: &[RuleId::DIRECTIVE_LABEL],
     block: Some(BlockHooks {
         peer_kind,
-        canonical_tile_state,
         shell_of: Some(shell_of),
         retains_tail_blanks: true,
         ..BlockHooks::simple(open, Some(cont))
@@ -180,12 +175,20 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
             .sink
             .push_parsed_attrs_frame(RuleId::ATTRIBUTES_INLINE, 1, ab, pa);
     }
-    if pos < probe.line_bounds.end {
+    if pos < line_no_eol {
         probe.emit_leaf(
-            Bounds::new(pos, probe.line_bounds.end),
+            Bounds::new(pos, line_no_eol),
+            RecTag::SPACE,
+            0,
+            RuleId::DIRECTIVE_CONTAINER.0,
+        );
+    }
+    if line_no_eol < probe.line_bounds.end {
+        probe.emit_leaf(
+            Bounds::new(line_no_eol, probe.line_bounds.end),
             RecTag::SPACE,
             1,
-            RuleId::DIRECTIVE_CONTAINER.0,
+            0,
         );
     }
     probe.set_out_spaces(0);

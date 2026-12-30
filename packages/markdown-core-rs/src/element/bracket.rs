@@ -884,7 +884,7 @@ fn pair_label_end(
         let mut need_full_attr_scan = true;
         if let Some(ahead_res) = check.ahead.find_attr_close(close_end + 1, host_end) {
             match ahead_res {
-                Ok((suffix_end, false)) => {
+                Ok((suffix_end, false, has_anchor)) => {
                     let (open_bit, suffix_len) =
                         label_rel_meta(open_bounds, open_take, close_start, suffix_end);
                     let ab = Bounds::new(close_end, suffix_end);
@@ -893,7 +893,7 @@ fn pair_label_end(
                         state: ElemState {
                             rule: RuleId::ATTRIBUTES_INLINE,
                             flag: 0,
-                            word_a: 0,
+                            word_a: u32::from(has_anchor),
                             word_b: 0,
                             aux: NONE_LINK,
                         },
@@ -924,7 +924,7 @@ fn pair_label_end(
                         lone_close: false,
                     };
                 }
-                Ok((_suffix_end, true)) => {}
+                Ok((_suffix_end, true, _)) => {}
                 Err(Miss::Exhausted { read_to }) => {
                     max_read = max_read.max(read_to.min(host_end));
                     suffix_unclosed = Some((1, Vec::new()));
@@ -1061,7 +1061,7 @@ fn pair_label_end(
                                     check.sink.push_post_mark(
                                         Bounds::new(close_end, paren_end),
                                         RecTag::delimiter(MarkRole::Open, MarkState::Unclosed),
-                                        RuleId::LINK_START,
+                                        RuleId(0),
                                     );
                                 }
                             }
@@ -1336,7 +1336,7 @@ fn pair_label_end(
                     check.sink.push_post_mark(
                         Bounds::new(close_end, paren_end),
                         RecTag::delimiter(MarkRole::Open, MarkState::Unclosed),
-                        effective_rule,
+                        RuleId(0),
                     );
                 }
                 if let Some(missed_def) = probed_unresolved {
@@ -1406,7 +1406,7 @@ fn pair_label_end(
                     check.sink.push_post_mark(
                         Bounds::new(close_end, paren_end),
                         RecTag::delimiter(MarkRole::Open, MarkState::Unclosed),
-                        effective_rule,
+                        RuleId(0),
                     );
                 }
                 if let Some(missed_def) = probed_unresolved {
@@ -1440,7 +1440,7 @@ fn pair_label_end(
             check.sink.push_post_mark(
                 Bounds::new(close_end, paren_end),
                 RecTag::delimiter(MarkRole::Open, MarkState::Unclosed),
-                effective_rule,
+                RuleId(0),
             );
         }
         if let Some(missed_def) = probed_unresolved {
@@ -1828,7 +1828,9 @@ fn peel_embed_alt_dimensions(
         let Kind::Text { literal } = &last.kind else {
             return None;
         };
-        if last.end() != inner.end || !literal.bytes().any(|b| b == b'|' || b.is_ascii_digit()) {
+        if last.end() != inner.end
+            || (!view.omit_text_data && !literal.bytes().any(|b| b == b'|' || b.is_ascii_digit()))
+        {
             return None;
         }
         (last.start(), last.end())
@@ -1864,12 +1866,20 @@ fn peel_embed_alt_dimensions(
     let Kind::Text { literal } = &mut last.kind else {
         return None;
     };
-    let take_size = drop_raw_bytes - sep_width.saturating_sub(1);
-    if take_size >= literal.len() {
-        content.pop();
+    if view.omit_text_data {
+        if from >= cut {
+            content.pop();
+        } else {
+            last.span.end = cut;
+        }
     } else {
-        literal.truncate(literal.len() - take_size);
-        last.span.end = cut;
+        let take_size = drop_raw_bytes - sep_width.saturating_sub(1);
+        if take_size >= literal.len() {
+            content.pop();
+        } else {
+            literal.truncate(literal.len() - take_size);
+            last.span.end = cut;
+        }
     }
     Some(dims)
 }

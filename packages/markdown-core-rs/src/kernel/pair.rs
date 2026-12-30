@@ -34,6 +34,9 @@ pub const DELIM_SPLIT_TAIL: u16 = 1 << 6;
 /// Flag bit on [`PairToken::flag`] indicating a bracket opener immediately preceded
 /// (across optional inline spaces/tabs and at most one line break) by a `fuses_prior_atom` atom.
 pub const PAIR_AFTER_FUSABLE_ATOM: u16 = 1 << 7;
+/// Flag bit on [`PairToken::flag`] indicating a 1-marker trailing `DELIM_SPLIT_TAIL` slice
+/// held across a CDC piece seam so a `max_take == 2` closer can pair across the seam.
+pub const DELIM_SEAM_CLOSER: u16 = 1 << 8;
 
 /// Associative summary for [`BraEntry`] in `SumTree<BraEntry>`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -80,6 +83,7 @@ impl TreeStats for BraStats {
 
 impl TreeItem for BraEntry {
     type Stats = BraStats;
+    type Tag = ();
 
     fn stats(&self) -> BraStats {
         match self {
@@ -474,6 +478,7 @@ impl TreeStats for DelimStats {
 
 impl TreeItem for DelimEntry {
     type Stats = DelimStats;
+    type Tag = ();
 
     fn stats(&self) -> DelimStats {
         match self {
@@ -865,7 +870,8 @@ pub fn match_delim_closer(
                     && can_pair_tokens(open.token, shut)
                 {
                     if let Some((before_head, head)) = peek_top_delim(&tree.prefix(index)) {
-                        if (head.token.flag & DELIM_SPLIT_TAIL) != 0
+                        if open.prev_owner == Some(head.piece_owner)
+                            && (head.token.flag & DELIM_SPLIT_TAIL) != 0
                             && head.rem_len >= 1
                             && head.token.rule == open.token.rule
                             && head.token.group == open.token.group

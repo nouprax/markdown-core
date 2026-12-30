@@ -7380,5 +7380,342 @@ fn seed_50009_sub_inline_reference_cause() {
             short,
         )
         .unwrap();
+        for mode in [false, short] {
+            let esc_tick_doc = format!("{}\\```b``{}\n", "+".repeat(1021), "+".repeat(2000));
+            check_trace(
+                &esc_tick_doc,
+                &[
+                    FuzzStep::Lone(Edit::delete(1021, 1022)),
+                    FuzzStep::Lone(Edit::insert(1021, "\\")),
+                ],
+                mode,
+            )
+            .unwrap();
+            let esc_em_doc = format!("{}\\***b**{}\n", "+".repeat(1021), "+".repeat(2000));
+            check_trace(
+                &esc_em_doc,
+                &[
+                    FuzzStep::Lone(Edit::delete(1021, 1022)),
+                    FuzzStep::Lone(Edit::insert(1021, "\\")),
+                ],
+                mode,
+            )
+            .unwrap();
+            let esc_plain_tick_doc = format!("{}\\```b``{}\n", "a".repeat(1021), "a".repeat(2000));
+            check_trace(
+                &esc_plain_tick_doc,
+                &[
+                    FuzzStep::Lone(Edit::delete(1021, 1022)),
+                    FuzzStep::Lone(Edit::insert(1021, "\\")),
+                ],
+                mode,
+            )
+            .unwrap();
+            for lead_n in 32..56 {
+                let split_strong_doc =
+                    format!("{} **hello** {}\n", "w".repeat(lead_n), "z".repeat(80));
+                check_trace(
+                    &split_strong_doc,
+                    &[FuzzStep::Lone(Edit::insert(lead_n + 4, "!"))],
+                    mode,
+                )
+                .unwrap();
+            }
+        }
+        let split_cell_doc = format!(
+            "| {} | *bold* {} | tail |\n|:---|:---:|---:|\n",
+            "a".repeat(1100),
+            "b".repeat(1100)
+        );
+        let sess = Session::open(&split_cell_doc, DialectProfile::core()).unwrap();
+        let snap = sess.snapshot();
+        assert_eq!(snap.cell_column_at(0, 0), None);
+        for probe in [1usize, 2, 512, 1101, 1102] {
+            assert_eq!(snap.cell_column_at(0, probe), Some(0), "probe={probe}");
+        }
+        assert_eq!(snap.cell_column_at(0, 1103), None);
+        for probe in [1104usize, 1106, 1112, 1800, 2212] {
+            assert_eq!(snap.cell_column_at(0, probe), Some(1), "probe={probe}");
+        }
+        assert_eq!(snap.cell_column_at(0, 2213), None);
+        assert_eq!(snap.cell_column_at(0, 2215), Some(2));
+        check_trace(
+            &split_cell_doc,
+            &[FuzzStep::Lone(Edit::insert(2, "z"))],
+            short,
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn round_three_incremental_and_seam_cases() {
+    // 1a & 1b: Fresh `parse()` and `Session` across CDC piece boundaries.
+    let esc_no_eol = format!("{}\\```b``{}", "+".repeat(1021), "+".repeat(2000));
+    assert_eq!(
+        markdown_core::parse(&esc_no_eol),
+        baseline_parse(&esc_no_eol)
+    );
+
+    let nested_cite_seam = format!(
+        "{}[[{}@k{}]({}@k]{}",
+        "+".repeat(2358),
+        "+".repeat(16),
+        "+".repeat(59),
+        "+".repeat(10),
+        "+".repeat(27)
+    );
+    assert_eq!(
+        markdown_core::parse(&nested_cite_seam),
+        baseline_parse(&nested_cite_seam)
+    );
+
+    for short in [false, true] {
+        let cite_snap = open(&nested_cite_seam, DialectProfile::core(), short).snapshot();
+        assert_eq!(
+            cite_snap.materialize_ast(),
+            baseline_parse(&nested_cite_seam)
+        );
+        checks::check_nodes(&nested_cite_seam, &cite_snap);
+        checks::check_tokens(&nested_cite_seam, &cite_snap);
+
+        // 2a: Citation floor-probe metadata across incremental edit.
+        check_trace(
+            "[==p\n@e\n:\n^==[][]",
+            &[FuzzStep::Lone(Edit::insert(17, "]"))],
+            short,
+        )
+        .unwrap();
+
+        // 2b: Multiline reference definition escaped quote completion.
+        check_trace(
+            "[d]:l \"\n[",
+            &[FuzzStep::Lone(Edit::insert(7, "\\\""))],
+            short,
+        )
+        .unwrap();
+
+        // 2c: Reference definition formed after unclosed HTML comment inside list item.
+        check_trace(
+            "- <!--\n[}\n",
+            &[FuzzStep::Lone(Edit::insert(10, "]:u"))],
+            short,
+        )
+        .unwrap();
+
+        // 2d: Pierced container opening-line trailing space and `block_bounds_at(0)`.
+        check_trace("a: - \n ", &[FuzzStep::Lone(Edit::insert(1, "\n"))], short).unwrap();
+        let mut sess_d = open("a: - \n ", DialectProfile::core(), short);
+        let (snap_d, _) = sess_d
+            .submit_edits(sess_d.revision(), &[Edit::insert(1, "\n")])
+            .unwrap();
+        assert_eq!(snap_d.block_bounds_at(0), Some(Bounds::new(0, 6)));
+
+        // 3a: Multi-tile ListItem task status deletion updates all tiles reading outer ListItem shell.
+        for (lo, hi) in [(6usize, 8usize), (7usize, 9usize)] {
+            check_trace(
+                "- 1. [x] c\n😀",
+                &[FuzzStep::Lone(Edit::delete(lo, hi))],
+                short,
+            )
+            .unwrap();
+            let mut sess_a = open("- 1. [x] c\n😀", DialectProfile::core(), short);
+            let (snap_a, diff_a) = sess_a
+                .submit_edits(sess_a.revision(), &[Edit::delete(lo, hi)])
+                .unwrap();
+            assert_eq!(snap_a.tile_count(), 2);
+            assert_eq!(diff_a.tiles.len(), 2, "lo={lo} hi={hi}: {:?}", diff_a.tiles);
+        }
+
+        // 3b: Surviving tiles whose lowered AST, LeafPiece, and Tokens are unchanged emit no false Cause::Structure.
+        let non_struct_cases: &[(&str, usize, usize, &str)] = &[
+            (" i``` f```", 5, 6, "\n"),
+            ("```st\n\r ", 3, 6, "!["),
+            ("[d]: ]", 4, 5, "\n"),
+            (">```\n~", 4, 6, "\r"),
+        ];
+        for &(src, start, end, txt) in non_struct_cases {
+            check_trace(
+                src,
+                &[FuzzStep::Lone(Edit::replace(start, end, txt))],
+                short,
+            )
+            .unwrap();
+            let mut sess_b = open(src, DialectProfile::core(), short);
+            let (_, diff_b) = sess_b
+                .submit_edits(sess_b.revision(), &[Edit::replace(start, end, txt)])
+                .unwrap();
+            assert!(!diff_b.tiles.is_empty(), "src={src:?}: {:?}", diff_b.tiles);
+            assert!(
+                !diff_b.tiles[0].causes.has(Cause::Structure),
+                "unexpected Cause::Structure on {src:?} ({start}..{end} -> {txt:?}): {:?}",
+                diff_b.tiles
+            );
+        }
+
+        // 4a: Padded trailing `TableCell` bounds & `cell_column_at` when `\n\n` shares the row tail piece.
+        check_trace(
+            "| c1 | c2 |\n| - | - |\n| v1 | v2 |\nx+^[@a 1abcde#id <!-- xi==nopqrstuvwxyz0123456789\n\n[^fn]: note\n",
+            &[FuzzStep::Lone(Edit::insert(41, "{.cls} "))],
+            short,
+        )
+        .unwrap();
+
+        // 4b: Top-level `FoldedVeilSubtree` unveiling across `SwitchProfile` and line-start whitespace.
+        let veil_doc = format!(
+            "*x ```\n{}::: box\ninner\n:::\n {} ![[embed.png]] {} ``` e*\n",
+            "w1234 ".repeat(40),
+            "w5678 ".repeat(12),
+            "w9012 ".repeat(40),
+        );
+        check_trace(
+            &veil_doc,
+            &[
+                FuzzStep::SwitchProfile(2),
+                FuzzStep::SwitchProfile(0),
+                FuzzStep::Lone(Edit::insert(15, "```\n")),
+            ],
+            short,
+        )
+        .unwrap();
+
+        // 4c: `next_active_inline_piece` `!all_plain_prose` monoid homomorphism inside multi-piece `Cite`.
+        let cite_doc = format!(
+            "@k [{} @kd {}] {}\n",
+            "word ".repeat(80),
+            "word ".repeat(60),
+            "word ".repeat(10),
+        );
+        let cite_pos = cite_doc.len() - 75;
+        check_trace(
+            &cite_doc,
+            &[
+                FuzzStep::Lone(Edit::replace(cite_pos, cite_pos + 3, "e\u{301}")),
+                FuzzStep::Lone(Edit::replace(15, 18, "1. ")),
+            ],
+            short,
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn seam_construct_set_matches_baseline() {
+    let snippets: &[&str] = &[
+        "[[p @k s](u @k]",
+        "[@a [p. 4]; [[@b](x @c]]",
+        "\\```b``",
+        "\\***b**",
+        "\\~~~b~~",
+        "\\==b==",
+        "[label *em*](https://ex.am \"t\")",
+        "![alt](pic.avif){.cls #id k=\"v\"}",
+        "![[note|alias]]",
+        "`` a ` b ``",
+        "$x + 1$",
+        "$$a + b$$",
+        "<https://ex.am/a>",
+        "user.name+1@ex.am",
+        "@#sec-id#",
+    ];
+    for &pad_ch in &["+", "a"] {
+        for &snippet in snippets {
+            // 1. Short CDC mode (~32..64-byte piece seams): slide across every offset 0..48.
+            for lead_n in 0..48usize {
+                let full = format!("{}{snippet}{}", pad_ch.repeat(lead_n), pad_ch.repeat(64));
+                let expected = baseline_parse(&full);
+                let open_snap = open(&full, DialectProfile::core(), true).snapshot();
+                assert_eq!(
+                    open_snap.materialize_ast(),
+                    expected,
+                    "short seam mismatch pad={pad_ch:?} lead={lead_n} snippet={snippet:?}"
+                );
+            }
+            // 2. Default CDC mode (~512..1024-byte piece seams): slide across 1004..1036.
+            for step_i in 0..=16usize {
+                let lead_n = 1004 + step_i * 2;
+                let full = format!("{}{snippet}{}", pad_ch.repeat(lead_n), pad_ch.repeat(1100));
+                let expected = baseline_parse(&full);
+                assert_eq!(
+                    markdown_core::parse(&full),
+                    expected,
+                    "default parse seam mismatch pad={pad_ch:?} lead={lead_n} snippet={snippet:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn omit_skeleton_and_wide_quoted_holes_hold() {
+    // 1. OmitText vs Full structural identity on anchor attachment, HTML comments, topics, and frontmatter.
+    let cases: &[&str] = &[
+        "## Heading {#first}\n\n#second#\n",
+        "a\nb {#c}\n---\n",
+        "[span]{#id .cls} [span]{.cls#notid} `code`{#cid .cls}\n",
+        "- #item_id# {#attr_id}\n",
+        "<!-- sole comment -->\n",
+        "<!-- multi\nline\ncomment -->\n",
+        "---\ntitle: hello\n---\n\n#topic and [[Note]]{.\tliteral} ![[Note|20x30]]{width=50%}\n",
+    ];
+    for &doc in cases {
+        let session = open(doc, DialectProfile::core(), true);
+        let snap = session.snapshot();
+        assert_eq!(
+            snap.materialize_ast(),
+            baseline_parse(doc),
+            "AST on {doc:?}"
+        );
+        checks::check_nodes(doc, &snap);
+        checks::check_tokens(doc, &snap);
+    }
+
+    // 2. Uncapped container-prefix hole horizon (> 20 KB and > 30 pieces inside nested blockquotes)
+    //    across code spans, HTML comments, inline formulas, and autolinks.
+    let mut quoted_body = String::new();
+    for line_idx in 0..400usize {
+        quoted_body.push_str(&format!(
+            "> > segment_{line_idx:03}_alpha_beta_delta_epsilon_zeta_eta_theta\n"
+        ));
+    }
+    assert!(quoted_body.len() > 20_000);
+
+    let wide_code = format!("> > ``start\n{quoted_body}> > end``\n");
+    let wide_comment = format!("> > <!-- start\n{quoted_body}> > end -->\n");
+    let wide_formula = format!("> > $start\n{quoted_body}> > end$\n");
+    let mut wide_url = String::from("> > https://example.com/");
+    for idx in 0..950usize {
+        wide_url.push_str(&format!("path_{idx:03}_segment_value/"));
+    }
+    wide_url.push_str("\n> > after\n");
+
+    for doc in [&wide_code, &wide_comment, &wide_formula, &wide_url] {
+        assert!(doc.len() > 20_000);
+        let session = Session::open(doc, DialectProfile::core()).expect("open wide quoted");
+        let snap = session.snapshot();
+        assert!(snap.piece_count() >= 16);
+        assert_eq!(snap.materialize_ast(), baseline_parse(doc));
+        checks::check_nodes(doc, &snap);
+        checks::check_tokens(doc, &snap);
+    }
+}
+
+#[test]
+fn veiled_middle_piece_clears_prior_cross_delim_opener() {
+    let prev_doc =
+        "e*猫 1. n) l](\nu`\ne|#*e*[l](u)  > q\n -*e*  |> 1. 1. n\n\n*e* 猫猫`c` q\n# h- |\n |\n# h q`c`猫\n";
+    let needle = " 1. n\n\n*e*";
+    let cut_at = prev_doc.find(needle).expect("needle");
+    let cut_end = cut_at + needle.len();
+    for short in [false, true] {
+        check_trace(
+            prev_doc,
+            &[
+                FuzzStep::Lone(Edit::replace(cut_at, cut_end, "[l](u) ")),
+                FuzzStep::Lone(Edit::replace(cut_at, cut_at + "[l](u) ".len(), needle)),
+            ],
+            short,
+        )
+        .unwrap();
     }
 }

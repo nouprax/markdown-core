@@ -371,6 +371,73 @@ fn find_row_cut(
     start_mid_cell: bool,
 ) -> (RowCutPick, usize) {
     let (row_cells, row_bytes) = limits.row_limits;
+    if row_bytes == 0 {
+        let Some(prior_fn) = limits.prior_cut else {
+            return (RowCutPick::Whole, 0);
+        };
+        if line_no_eol.saturating_sub(from) <= 1 || prior_fn(from + 1, line_no_eol).is_none() {
+            return (RowCutPick::Whole, 0);
+        }
+        let mut cur = store.cursor_in(Bounds::new(from, line_no_eol));
+        if !start_mid_cell {
+            while matches!(cur.peek(), Some(b' ' | b'\t')) {
+                cur.step(1);
+            }
+            if cur.peek() == Some(b'|') {
+                cur.step(1);
+            }
+        }
+        let mut cell_start = cur.pos();
+        let mut prev_slash = start_mid_cell && from > 0 && store.byte_at(from - 1) == Some(b'\\');
+        while let Some(byte) = cur.peek() {
+            let pos = cur.pos();
+            if byte == b'|' && !prev_slash {
+                if let Some(table) = table_opt {
+                    if let Some((cut_at, cut_read_to)) = pick_prose_slice_cut(
+                        store,
+                        table,
+                        (cell_start.max(from), pos),
+                        (0, Some(prior_fn)),
+                        false,
+                        RuleId::TABLE_CELL,
+                    ) {
+                        if cut_at > from && cut_at < pos {
+                            return (RowCutPick::MidCell { cut_at }, cut_read_to);
+                        }
+                    }
+                }
+                cur.step(1);
+                let after_pipe = cur.pos();
+                let rest_ws = skip_spaces_tabs(store, after_pipe, line_no_eol);
+                if rest_ws >= line_no_eol {
+                    break;
+                }
+                if after_pipe > from && prior_fn(after_pipe, after_pipe + 1) == Some(after_pipe) {
+                    return (RowCutPick::AfterPipe { cut_at: after_pipe }, rest_ws + 1);
+                }
+                cell_start = after_pipe;
+                prev_slash = false;
+                continue;
+            }
+            prev_slash = byte == b'\\';
+            cur.step(1);
+        }
+        if let Some(table) = table_opt {
+            if let Some((cut_at, cut_read_to)) = pick_prose_slice_cut(
+                store,
+                table,
+                (cell_start.max(from), line_no_eol),
+                (0, Some(prior_fn)),
+                false,
+                RuleId::TABLE_CELL,
+            ) {
+                if cut_at > from && cut_at < line_no_eol {
+                    return (RowCutPick::MidCell { cut_at }, cut_read_to);
+                }
+            }
+        }
+        return (RowCutPick::Whole, 0);
+    }
     let cell_span = limits.prose_span.max(row_bytes / 2);
     let max_cell = SliceLimits::most_span(cell_span).max(8);
     if line_no_eol.saturating_sub(from) <= row_bytes && line_no_eol.saturating_sub(from) <= max_cell

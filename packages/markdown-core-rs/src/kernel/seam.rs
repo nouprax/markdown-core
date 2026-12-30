@@ -1,9 +1,9 @@
 //! Mode-exact seam-fusing closer monoids, coordinate-free stack-transfer
-//! summaries, and multi-piece [`SliceAhead`] (`impl SpanOps`) (`L2`).
+//! summaries, and multi-piece [`SeamTreeCtx`] (`SpanOps` engine) (`L2`).
 //!
 //! Zero Markdown construct grammar lives here: every monoid summarizes pure
 //! byte transitions or coordinate-free `BraEntry` / `DelimEntry` stack
-//! transfers over [`SumTree`], and [`SliceAhead`] answers [`SpanOps`] queries
+//! transfers over [`SumTree`], and [`SeamTreeCtx`] answers [`SpanOps`] queries
 //! in `O(log P)` across arbitrary UTF-8 piece cuts.
 
 use super::pair::{
@@ -23,7 +23,6 @@ use crate::util::constant::RESOURCE_DESTINATION_BALANCE_MAX;
 use crate::util::parts::{scan_str_delims_cur, StrMark};
 use crate::util::row::RowScan;
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 pub const RAW_CLOSE_HTML_COMMENT: u8 = 0;
 pub const RAW_CLOSE_HTML_PI: u8 = 1;
@@ -2105,24 +2104,15 @@ pub fn delim_prefix_item_count(tree: &SumTree<DelimEntry>, keep_delims: u32) -> 
     }
     let (floor_offset, work_tree) = if root.has_floor {
         let mut floor_idx = None;
-        tree.walk(0, &mut |visit| match visit {
-            Visit::Tree {
-                stats,
-                first,
-                count,
-                ..
-            } => {
-                if !stats.has_floor {
-                    return Walk::Pass;
-                }
-                let after = tree.suffix(first + count);
-                if delim_stats(&after).has_floor {
-                    Walk::Pass
-                } else {
+        tree.walk_back(tree.count(), &mut |visit| match visit {
+            Visit::Tree { stats, .. } => {
+                if stats.has_floor {
                     Walk::Open
+                } else {
+                    Walk::Pass
                 }
             }
-            Visit::Item { item, index, .. } => match &**item {
+            Visit::Item { item, index, .. } => match **item {
                 DelimEntry::ScopeFloor { .. } => {
                     floor_idx = Some(index);
                     Walk::Stop
@@ -2141,6 +2131,35 @@ pub fn delim_prefix_item_count(tree: &SumTree<DelimEntry>, keep_delims: u32) -> 
     work_tree
         .seek::<TopDelimCountView>(|v| v.0 > keep_delims)
         .map_or(tree.count(), |p| floor_offset + p.index)
+}
+
+/// Checks whether any item in `tree[from_idx..]` sets `has_word_barrier` in `O(log K)` with zero allocation.
+fn has_word_barrier_from(tree: &SumTree<DelimEntry>, from_idx: usize) -> bool {
+    if from_idx >= tree.count() {
+        return false;
+    }
+    let mut found = false;
+    tree.walk(from_idx, &mut |visit| match visit {
+        Visit::Tree { stats, first, .. } => {
+            if !stats.has_word_barrier {
+                Walk::Pass
+            } else if first >= from_idx {
+                found = true;
+                Walk::Stop
+            } else {
+                Walk::Open
+            }
+        }
+        Visit::Item { item, index, .. } => {
+            if index >= from_idx && item.stats().has_word_barrier {
+                found = true;
+                Walk::Stop
+            } else {
+                Walk::Pass
+            }
+        }
+    });
+    found
 }
 
 /// Composes `below` (floor-free or above the rightmost `ScopeFloor`) with `(popped_delims, pushed_delims)`
@@ -2193,7 +2212,7 @@ pub fn compose_delim_transfer(
     let aim_nth = work_root.top_delim_count - popped_delims + 1;
     let place = work_tree.seek::<TopDelimCountView>(|v| v.0 >= aim_nth)?;
     let mut kept = work_tree.prefix(place.index);
-    if delim_stats(&work_tree.suffix(place.index + 1)).has_word_barrier {
+    if has_word_barrier_from(&work_tree, place.index + 1) {
         kept = push_idempotent_word_break(&kept);
     }
     let tail = concat_delim(&kept, pushed_delims);
@@ -2211,6 +2230,7 @@ pub fn compose_delim_transfer(
 pub struct DelimTransfer {
     pub is_non_vacant: bool,
     pub mutates_floor_meta: bool,
+    pub probes_floor_meta: bool,
     pub popped_floors: u32,
     pub lead_wb: bool,
     pub had_wb: bool,
@@ -2242,6 +2262,8 @@ impl TreeStats for DelimTransfer {
             return self.clone();
         }
         let mutates_floor_meta = self.mutates_floor_meta || right.mutates_floor_meta;
+        let probes_floor_meta =
+            mutates_floor_meta || self.probes_floor_meta || right.probes_floor_meta;
         let l_stats = delim_stats(&self.pushed);
         let r_stats = delim_stats(&right.pushed);
         let self_wb = self.had_wb || self.lead_wb || l_stats.has_word_barrier;
@@ -2303,6 +2325,7 @@ impl TreeStats for DelimTransfer {
             return Self {
                 is_non_vacant: true,
                 mutates_floor_meta,
+                probes_floor_meta,
                 popped_floors: self.popped_floors,
                 lead_wb,
                 had_wb,
@@ -2366,6 +2389,7 @@ impl TreeStats for DelimTransfer {
             return Self {
                 is_non_vacant: true,
                 mutates_floor_meta,
+                probes_floor_meta,
                 popped_floors: self.popped_floors,
                 lead_wb: self.lead_wb,
                 had_wb,
@@ -2384,6 +2408,7 @@ impl TreeStats for DelimTransfer {
         Self {
             is_non_vacant: true,
             mutates_floor_meta,
+            probes_floor_meta,
             popped_floors: self.popped_floors + (pf2 - f1),
             lead_wb: self_wb || right.lead_wb,
             had_wb,
@@ -2562,6 +2587,7 @@ fn step_attr_byte(state: u8, byte: u8) -> u8 {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AttrCloseStats {
     pub table: [u8; ATTR_STATES],
+    pub anchor_mask: u16,
     pub has_eq_or_quote: bool,
 }
 
@@ -2578,6 +2604,7 @@ impl Default for AttrCloseStats {
         }
         Self {
             table,
+            anchor_mask: 0,
             has_eq_or_quote: false,
         }
     }
@@ -2598,6 +2625,7 @@ impl AttrCloseStats {
         if !mask.overlaps(ATTR_ACTIVE_MASK) {
             return Self {
                 table: [4, 4, 4, 5, 4, 5, 7, 7, 7, 9, 9, 11, 11],
+                anchor_mask: 0,
                 has_eq_or_quote: false,
             };
         }
@@ -2605,6 +2633,7 @@ impl AttrCloseStats {
             if mask.is_subset_of(ATTR_WS_MASK) {
                 return Self {
                     table: [0, 1, 1, ATTR_ABORT, 0, 0, 0, 0, 0, 9, 9, 11, 11],
+                    anchor_mask: 0,
                     has_eq_or_quote: false,
                 };
             }
@@ -2623,6 +2652,7 @@ impl AttrCloseStats {
                     end_st, end_st, end_st, st3, end_st, end_st, end_st, end_st, end_st, 9, 9, 11,
                     11,
                 ],
+                anchor_mask: 0,
                 has_eq_or_quote: false,
             };
         }
@@ -2637,6 +2667,9 @@ impl AttrCloseStats {
             while s < ATTR_STATES {
                 let cur = out.table[s];
                 if (cur as usize) < ATTR_STATES {
+                    if b == b'#' && cur <= 2 {
+                        out.anchor_mask |= 1u16 << s;
+                    }
                     out.table[s] = step_attr_byte(cur, b);
                 }
                 s += 1;
@@ -2661,10 +2694,14 @@ impl TreeStats for AttrCloseStats {
 
     fn combine(&self, right: &Self) -> Self {
         let mut table = [0u8; ATTR_STATES];
+        let mut anchor_mask = self.anchor_mask;
         let mut s = 0usize;
         while s < ATTR_STATES {
             let mid = self.table[s];
             table[s] = if (mid as usize) < ATTR_STATES {
+                if (right.anchor_mask & (1u16 << mid)) != 0 {
+                    anchor_mask |= 1u16 << s;
+                }
                 right.table[mid as usize]
             } else {
                 mid
@@ -2673,6 +2710,7 @@ impl TreeStats for AttrCloseStats {
         }
         Self {
             table,
+            anchor_mask,
             has_eq_or_quote: self.has_eq_or_quote || right.has_eq_or_quote,
         }
     }
@@ -2680,7 +2718,7 @@ impl TreeStats for AttrCloseStats {
     fn flow(&self, (): ()) {}
 }
 
-/// Coordinate-free per-piece monoid payload shared between [`SeamPiece`] (`L2`) and `PieceRecord` (`L4`).
+/// Coordinate-free per-piece monoid payload stored in `PieceRecord` (`L4`).
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PieceSeam {
@@ -2913,19 +2951,62 @@ impl PieceSeam {
     }
 }
 
-/// Trait implemented by [`SeamPiece`] (`L2`) and `PieceRecord` (`L4`) so one generic
-/// [`SeamTreeCtx`] executes all `O(log P)` [`SpanOps`] walks without duplicating code.
-pub trait HasSeamPiece {
+/// Constant idempotent [`BraTransfer`] of an interior veiled-middle piece.
+pub const VEILED_MID_BRA: BraTransfer = BraTransfer {
+    is_non_vacant: true,
+    flow: BraFlow {
+        text_entry_and_exit: true,
+        has_unmatched_ket_past_popped: false,
+        depends_on_bra_ctx: false,
+        recorded_bra_ctx: 0,
+        popped_bras: 0,
+    },
+    min_entry_bras: 0,
+    max_entry_bras: u32::MAX,
+    depth_labels: DepthLabels::VACANT,
+    pushed: SumTree::VACANT,
+};
+
+/// Constant idempotent [`DelimTransfer`] of an interior veiled-middle piece.
+pub const VEILED_MID_DELIM: DelimTransfer = DelimTransfer {
+    is_non_vacant: true,
+    mutates_floor_meta: false,
+    probes_floor_meta: false,
+    popped_floors: 0,
+    lead_wb: false,
+    had_wb: false,
+    flow: DelimFlow {
+        popped_delims: 0,
+        exposed_delim_close_mask: 0,
+        exposed_word_close_mask: 0,
+        past_popped_delim_close_mask: 0,
+        past_popped_word_close_mask: 0,
+    },
+    pushed: SumTree::VACANT,
+};
+
+/// Trait implemented by `PieceRecord` (`L4`) so one generic
+/// [`SeamTreeCtx`] executes all `O(log P)` [`SpanOps`] walks.
+pub trait HasSeamPiece: TreeItem {
     fn piece_len(&self) -> usize;
     fn piece_seam(&self) -> &PieceSeam;
     fn piece_rel_holes(&self) -> &[Bounds] {
         &[]
     }
-    fn folded_seam_tree(&self) -> Option<&SumTree<Self>>
-    where
-        Self: TreeItem + Sized,
-    {
-        None
+    fn piece_bra(&self, _tag: Self::Tag) -> &BraTransfer {
+        &self.piece_seam().bra
+    }
+    fn piece_delim(&self, _tag: Self::Tag) -> &DelimTransfer {
+        &self.piece_seam().delim
+    }
+    fn piece_has_exhausted_inline(&self, _tag: Self::Tag) -> bool {
+        self.piece_seam().has_exhausted_inline
+    }
+    fn piece_has_veiled_lead(&self, _tag: Self::Tag) -> bool {
+        self.piece_seam().has_veiled_lead
+    }
+    fn piece_has_veiled_tail(&self, _tag: Self::Tag) -> bool {
+        self.piece_seam().has_veiled_tail
     }
 }
 
@@ -2934,36 +3015,7 @@ pub trait HasSeamStats: TreeStats {
     fn seam_stats(&self) -> &SeamStats;
 }
 
-/// Per-piece item stored inside [`SliceAhead`]'s [`SumTree<SeamPiece>`].
-#[derive(Clone, Debug)]
-pub struct SeamPiece {
-    pub owner: OwnerId,
-    pub bounds: Bounds,
-    pub seam: PieceSeam,
-}
-
-impl core::ops::Deref for SeamPiece {
-    type Target = PieceSeam;
-
-    #[inline]
-    fn deref(&self) -> &PieceSeam {
-        &self.seam
-    }
-}
-
-impl HasSeamPiece for SeamPiece {
-    #[inline]
-    fn piece_len(&self) -> usize {
-        self.bounds.end.saturating_sub(self.bounds.start)
-    }
-
-    #[inline]
-    fn piece_seam(&self) -> &PieceSeam {
-        &self.seam
-    }
-}
-
-/// Combined [`TreeStats`] summary for [`SeamPiece`] (and embedded inside `TileStats`).
+/// Combined [`TreeStats`] summary embedded inside `TileStats`.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SeamStats {
@@ -3031,14 +3083,6 @@ impl TreeStats for SeamStats {
     }
 
     fn flow(&self, (): ()) {}
-}
-
-impl TreeItem for SeamPiece {
-    type Stats = SeamStats;
-
-    fn stats(&self) -> SeamStats {
-        self.seam.to_seam_stats(self.piece_len())
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -3119,7 +3163,7 @@ impl<S: HasSeamStats> View<S> for SeamEscAmpView {
     }
 }
 
-pub fn walk_tree_span<'a, T: TreeItem>(
+fn walk_flat_span<'a, T: TreeItem>(
     tree: &'a SumTree<T>,
     lo: usize,
     hi: usize,
@@ -3148,56 +3192,6 @@ pub fn walk_tree_span<'a, T: TreeItem>(
     });
 }
 
-fn walk_folded_sub<'a, T>(
-    sub: &'a SumTree<T>,
-    visit_fn: &mut impl FnMut(Visit<'a, T>) -> Walk,
-) -> bool
-where
-    T: TreeItem + HasSeamPiece,
-{
-    let Some(sub_stats) = sub.stats() else {
-        return false;
-    };
-    match visit_fn(Visit::Tree {
-        stats: sub_stats,
-        flow: Default::default(),
-        first: 0,
-        count: sub.count(),
-    }) {
-        Walk::Pass => false,
-        Walk::Stop => true,
-        Walk::Open => {
-            let mut stopped = false;
-            sub.walk(0, &mut |sub_visit| match sub_visit {
-                Visit::Tree { .. } => {
-                    let act = visit_fn(sub_visit);
-                    if matches!(act, Walk::Stop) {
-                        stopped = true;
-                    }
-                    act
-                }
-                Visit::Item { item: sub_item, .. } => {
-                    if let Some(nested) = sub_item.folded_seam_tree() {
-                        if walk_folded_sub(nested, visit_fn) {
-                            stopped = true;
-                            Walk::Stop
-                        } else {
-                            Walk::Pass
-                        }
-                    } else {
-                        let act = visit_fn(sub_visit);
-                        if matches!(act, Walk::Stop) {
-                            stopped = true;
-                        }
-                        act
-                    }
-                }
-            });
-            stopped
-        }
-    }
-}
-
 fn find_tick_in_span<T>(
     tree: &SumTree<T>,
     lo: usize,
@@ -3208,11 +3202,11 @@ fn find_tick_in_span<T>(
     cur_base: &mut usize,
 ) -> Option<(usize, usize)>
 where
-    T: TreeItem + HasSeamPiece,
+    T: HasSeamPiece,
     T::Stats: HasSeamStats,
 {
     let mut cand_hit: Option<(usize, usize)> = None;
-    walk_tree_span(tree, lo, hi, &mut |visit| match visit {
+    walk_flat_span(tree, lo, hi, &mut |visit| match visit {
         Visit::Tree {
             stats,
             first,
@@ -3260,30 +3254,6 @@ where
                 inner_small: 0,
                 inner_max_wide: 0,
             };
-            if let Some(sub) = item.folded_seam_tree() {
-                if held_left
-                    .combine(&ps.ticks)
-                    .combine(&item_rw)
-                    .has_inner_len(open_ticks)
-                {
-                    if let Some(found) = find_tick_in_span(
-                        sub,
-                        0,
-                        sub.count(),
-                        open_ticks,
-                        after_ticks,
-                        held_left,
-                        cur_base,
-                    ) {
-                        cand_hit = Some(found);
-                        return Walk::Stop;
-                    }
-                    return Walk::Pass;
-                }
-                *held_left = held_left.combine(&ps.ticks);
-                *cur_base += item.piece_len();
-                return Walk::Pass;
-            }
             let exact_hit = if open_ticks <= 64 {
                 held_left
                     .combine(&ps.ticks)
@@ -3319,7 +3289,7 @@ pub fn compose_bra_tree_span<T>(
     hi: usize,
     entries: &mut SumTree<BraEntry>,
 ) where
-    T: TreeItem + HasSeamPiece,
+    T: HasSeamPiece,
     T::Stats: HasSeamStats,
 {
     if lo >= hi {
@@ -3327,7 +3297,7 @@ pub fn compose_bra_tree_span<T>(
     }
     let mut cur = entries.clone();
     let mut ok = true;
-    walk_tree_span(tree, lo, hi, &mut |visit| match visit {
+    walk_flat_span(tree, lo, hi, &mut |visit| match visit {
         Visit::Tree { stats, .. } => {
             if let Some(next) = stats.seam_stats().bra.compose_on(&cur) {
                 cur = next;
@@ -3337,8 +3307,8 @@ pub fn compose_bra_tree_span<T>(
                 Walk::Stop
             }
         }
-        Visit::Item { item, .. } => {
-            if let Some(next) = item.piece_seam().bra.compose_on(&cur) {
+        Visit::Item { item, tag, .. } => {
+            if let Some(next) = item.piece_bra(tag).compose_on(&cur) {
                 cur = next;
                 Walk::Pass
             } else {
@@ -3358,7 +3328,7 @@ pub fn compose_delim_tree_span<T>(
     hi: usize,
     entries: &mut SumTree<DelimEntry>,
 ) where
-    T: TreeItem + HasSeamPiece,
+    T: HasSeamPiece,
     T::Stats: HasSeamStats,
 {
     if lo >= hi {
@@ -3366,7 +3336,7 @@ pub fn compose_delim_tree_span<T>(
     }
     let mut cur = entries.clone();
     let mut ok = true;
-    walk_tree_span(tree, lo, hi, &mut |visit| match visit {
+    walk_flat_span(tree, lo, hi, &mut |visit| match visit {
         Visit::Tree { stats, .. } => {
             if let Some(next) = stats.seam_stats().delim.compose_on(&cur) {
                 cur = next;
@@ -3376,8 +3346,8 @@ pub fn compose_delim_tree_span<T>(
                 Walk::Stop
             }
         }
-        Visit::Item { item, .. } => {
-            if let Some(next) = item.piece_seam().delim.compose_on(&cur) {
+        Visit::Item { item, tag, .. } => {
+            if let Some(next) = item.piece_delim(tag).compose_on(&cur) {
                 cur = next;
                 Walk::Pass
             } else {
@@ -3397,13 +3367,13 @@ macro_rules! seam_cur {
         $slot = $this.holes_in_window(win_b);
         match $slot {
             Some(ref hl) => $this.store.cursor_in_with_holes(win_b, hl.as_slice()),
-            None => $this.cursor(win_b),
+            None => $this.raw_cursor(win_b),
         }
     }};
 }
 
 /// Shared zero-allocation [`SpanOps`] query engine over any `SumTree<T>` where `T: HasSeamPiece`
-/// and `T::Stats: HasSeamStats` (used by both [`SliceAhead`] in `L2` and `TileTree` in `L4`).
+/// and `T::Stats: HasSeamStats` (used by `TileTree` in `L4`).
 pub struct SeamTreeCtx<'a, T: TreeItem> {
     pub store: &'a TextStore,
     pub holes: crate::text::HoleSlice<'a>,
@@ -3418,7 +3388,7 @@ where
     T::Stats: HasSeamStats,
 {
     #[inline]
-    pub fn cursor(&self, bounds: Bounds) -> RopeCursor<'a> {
+    fn raw_cursor(&self, bounds: Bounds) -> RopeCursor<'a> {
         self.store.cursor_in_with_holes(bounds, self.holes)
     }
 
@@ -3429,49 +3399,548 @@ where
         if !self.tree.stats().is_some_and(|s| s.seam_stats().has_holes) {
             return None;
         }
-        let (lo_idx, mut cur_bounds, first_item) = self.piece_at_offset(bounds.start)?;
-        let cap_end = bounds.end.min(bounds.start.saturating_add(8192));
-        let hi_idx = self
-            .piece_at_offset(cap_end.saturating_sub(1))
-            .map_or(lo_idx, |(i, _, _)| i)
-            .min(lo_idx + 8);
+        let (lo_idx, first_bounds, first_item) = self.piece_at_offset(bounds.start)?;
         let mut out = crate::text::HoleList::new();
-        for idx in lo_idx..=hi_idx {
-            let item = if idx == lo_idx {
-                first_item
-            } else {
-                let it = self.tree.item(idx)?;
-                cur_bounds = Bounds::new(cur_bounds.end, cur_bounds.end + it.piece_len());
-                it
-            };
-            for rh in item.piece_rel_holes() {
-                let s = (cur_bounds.start + rh.start).max(bounds.start);
-                let e = (cur_bounds.start + rh.end).min(bounds.end);
+        if bounds.end <= first_bounds.end {
+            for rh in first_item.piece_rel_holes() {
+                let s = (first_bounds.start + rh.start).max(bounds.start);
+                let e = (first_bounds.start + rh.end).min(bounds.end);
                 if s < e {
                     out.push_merged(Bounds::new(s, e));
                 }
             }
+            return (!out.is_empty()).then_some(out);
         }
+        let hi_idx = self
+            .piece_at_offset(bounds.end - 1)
+            .map_or(lo_idx, |(i, _, _)| i);
+        let mut cur_start = first_bounds.start;
+        self.tree.walk(lo_idx, &mut |visit| match visit {
+            Visit::Tree {
+                stats,
+                first,
+                count,
+                ..
+            } => {
+                if first > hi_idx {
+                    Walk::Stop
+                } else if !stats.seam_stats().has_holes && first + count <= hi_idx + 1 {
+                    cur_start += stats.seam_stats().bytes;
+                    Walk::Pass
+                } else {
+                    Walk::Open
+                }
+            }
+            Visit::Item { item, index, .. } => {
+                if index > hi_idx {
+                    return Walk::Stop;
+                }
+                let p_len = item.piece_len();
+                for rh in item.piece_rel_holes() {
+                    let s = (cur_start + rh.start).max(bounds.start);
+                    let e = (cur_start + rh.end).min(bounds.end);
+                    if s < e {
+                        out.push_merged(Bounds::new(s, e));
+                    }
+                }
+                cur_start += p_len;
+                Walk::Pass
+            }
+        });
         (!out.is_empty()).then_some(out)
     }
 
-    pub fn prev_non_hole_steps(&self, floor: usize, from: usize, steps: usize) -> usize {
-        let hl;
-        let cur = seam_cur!(self, Bounds::new(floor, from), hl);
-        let mut at = from;
-        let mut rem = steps;
-        while rem > 0 {
-            let Some((prev, _)) = cur.prev_pos_before(floor, at) else {
-                return floor;
-            };
-            at = prev;
-            rem -= 1;
+    fn item_hole_slice<'b>(
+        &'b self,
+        item: &T,
+        piece_start: usize,
+        bounds: Bounds,
+        scratch: &'b mut crate::text::HoleList,
+    ) -> crate::text::HoleSlice<'b> {
+        if !self.holes.is_empty() {
+            return self.holes;
         }
-        at
+        scratch.clear();
+        if bounds.start < bounds.end {
+            for rh in item.piece_rel_holes() {
+                let s = (piece_start + rh.start).max(bounds.start);
+                let e = (piece_start + rh.end).min(bounds.end);
+                if s < e {
+                    scratch.push_merged(Bounds::new(s, e));
+                }
+            }
+        }
+        scratch.as_slice()
     }
 
-    /// Returns `(piece_index, piece_doc_bounds, &T)` for the piece containing `offset`.
-    pub fn piece_at_offset(&self, offset: usize) -> Option<(usize, Bounds, &'a T)> {
+    pub fn prev_non_hole_pos_before(&self, floor: usize, at: usize) -> Option<(usize, u8)> {
+        if at <= floor {
+            return None;
+        }
+        if !self.holes.is_empty() || !self.tree.stats().is_some_and(|s| s.seam_stats().has_holes) {
+            let cur = self
+                .store
+                .cursor_in_with_holes(Bounds::new(floor, at), self.holes);
+            return cur.prev_pos_before(floor, at);
+        }
+        let (hi_idx, hi_bounds, first_item) = self.piece_at_offset(at - 1)?;
+        let mut scratch = crate::text::HoleList::new();
+        if floor >= hi_bounds.start {
+            let span_b = Bounds::new(floor, at);
+            let hs = self.item_hole_slice(first_item, hi_bounds.start, span_b, &mut scratch);
+            return self
+                .store
+                .cursor_in_with_holes(span_b, hs)
+                .prev_pos_before(floor, at);
+        }
+        let mut cur_end = hi_bounds.end;
+        let mut found: Option<(usize, u8)> = None;
+        self.tree.walk_back(hi_idx + 1, &mut |visit| match visit {
+            Visit::Tree { stats, .. } => {
+                if cur_end <= floor || found.is_some() {
+                    return Walk::Stop;
+                }
+                let ss = stats.seam_stats();
+                if ss.has_holes {
+                    Walk::Open
+                } else {
+                    let sub_start = cur_end.saturating_sub(ss.bytes);
+                    let lo = sub_start.max(floor);
+                    let hi = cur_end.min(at);
+                    if lo < hi {
+                        let pc = self.store.cursor_in_with_holes(
+                            Bounds::new(lo, hi),
+                            crate::text::HoleSlice::NONE,
+                        );
+                        if let Some(hit) = pc.prev_pos_before(lo, hi) {
+                            found = Some(hit);
+                            return Walk::Stop;
+                        }
+                    }
+                    cur_end = sub_start;
+                    Walk::Pass
+                }
+            }
+            Visit::Item { item, .. } => {
+                if cur_end <= floor || found.is_some() {
+                    return Walk::Stop;
+                }
+                let p_start = cur_end.saturating_sub(item.piece_len());
+                let lo = p_start.max(floor);
+                let hi = cur_end.min(at);
+                if lo < hi {
+                    let span_b = Bounds::new(lo, hi);
+                    let hs = self.item_hole_slice(item, p_start, span_b, &mut scratch);
+                    let pc = self.store.cursor_in_with_holes(span_b, hs);
+                    if let Some(hit) = pc.prev_pos_before(lo, hi) {
+                        found = Some(hit);
+                        return Walk::Stop;
+                    }
+                }
+                cur_end = p_start;
+                Walk::Pass
+            }
+        });
+        found
+    }
+
+    pub fn prev_non_hole_steps(&self, floor: usize, from: usize, steps: usize) -> usize {
+        if steps == 0 || from <= floor {
+            return from.max(floor);
+        }
+        if !self.holes.is_empty() || !self.tree.stats().is_some_and(|s| s.seam_stats().has_holes) {
+            let cur = self
+                .store
+                .cursor_in_with_holes(Bounds::new(floor, from), self.holes);
+            let mut at = from;
+            let mut rem = steps;
+            while rem > 0 {
+                let Some((prev, _)) = cur.prev_pos_before(floor, at) else {
+                    return floor;
+                };
+                at = prev;
+                rem -= 1;
+            }
+            return at;
+        }
+        let Some((hi_idx, hi_bounds, _)) = self.piece_at_offset(from - 1) else {
+            return floor;
+        };
+        let mut cur_end = hi_bounds.end;
+        let mut at = from;
+        let mut rem = steps;
+        let mut scratch = crate::text::HoleList::new();
+        self.tree.walk_back(hi_idx + 1, &mut |visit| match visit {
+            Visit::Tree { stats, .. } => {
+                if cur_end <= floor || rem == 0 {
+                    return Walk::Stop;
+                }
+                let ss = stats.seam_stats();
+                if ss.has_holes {
+                    Walk::Open
+                } else {
+                    let sub_start = cur_end.saturating_sub(ss.bytes);
+                    let lo = sub_start.max(floor);
+                    let hi = cur_end.min(at);
+                    if lo < hi {
+                        let pc = self.store.cursor_in_with_holes(
+                            Bounds::new(lo, hi),
+                            crate::text::HoleSlice::NONE,
+                        );
+                        let mut cur_at = hi;
+                        while rem > 0 {
+                            if let Some((prev, _)) = pc.prev_pos_before(lo, cur_at) {
+                                cur_at = prev;
+                                at = prev;
+                                rem -= 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    cur_end = sub_start;
+                    if rem == 0 {
+                        Walk::Stop
+                    } else {
+                        Walk::Pass
+                    }
+                }
+            }
+            Visit::Item { item, .. } => {
+                if cur_end <= floor || rem == 0 {
+                    return Walk::Stop;
+                }
+                let p_start = cur_end.saturating_sub(item.piece_len());
+                let lo = p_start.max(floor);
+                let hi = cur_end.min(at);
+                if lo < hi {
+                    let span_b = Bounds::new(lo, hi);
+                    let hs = self.item_hole_slice(item, p_start, span_b, &mut scratch);
+                    let pc = self.store.cursor_in_with_holes(span_b, hs);
+                    let mut cur_at = hi;
+                    while rem > 0 {
+                        if let Some((prev, _)) = pc.prev_pos_before(lo, cur_at) {
+                            cur_at = prev;
+                            at = prev;
+                            rem -= 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                cur_end = p_start;
+                if rem == 0 {
+                    Walk::Stop
+                } else {
+                    Walk::Pass
+                }
+            }
+        });
+        if rem > 0 {
+            floor
+        } else {
+            at
+        }
+    }
+
+    pub fn next_non_hole_bytes<const N: usize>(
+        &self,
+        from: usize,
+        host_end: usize,
+        buf: &mut [(usize, u8); N],
+    ) -> usize {
+        if N == 0 || from >= host_end {
+            return 0;
+        }
+        if !self.holes.is_empty() || !self.tree.stats().is_some_and(|s| s.seam_stats().has_holes) {
+            let mut cur = self
+                .store
+                .cursor_in_with_holes(Bounds::new(from, host_end), self.holes);
+            let mut filled = 0usize;
+            while filled < N {
+                let Some(b) = cur.peek() else {
+                    break;
+                };
+                buf[filled] = (cur.pos(), b);
+                filled += 1;
+                cur.step(1);
+            }
+            return filled;
+        }
+        let Some((lo_idx, first_bounds, first_item)) = self.piece_at_offset(from) else {
+            return 0;
+        };
+        let mut scratch = crate::text::HoleList::new();
+        let first_end = first_bounds.end.min(host_end);
+        let first_b = Bounds::new(from, first_end);
+        let first_hs = self.item_hole_slice(first_item, first_bounds.start, first_b, &mut scratch);
+        let mut f_cur = self.store.cursor_in_with_holes(first_b, first_hs);
+        let mut filled = 0usize;
+        while filled < N {
+            let Some(b) = f_cur.peek() else {
+                break;
+            };
+            buf[filled] = (f_cur.pos(), b);
+            filled += 1;
+            f_cur.step(1);
+        }
+        if filled == N || first_end >= host_end {
+            return filled;
+        }
+        let mut cur_start = first_bounds.end;
+        self.tree.walk(lo_idx + 1, &mut |visit| match visit {
+            Visit::Tree { stats, .. } => {
+                if cur_start >= host_end || filled == N {
+                    return Walk::Stop;
+                }
+                let ss = stats.seam_stats();
+                if ss.has_holes {
+                    Walk::Open
+                } else {
+                    let lim = (cur_start + ss.bytes).min(host_end);
+                    let mut pc = self.store.cursor_in_with_holes(
+                        Bounds::new(cur_start, lim),
+                        crate::text::HoleSlice::NONE,
+                    );
+                    while filled < N {
+                        let Some(b) = pc.peek() else {
+                            break;
+                        };
+                        buf[filled] = (pc.pos(), b);
+                        filled += 1;
+                        pc.step(1);
+                    }
+                    cur_start += ss.bytes;
+                    if filled == N || cur_start >= host_end {
+                        Walk::Stop
+                    } else {
+                        Walk::Pass
+                    }
+                }
+            }
+            Visit::Item { item, .. } => {
+                if cur_start >= host_end || filled == N {
+                    return Walk::Stop;
+                }
+                let p_len = item.piece_len();
+                let lim = (cur_start + p_len).min(host_end);
+                let span_b = Bounds::new(cur_start, lim);
+                let hs = self.item_hole_slice(item, cur_start, span_b, &mut scratch);
+                let mut pc = self.store.cursor_in_with_holes(span_b, hs);
+                while filled < N {
+                    let Some(b) = pc.peek() else {
+                        break;
+                    };
+                    buf[filled] = (pc.pos(), b);
+                    filled += 1;
+                    pc.step(1);
+                }
+                cur_start += p_len;
+                if filled == N || cur_start >= host_end {
+                    Walk::Stop
+                } else {
+                    Walk::Pass
+                }
+            }
+        });
+        filled
+    }
+
+    pub fn scan_lead_byte_run(
+        &self,
+        from: usize,
+        host_end: usize,
+        aim: u8,
+    ) -> Option<(usize, usize, usize, usize)> {
+        if from >= host_end {
+            return None;
+        }
+        let mut first_pos: Option<usize> = None;
+        let mut run_count = 0usize;
+        let mut last_aim_end = from;
+        let mut next_pos: Option<usize> = None;
+
+        if !self.holes.is_empty() || !self.tree.stats().is_some_and(|s| s.seam_stats().has_holes) {
+            let mut cur = self
+                .store
+                .cursor_in_with_holes(Bounds::new(from, host_end), self.holes);
+            while let Some(b) = cur.peek() {
+                let p = cur.pos();
+                if first_pos.is_none() {
+                    first_pos = Some(p);
+                }
+                if b == aim {
+                    run_count += 1;
+                    last_aim_end = p + 1;
+                    cur.step(1);
+                } else {
+                    next_pos = Some(p);
+                    break;
+                }
+            }
+            let fp = first_pos?;
+            return Some((fp, run_count, last_aim_end, next_pos.unwrap_or(host_end)));
+        }
+
+        let (lo_idx, first_bounds, first_item) = self.piece_at_offset(from)?;
+        let mut scratch = crate::text::HoleList::new();
+        let first_end = first_bounds.end.min(host_end);
+        {
+            let first_b = Bounds::new(from, first_end);
+            let first_hs =
+                self.item_hole_slice(first_item, first_bounds.start, first_b, &mut scratch);
+            let mut f_cur = self.store.cursor_in_with_holes(first_b, first_hs);
+            while let Some(b) = f_cur.peek() {
+                let p = f_cur.pos();
+                if first_pos.is_none() {
+                    first_pos = Some(p);
+                }
+                if b == aim {
+                    run_count += 1;
+                    last_aim_end = p + 1;
+                    f_cur.step(1);
+                } else {
+                    return Some((p.min(first_pos.unwrap_or(p)), run_count, last_aim_end, p));
+                }
+            }
+        }
+        if first_end < host_end {
+            let mut cur_start = first_bounds.end;
+            self.tree.walk(lo_idx + 1, &mut |visit| match visit {
+                Visit::Tree { stats, .. } => {
+                    if cur_start >= host_end || next_pos.is_some() {
+                        return Walk::Stop;
+                    }
+                    let ss = stats.seam_stats();
+                    if ss.has_holes {
+                        Walk::Open
+                    } else {
+                        let lim = (cur_start + ss.bytes).min(host_end);
+                        let mut pc = self.store.cursor_in_with_holes(
+                            Bounds::new(cur_start, lim),
+                            crate::text::HoleSlice::NONE,
+                        );
+                        while let Some(b) = pc.peek() {
+                            let p = pc.pos();
+                            if first_pos.is_none() {
+                                first_pos = Some(p);
+                            }
+                            if b == aim {
+                                run_count += 1;
+                                last_aim_end = p + 1;
+                                pc.step(1);
+                            } else {
+                                next_pos = Some(p);
+                                return Walk::Stop;
+                            }
+                        }
+                        cur_start += ss.bytes;
+                        Walk::Pass
+                    }
+                }
+                Visit::Item { item, .. } => {
+                    if cur_start >= host_end || next_pos.is_some() {
+                        return Walk::Stop;
+                    }
+                    let p_len = item.piece_len();
+                    let lim = (cur_start + p_len).min(host_end);
+                    let span_b = Bounds::new(cur_start, lim);
+                    let hs = self.item_hole_slice(item, cur_start, span_b, &mut scratch);
+                    let mut pc = self.store.cursor_in_with_holes(span_b, hs);
+                    while let Some(b) = pc.peek() {
+                        let p = pc.pos();
+                        if first_pos.is_none() {
+                            first_pos = Some(p);
+                        }
+                        if b == aim {
+                            run_count += 1;
+                            last_aim_end = p + 1;
+                            pc.step(1);
+                        } else {
+                            next_pos = Some(p);
+                            return Walk::Stop;
+                        }
+                    }
+                    cur_start += p_len;
+                    Walk::Pass
+                }
+            });
+        }
+        let fp = first_pos?;
+        Some((fp, run_count, last_aim_end, next_pos.unwrap_or(host_end)))
+    }
+
+    pub fn find_exact_tick_run_from(
+        &self,
+        scan_from: usize,
+        host_end: usize,
+        open_ticks: usize,
+    ) -> Option<Bounds> {
+        if open_ticks == 0 || scan_from >= host_end {
+            return None;
+        }
+        let (lo_idx, first_bounds, _) = self.piece_at_offset(scan_from)?;
+        let mut cur_start = first_bounds.start;
+        let mut cur_run_start = 0usize;
+        let mut cur_run_len = 0usize;
+        let mut cur_run_end = 0usize;
+        let mut found: Option<Bounds> = None;
+        let mut scratch = crate::text::HoleList::new();
+        self.tree.walk(lo_idx, &mut |visit| match visit {
+            Visit::Tree { .. } => {
+                if cur_start >= host_end || found.is_some() {
+                    Walk::Stop
+                } else {
+                    Walk::Open
+                }
+            }
+            Visit::Item { item, .. } => {
+                if cur_start >= host_end || found.is_some() {
+                    return Walk::Stop;
+                }
+                let p_len = item.piece_len();
+                let lo = cur_start.max(scan_from);
+                let hi = (cur_start + p_len).min(host_end);
+                if lo < hi {
+                    let span_b = Bounds::new(lo, hi);
+                    let hs = self.item_hole_slice(item, cur_start, span_b, &mut scratch);
+                    let mut pc = self.store.cursor_in_with_holes(span_b, hs);
+                    while let Some(b) = pc.peek() {
+                        let p = pc.pos();
+                        if b == b'`' {
+                            if cur_run_len == 0 {
+                                cur_run_start = p;
+                            }
+                            cur_run_len += 1;
+                            cur_run_end = p + 1;
+                            pc.step(1);
+                        } else {
+                            if cur_run_len == open_ticks {
+                                found = Some(Bounds::new(cur_run_start, cur_run_end));
+                                return Walk::Stop;
+                            }
+                            cur_run_len = 0;
+                            pc.step(1);
+                        }
+                    }
+                }
+                cur_start += p_len;
+                Walk::Pass
+            }
+        });
+        if found.is_some() {
+            found
+        } else if cur_run_len == open_ticks {
+            Some(Bounds::new(cur_run_start, cur_run_end))
+        } else {
+            None
+        }
+    }
+
+    pub fn piece_at_offset_with_tag(
+        &self,
+        offset: usize,
+    ) -> Option<(usize, Bounds, &'a T, T::Tag)> {
         if self.tree.is_vacant() || offset < self.base {
             return None;
         }
@@ -3481,31 +3950,24 @@ where
             return None;
         }
         let place = self.tree.seek::<SeamBytes>(|v| v.0 > rel)?;
-        let item = self.tree.item(place.index)?;
         let start = self.base + place.before.0;
         Some((
             place.index,
-            Bounds::new(start, start + item.piece_len()),
-            item,
+            Bounds::new(start, start + place.item.piece_len()),
+            place.item.as_ref(),
+            place.tag,
         ))
+    }
+
+    /// Returns `(piece_index, piece_doc_bounds, &T)` for the piece containing `offset`.
+    pub fn piece_at_offset(&self, offset: usize) -> Option<(usize, Bounds, &'a T)> {
+        let (idx, bounds, item, _) = self.piece_at_offset_with_tag(offset)?;
+        Some((idx, bounds, item))
     }
 
     #[inline]
     fn walk_span(&self, lo: usize, hi: usize, visit_fn: &mut impl FnMut(Visit<'a, T>) -> Walk) {
-        walk_tree_span(self.tree, lo, hi, &mut |visit| match visit {
-            Visit::Item { item, .. } => {
-                if let Some(sub) = item.folded_seam_tree() {
-                    if walk_folded_sub(sub, visit_fn) {
-                        Walk::Stop
-                    } else {
-                        Walk::Pass
-                    }
-                } else {
-                    visit_fn(visit)
-                }
-            }
-            Visit::Tree { .. } => visit_fn(visit),
-        });
+        walk_flat_span(self.tree, lo, hi, visit_fn);
     }
 
     /// Returns `(piece_doc_bounds, &T)` for piece `index` in `O(log P)`.
@@ -3557,123 +4019,6 @@ where
     }
 }
 
-/// Multi-piece [`SpanOps`] implementation over a persistent [`SumTree<SeamPiece>`] (`L2`).
-pub struct SliceAhead<'a> {
-    store: &'a TextStore,
-    holes: crate::text::HoleSlice<'a>,
-    base: usize,
-    tree: SumTree<SeamPiece>,
-    wide_ticks: WideTickIndex,
-    bra_bounds: BTreeMap<(OwnerId, u32), Bounds>,
-}
-
-impl<'a> SliceAhead<'a> {
-    /// Builds [`SliceAhead`] over hole-free `store` partitioned by monotonic UTF-8 boundaries `cuts`.
-    pub fn from_cuts(store: &'a TextStore, cuts: &[usize]) -> Self {
-        Self::from_cuts_with_holes(store, cuts, crate::text::HoleSlice::NONE)
-    }
-
-    /// Builds [`SliceAhead`] over `store` partitioned by monotonic UTF-8 boundaries `cuts`
-    /// (`cuts.len() >= 2`, `cuts[0] <= ... <= cuts[cuts.len() - 1]`) while skipping `holes`
-    /// zero-copy via [`RopeCursor`].
-    pub fn from_cuts_with_holes(
-        store: &'a TextStore,
-        cuts: &[usize],
-        holes: crate::text::HoleSlice<'a>,
-    ) -> Self {
-        let base = cuts.first().copied().unwrap_or(0);
-        let mut wide_ticks = WideTickIndex::default();
-        let mut items: Vec<Arc<SeamPiece>> = Vec::with_capacity(cuts.len().saturating_sub(1));
-        for (idx, pair) in cuts.windows(2).enumerate() {
-            let bounds = Bounds::new(pair[0], pair[1]);
-            let slice_s = store.cursor_in_with_holes(bounds, holes).slice_str(bounds);
-            let piece = SeamPiece {
-                owner: OwnerId((idx + 1) as u64),
-                bounds,
-                seam: PieceSeam::from_text_and_row(&slice_s, store.row(bounds)),
-            };
-            items.push(Arc::new(piece));
-        }
-        // Index all wide backtick runs (`> 64`), including cross-seam runs, in document offsets.
-        let end = cuts.last().copied().unwrap_or(base);
-        let mut cur = store.cursor_in_with_holes(Bounds::new(base, end), holes);
-        while !cur.at_end() {
-            if cur.peek() == Some(b'`') {
-                let run_start = cur.pos();
-                while cur.peek() == Some(b'`') {
-                    cur.step(1);
-                }
-                let run_end = cur.pos();
-                if run_end.saturating_sub(run_start) > 64 {
-                    wide_ticks.insert(run_end - run_start, Bounds::new(run_start, run_end));
-                }
-            } else {
-                cur.step(1);
-            }
-        }
-        Self {
-            store,
-            holes,
-            base,
-            tree: SumTree::from_items(&items),
-            wide_ticks,
-            bra_bounds: BTreeMap::new(),
-        }
-    }
-
-    #[inline]
-    pub fn ctx(&self) -> SeamTreeCtx<'_, SeamPiece> {
-        SeamTreeCtx {
-            store: self.store,
-            holes: self.holes,
-            base: self.base,
-            tree: &self.tree,
-            wide_ticks: &self.wide_ticks,
-        }
-    }
-
-    pub fn tree(&self) -> &SumTree<SeamPiece> {
-        &self.tree
-    }
-
-    pub fn record_bra(&mut self, owner: OwnerId, local_ord: u32, bounds: Bounds) {
-        self.bra_bounds.insert((owner, local_ord), bounds);
-    }
-
-    pub fn set_piece_transfers(
-        &mut self,
-        piece_index: usize,
-        bra: Option<BraTransfer>,
-        delim: Option<DelimTransfer>,
-        email: Option<EmailStats>,
-    ) {
-        if piece_index >= self.tree.count() {
-            return;
-        }
-        let Some(old) = self.tree.item(piece_index).cloned() else {
-            return;
-        };
-        let mut updated = (*old).clone();
-        if let Some(b) = bra {
-            updated.seam.bra = b;
-        }
-        if let Some(d) = delim {
-            updated.seam.delim = d;
-        }
-        if let Some(e) = email {
-            updated.seam.email = e;
-        }
-        let left = self.tree.prefix(piece_index);
-        let mid = SumTree::from_items(&[Arc::new(updated)]);
-        let right = self.tree.suffix(piece_index + 1);
-        self.tree = left.concat(&mid).concat(&right);
-    }
-
-    pub fn seam_word_has_at(&self, piece_index: usize) -> bool {
-        self.ctx().seam_word_has_at(piece_index)
-    }
-}
-
 impl<T> SeamTreeCtx<'_, T>
 where
     T: TreeItem + HasSeamPiece,
@@ -3685,54 +4030,46 @@ where
             return None;
         }
 
-        let hl_lead;
-        let mut lead_cur = seam_cur!(self, Bounds::new(from, host_end), hl_lead);
-        let mut from_pos = lead_cur.pos();
+        let (mut from_pos, lead_count, lead_end, after_lead) =
+            self.scan_lead_byte_run(from, host_end, b'`')?;
         if from_pos >= host_end {
             return None;
         }
-        if lead_cur.peek() == Some(b'`') {
-            let lead_start = lead_cur.pos();
-            while lead_cur.peek() == Some(b'`') {
-                lead_cur.step(1);
+        if lead_count > 0 {
+            if lead_count == open_ticks {
+                return Some(Bounds::new(from_pos, lead_end));
             }
-            let lead_end = lead_cur.pos();
-            if lead_end - lead_start == open_ticks {
-                return Some(Bounds::new(lead_start, lead_end));
-            }
-            from_pos = lead_end;
+            from_pos = after_lead;
             if from_pos >= host_end {
                 return None;
             }
         }
 
         if open_ticks > 64 && !self.wide_ticks.is_vacant() {
-            let hcur = self.cursor(Bounds::new(from_pos, host_end));
             if let Some(cand) = self.wide_ticks.find_in(from_pos, open_ticks, host_end) {
-                let before_ok = hcur
-                    .prev_pos_before(from_pos, cand.start)
+                let before_ok = self
+                    .prev_non_hole_pos_before(from_pos, cand.start)
                     .is_none_or(|(_, b)| b != b'`');
-                let after_ok = cand.end >= host_end
-                    || self.cursor(Bounds::new(cand.end, host_end)).peek() != Some(b'`');
+                let after_ok = cand.end >= host_end || {
+                    let mut one = [(0usize, 0u8); 1];
+                    self.next_non_hole_bytes(cand.end, host_end, &mut one) == 0 || one[0].1 != b'`'
+                };
                 if before_ok && after_ok {
                     return Some(cand);
                 }
             }
             if host_end - from_pos >= open_ticks {
                 let cand_start = self.prev_non_hole_steps(from_pos, host_end, open_ticks);
-                let mut tc = self.cursor(Bounds::new(cand_start, host_end));
-                if hcur
-                    .prev_pos_before(from_pos, cand_start)
+                if self
+                    .prev_non_hole_pos_before(from_pos, cand_start)
                     .is_none_or(|(_, b)| b != b'`')
-                    && tc.peek() == Some(b'`')
                 {
-                    let mut count = 0usize;
-                    while tc.peek() == Some(b'`') {
-                        tc.step(1);
-                        count += 1;
-                    }
-                    if tc.pos() == host_end && count == open_ticks {
-                        return Some(Bounds::new(cand_start, host_end));
+                    if let Some((_, count, _, end_after)) =
+                        self.scan_lead_byte_run(cand_start, host_end, b'`')
+                    {
+                        if end_after == host_end && count == open_ticks {
+                            return Some(Bounds::new(cand_start, host_end));
+                        }
                     }
                 }
             }
@@ -3823,22 +4160,10 @@ where
                         self.prev_non_hole_steps(from_pos, hit_base, back_ticks)
                     });
                     if let Some(scan_from) = cand_piece_start {
-                        let hl_sc;
-                        let mut sc = seam_cur!(self, Bounds::new(scan_from, host_end), hl_sc);
-                        while !sc.at_end() {
-                            if sc.peek() == Some(b'`') {
-                                let s = sc.pos();
-                                let mut count = 0usize;
-                                while sc.peek() == Some(b'`') {
-                                    sc.step(1);
-                                    count += 1;
-                                }
-                                if count == open_ticks {
-                                    return Some(Bounds::new(s, sc.pos()));
-                                }
-                            } else {
-                                sc.step(1);
-                            }
+                        if let Some(hit) =
+                            self.find_exact_tick_run_from(scan_from, host_end, open_ticks)
+                        {
+                            return Some(hit);
                         }
                     }
                 } else {
@@ -3855,22 +4180,10 @@ where
                         tp_bounds.start,
                         held_left.tail_ticks as usize,
                     );
-                    let hl_tail;
-                    let mut tc = seam_cur!(self, Bounds::new(back_start, host_end), hl_tail);
-                    while !tc.at_end() {
-                        if tc.peek() == Some(b'`') {
-                            let s = tc.pos();
-                            let mut count = 0usize;
-                            while tc.peek() == Some(b'`') {
-                                tc.step(1);
-                                count += 1;
-                            }
-                            if count == open_ticks {
-                                return Some(Bounds::new(s, tc.pos()));
-                            }
-                        } else {
-                            tc.step(1);
-                        }
+                    if let Some(hit) =
+                        self.find_exact_tick_run_from(back_start, host_end, open_ticks)
+                    {
+                        return Some(hit);
                     }
                 }
             }
@@ -4285,7 +4598,7 @@ where
         &self,
         from: usize,
         host_end: usize,
-    ) -> Option<Result<(usize, bool), Miss>> {
+    ) -> Option<Result<(usize, bool, bool), Miss>> {
         if from >= host_end {
             return Some(Err(Miss::Exhausted { read_to: host_end }));
         }
@@ -4293,6 +4606,7 @@ where
         let (end_idx, _, _) = self.piece_at_offset(host_end - 1)?;
         let mut state: u8 = 0;
         let mut has_eq_or_quote = false;
+        let mut has_anchor = false;
         let first_end = first_bounds.end.min(host_end);
 
         if from > first_bounds.start || first_end == host_end {
@@ -4303,9 +4617,12 @@ where
                 if matches!(b, b'=' | b'"' | b'\'') {
                     has_eq_or_quote = true;
                 }
+                if b == b'#' && state <= 2 {
+                    has_anchor = true;
+                }
                 state = step_attr_byte(state, b);
                 if state == ATTR_FOUND {
-                    return Some(Ok((pos + 1, has_eq_or_quote)));
+                    return Some(Ok((pos + 1, has_eq_or_quote, has_anchor)));
                 }
                 if state == ATTR_ABORT {
                     return Some(Err(Miss::Refused { at: pos }));
@@ -4330,8 +4647,9 @@ where
             (start_idx, first_bounds.start)
         };
         if walk_from <= end_idx && walk_from < self.tree.count() {
+            type AttrCloseRes = Option<Result<(usize, bool, bool), Miss>>;
             let walk_end = end_idx.min(self.tree.count() - 1) + 1;
-            let mut outcome: Option<Option<Result<(usize, bool), Miss>>> = None;
+            let mut outcome: Option<AttrCloseRes> = None;
             self.walk_span(walk_from, walk_end, &mut |visit| match visit {
                 Visit::Tree { stats, .. } => {
                     if (state as usize) >= ATTR_STATES || cur_base >= host_end {
@@ -4343,6 +4661,8 @@ where
                     }
                     let next = ss.attr_close.table[state as usize];
                     if (next as usize) < ATTR_STATES {
+                        has_anchor =
+                            has_anchor || (ss.attr_close.anchor_mask & (1u16 << state)) != 0;
                         state = next;
                         has_eq_or_quote = has_eq_or_quote || ss.attr_close.has_eq_or_quote;
                         cur_base += ss.bytes;
@@ -4364,6 +4684,8 @@ where
                     if lim == item_end && (state as usize) < ATTR_STATES {
                         let next = ps.attr_close.table[state as usize];
                         if (next as usize) < ATTR_STATES {
+                            has_anchor =
+                                has_anchor || (ps.attr_close.anchor_mask & (1u16 << state)) != 0;
                             state = next;
                             has_eq_or_quote = has_eq_or_quote || ps.attr_close.has_eq_or_quote;
                             cur_base = item_end;
@@ -4381,9 +4703,12 @@ where
                         if matches!(b, b'=' | b'"' | b'\'') {
                             has_eq_or_quote = true;
                         }
+                        if b == b'#' && state <= 2 {
+                            has_anchor = true;
+                        }
                         state = step_attr_byte(state, b);
                         if state == ATTR_FOUND {
-                            outcome = Some(Some(Ok((pos + 1, has_eq_or_quote))));
+                            outcome = Some(Some(Ok((pos + 1, has_eq_or_quote, has_anchor))));
                             return Walk::Stop;
                         }
                         if state == ATTR_ABORT {
@@ -4437,7 +4762,7 @@ where
             return Some(Vec::new());
         }
         let (start_idx, first_bounds, first_piece) = self.piece_at_offset(bounds.start)?;
-        if bounds.end <= first_bounds.end && first_piece.folded_seam_tree().is_none() {
+        if bounds.end <= first_bounds.end {
             if !first_piece.piece_seam().has_esc_or_amp {
                 return Some(Vec::new());
             }
@@ -4522,20 +4847,28 @@ where
                 hit_ket: false,
             };
         }
-        let mut cur = self.cursor(Bounds::new(from, host_end));
-        let short = !(cur.left() >= 4
-            && matches!(cur.peek(), Some(b'w' | b'W'))
-            && matches!(cur.peek_rel(1), Some(b'w' | b'W'))
-            && matches!(cur.peek_rel(2), Some(b'w' | b'W'))
-            && cur.peek_rel(3) == Some(b'.'));
+        let mut head = [(0usize, 0u8); 5];
+        let head_n = self.next_non_hole_bytes(from, host_end, &mut head);
+        if head_n == 0 {
+            return UrlExtent {
+                end: from,
+                read_to: (from + 1).min(host_end),
+                valid: false,
+                hit_ket: false,
+            };
+        }
+        let short = !(head_n >= 4
+            && matches!(head[0].1, b'w' | b'W')
+            && matches!(head[1].1, b'w' | b'W')
+            && matches!(head[2].1, b'w' | b'W')
+            && head[3].1 == b'.');
 
         if !short {
-            let mut wcur = cur;
-            wcur.step(4);
-            let mut wp = wcur.pos();
+            let mut wp = if head_n >= 5 { head[4].0 } else { host_end };
             if let Some((w_idx, fp_bounds, _)) = self.piece_at_offset(wp) {
                 let fp_lim = fp_bounds.end.min(host_end);
-                let mut fcur = self.cursor(Bounds::new(wp, fp_lim));
+                let hl_f;
+                let mut fcur = seam_cur!(self, Bounds::new(wp, fp_lim), hl_f);
                 while matches!(fcur.peek(), Some(b' ' | b'\t')) {
                     fcur.step(1);
                 }
@@ -4560,7 +4893,8 @@ where
                             Visit::Item { item, .. } => {
                                 let item_end = cur_base + item.piece_len();
                                 let lim = item_end.min(host_end);
-                                let mut ic = self.cursor(Bounds::new(cur_base, lim));
+                                let hl_i;
+                                let mut ic = seam_cur!(self, Bounds::new(cur_base, lim), hl_i);
                                 while matches!(ic.peek(), Some(b' ' | b'\t')) {
                                     ic.step(1);
                                 }
@@ -4586,7 +4920,11 @@ where
             }
         }
 
-        let first_w = url_cursor_host_width(&cur);
+        let first_pos = head[0].0;
+        let first_lim = (first_pos + 4).min(host_end);
+        let hl_fw;
+        let f_cur = seam_cur!(self, Bounds::new(first_pos, first_lim), hl_fw);
+        let first_w = url_cursor_host_width(&f_cur);
         if first_w == 0 {
             return UrlExtent {
                 end: from,
@@ -4595,12 +4933,18 @@ where
                 hit_ket: false,
             };
         }
-        cur.step(first_w);
         let mut dom_dots = 0u32;
         let mut penult_under = false;
         let mut last_under = false;
         let mut dom_slash = false;
-        let after_first = cur.pos();
+        let mut nxt = [(0usize, 0u8); 1];
+        let after_first = if self.next_non_hole_bytes(first_pos + first_w, host_end, &mut nxt) == 1
+        {
+            nxt[0].0
+        } else {
+            host_end
+        };
+        let mut domain_stop = after_first;
 
         if after_first < host_end {
             if let Some((s_idx, fp_bounds, _)) = self.piece_at_offset(after_first) {
@@ -4608,7 +4952,8 @@ where
                     .piece_at_offset(host_end - 1)
                     .map_or(s_idx, |(idx, _, _)| idx);
                 let fp_end = fp_bounds.end.min(host_end);
-                let mut dcur = self.cursor(Bounds::new(after_first, fp_end));
+                let hl_d;
+                let mut dcur = seam_cur!(self, Bounds::new(after_first, fp_end), hl_d);
                 let mut stopped = false;
                 while !dcur.at_end() {
                     if dcur.peek() == Some(b'\\') {
@@ -4689,7 +5034,8 @@ where
                                 cur_base = item_end;
                                 return Walk::Pass;
                             }
-                            let mut ic = self.cursor(Bounds::new(cur_base, lim));
+                            let hl_ic;
+                            let mut ic = seam_cur!(self, Bounds::new(cur_base, lim), hl_ic);
                             while !ic.at_end() {
                                 if dom_slash {
                                     dom_slash = false;
@@ -4734,20 +5080,26 @@ where
                         }
                     });
                 }
-                cur.advance_to(domain_pos);
+                domain_stop = if self.next_non_hole_bytes(domain_pos, host_end, &mut nxt) == 1 {
+                    nxt[0].0
+                } else {
+                    host_end
+                };
             }
         }
 
-        let mut domain_stop = cur.pos();
         if dom_slash && domain_stop > from {
             domain_stop = self.prev_non_hole_steps(from, domain_stop, 1);
         }
         if last_under || penult_under || (!short && dom_dots == 0) {
+            let mut ket_b = [(0usize, 0u8); 1];
+            let hit_ket = self.next_non_hole_bytes(domain_stop, host_end, &mut ket_b) == 1
+                && ket_b[0].1 == b']';
             return UrlExtent {
                 end: from,
                 read_to: (domain_stop + 1).min(host_end),
                 valid: false,
-                hit_ket: self.cursor(Bounds::new(domain_stop, host_end)).peek() == Some(b']'),
+                hit_ket,
             };
         }
 
@@ -4804,7 +5156,8 @@ where
                             return Walk::Pass;
                         }
                     }
-                    let mut pc = self.cursor(Bounds::new(p_start, p_lim));
+                    let hl_p;
+                    let mut pc = seam_cur!(self, Bounds::new(p_start, p_lim), hl_p);
                     while !pc.at_end() {
                         let pos = pc.pos();
                         let b = pc.peek().expect("not at end");
@@ -4891,9 +5244,8 @@ where
         }
 
         let read_to = (raw_end + 1).min(host_end);
-        let hcur = self.cursor(Bounds::new(from, raw_end));
         let mut end = raw_end;
-        while let Some((prev_pos, prev_b)) = hcur.prev_pos_before(from, end) {
+        while let Some((prev_pos, prev_b)) = self.prev_non_hole_pos_before(from, end) {
             match prev_b {
                 b')' if close_parens > open_parens => {
                     close_parens -= 1;
@@ -4904,7 +5256,7 @@ where
                 }
                 b';' => {
                     let mut at = prev_pos;
-                    while let Some((ap, ab)) = hcur.prev_pos_before(from, at) {
+                    while let Some((ap, ab)) = self.prev_non_hole_pos_before(from, at) {
                         if ab.is_ascii_alphabetic() {
                             at = ap;
                         } else {
@@ -4912,7 +5264,7 @@ where
                         }
                     }
                     if at < prev_pos {
-                        if let Some((amp_pos, b'&')) = hcur.prev_pos_before(from, at) {
+                        if let Some((amp_pos, b'&')) = self.prev_non_hole_pos_before(from, at) {
                             end = amp_pos;
                             continue;
                         }
@@ -4946,10 +5298,10 @@ where
         if state.lex_mode != 0 || at >= host_end {
             return None;
         }
-        let (idx, piece_bounds, piece) = self.piece_at_offset(at)?;
+        let (idx, piece_bounds, piece, piece_tag) = self.piece_at_offset_with_tag(at)?;
         if piece_bounds.start != at
             || piece_bounds.end > host_end
-            || !piece.piece_seam().bra.is_non_vacant
+            || !piece.piece_bra(piece_tag).is_non_vacant
         {
             return None;
         }
@@ -4978,10 +5330,9 @@ where
                 }
                 Walk::Open
             }
-            Visit::Item { item, .. } => {
-                let ps = item.piece_seam();
+            Visit::Item { item, tag, .. } => {
                 let item_end = cur_pos + item.piece_len();
-                let bt = &ps.bra;
+                let bt = item.piece_bra(tag);
                 let bf = bt.flow;
                 let n = bra_stats(&state.entries).bra_count;
                 let ctx_ok = bt.matches_stack(&state.entries);
@@ -5030,10 +5381,10 @@ where
         if at >= host_end {
             return None;
         }
-        let (idx, piece_bounds, piece) = self.piece_at_offset(at)?;
+        let (idx, piece_bounds, piece, piece_tag) = self.piece_at_offset_with_tag(at)?;
         if piece_bounds.start != at
             || piece_bounds.end > host_end
-            || !piece.piece_seam().delim.is_non_vacant
+            || !piece.piece_delim(piece_tag).is_non_vacant
         {
             return None;
         }
@@ -5047,6 +5398,8 @@ where
                 let no_exposed_pair = (below.top_open_mask & df.exposed_delim_close_mask) == 0
                     && (below.top_word_open_mask & df.exposed_word_close_mask) == 0;
                 if ss.delim.is_non_vacant
+                    && !ss.delim.mutates_floor_meta
+                    && !(below.has_floor && ss.delim.probes_floor_meta)
                     && ss.delim.popped_floors == 0
                     && no_exposed_pair
                     && df.popped_delims <= below.top_delim_count
@@ -5060,20 +5413,22 @@ where
                 }
                 Walk::Open
             }
-            Visit::Item { item, .. } => {
-                let ps = item.piece_seam();
+            Visit::Item { item, tag, .. } => {
+                let pd = item.piece_delim(tag);
                 let item_end = cur_pos + item.piece_len();
-                let df = ps.delim.flow;
+                let df = pd.flow;
                 let below = delim_stats(&state.entries);
                 let no_exposed_pair = (below.top_open_mask & df.exposed_delim_close_mask) == 0
                     && (below.top_word_open_mask & df.exposed_word_close_mask) == 0;
-                if ps.delim.is_non_vacant
-                    && ps.delim.popped_floors == 0
+                if pd.is_non_vacant
+                    && !pd.mutates_floor_meta
+                    && !(below.has_floor && pd.probes_floor_meta)
+                    && pd.popped_floors == 0
                     && item_end <= host_end
                     && no_exposed_pair
                     && df.popped_delims <= below.top_delim_count
                 {
-                    if let Some(next_entries) = ps.delim.compose_on(&state.entries) {
+                    if let Some(next_entries) = pd.compose_on(&state.entries) {
                         state.entries = next_entries;
                         cur_pos = item_end;
                         return Walk::Pass;
@@ -5134,18 +5489,19 @@ where
                 }
                 Walk::Open
             }
-            Visit::Item { item, index, .. } => {
+            Visit::Item {
+                item, index, tag, ..
+            } => {
                 if index >= hi {
                     return Walk::Stop;
                 }
-                let ps = item.piece_seam();
-                let bt = &ps.bra;
+                let bt = item.piece_bra(tag);
                 let bf = bt.flow;
                 let n = bra_stats(&state.entries).bra_count;
                 let ctx_ok = bt.matches_stack(&state.entries);
                 let kets_ok = !(bf.has_unmatched_ket_past_popped && n > bf.popped_bras);
                 if bt.is_non_vacant
-                    && !ps.has_veiled_lead
+                    && !item.piece_has_veiled_lead(tag)
                     && bf.text_entry_and_exit
                     && bf.popped_bras <= *common_bras
                     && ctx_ok
@@ -5175,6 +5531,53 @@ where
         state: &mut DelimState,
         (common_floors, common_delims): (&mut u32, &mut u32),
     ) -> Option<usize> {
+        fn compose_unpopped_delim(
+            delim: &DelimTransfer,
+            has_veiled_tail: bool,
+            state: &mut DelimState,
+            common_floors: &mut u32,
+            common_delims: &mut u32,
+        ) -> bool {
+            let df = delim.flow;
+            let can_skip = if *common_floors > 0 {
+                delim.is_non_vacant
+                    && !has_veiled_tail
+                    && !delim.mutates_floor_meta
+                    && !delim.probes_floor_meta
+                    && delim.popped_floors < *common_floors
+            } else {
+                let below = delim_stats(&state.entries);
+                let no_past_pair = (below.top_open_mask & df.past_popped_delim_close_mask) == 0
+                    && (below.top_word_open_mask & df.past_popped_word_close_mask) == 0;
+                let floor_probe_ok = !below.has_floor || !delim.probes_floor_meta;
+                delim.is_non_vacant
+                    && !has_veiled_tail
+                    && !delim.mutates_floor_meta
+                    && floor_probe_ok
+                    && delim.popped_floors == 0
+                    && df.popped_delims <= *common_delims
+                    && no_past_pair
+            };
+            if !can_skip {
+                return false;
+            }
+            let Some(next_entries) = delim.compose_on(&state.entries) else {
+                return false;
+            };
+            let ps_pushed = delim_stats(&delim.pushed);
+            if *common_floors > 0 {
+                *common_floors = (*common_floors - delim.popped_floors) + ps_pushed.floor_count;
+                *common_delims = ps_pushed.top_delim_count;
+            } else if ps_pushed.floor_count > 0 {
+                *common_floors = ps_pushed.floor_count;
+                *common_delims = ps_pushed.top_delim_count;
+            } else {
+                *common_delims = (*common_delims - df.popped_delims) + ps_pushed.top_delim_count;
+            }
+            state.entries = next_entries;
+            true
+        }
+
         let hi = limit_idx.min(self.tree.count());
         if from_idx >= hi {
             return None;
@@ -5192,86 +5595,34 @@ where
                 }
                 if first == cur_idx && first + count <= hi {
                     let ss = stats.seam_stats();
-                    let df = ss.delim.flow;
-                    let can_skip = if *common_floors > 0 {
-                        ss.delim.is_non_vacant
-                            && !ss.has_veiled_tail
-                            && !ss.delim.mutates_floor_meta
-                            && ss.delim.popped_floors < *common_floors
-                    } else {
-                        let below = delim_stats(&state.entries);
-                        let no_past_pair = (below.top_open_mask & df.past_popped_delim_close_mask)
-                            == 0
-                            && (below.top_word_open_mask & df.past_popped_word_close_mask) == 0;
-                        ss.delim.is_non_vacant
-                            && !ss.has_veiled_tail
-                            && !ss.delim.mutates_floor_meta
-                            && ss.delim.popped_floors == 0
-                            && df.popped_delims <= *common_delims
-                            && no_past_pair
-                    };
-                    if can_skip {
-                        if let Some(next_entries) = ss.delim.compose_on(&state.entries) {
-                            let ps_pushed = delim_stats(&ss.delim.pushed);
-                            if *common_floors > 0 {
-                                *common_floors = (*common_floors - ss.delim.popped_floors)
-                                    + ps_pushed.floor_count;
-                                *common_delims = ps_pushed.top_delim_count;
-                            } else if ps_pushed.floor_count > 0 {
-                                *common_floors = ps_pushed.floor_count;
-                                *common_delims = ps_pushed.top_delim_count;
-                            } else {
-                                *common_delims =
-                                    (*common_delims - df.popped_delims) + ps_pushed.top_delim_count;
-                            }
-                            state.entries = next_entries;
-                            cur_idx = first + count;
-                            return Walk::Pass;
-                        }
+                    if compose_unpopped_delim(
+                        &ss.delim,
+                        ss.has_veiled_tail,
+                        state,
+                        common_floors,
+                        common_delims,
+                    ) {
+                        cur_idx = first + count;
+                        return Walk::Pass;
                     }
                 }
                 Walk::Open
             }
-            Visit::Item { item, index, .. } => {
+            Visit::Item {
+                item, index, tag, ..
+            } => {
                 if index >= hi {
                     return Walk::Stop;
                 }
-                let ps = item.piece_seam();
-                let df = ps.delim.flow;
-                let can_skip = if *common_floors > 0 {
-                    ps.delim.is_non_vacant
-                        && !ps.has_veiled_tail
-                        && !ps.delim.mutates_floor_meta
-                        && ps.delim.popped_floors < *common_floors
-                } else {
-                    let below = delim_stats(&state.entries);
-                    let no_past_pair = (below.top_open_mask & df.past_popped_delim_close_mask) == 0
-                        && (below.top_word_open_mask & df.past_popped_word_close_mask) == 0;
-                    ps.delim.is_non_vacant
-                        && !ps.has_veiled_tail
-                        && !ps.delim.mutates_floor_meta
-                        && ps.delim.popped_floors == 0
-                        && df.popped_delims <= *common_delims
-                        && no_past_pair
-                };
-                if can_skip {
-                    if let Some(next_entries) = ps.delim.compose_on(&state.entries) {
-                        let ps_pushed = delim_stats(&ps.delim.pushed);
-                        if *common_floors > 0 {
-                            *common_floors =
-                                (*common_floors - ps.delim.popped_floors) + ps_pushed.floor_count;
-                            *common_delims = ps_pushed.top_delim_count;
-                        } else if ps_pushed.floor_count > 0 {
-                            *common_floors = ps_pushed.floor_count;
-                            *common_delims = ps_pushed.top_delim_count;
-                        } else {
-                            *common_delims =
-                                (*common_delims - df.popped_delims) + ps_pushed.top_delim_count;
-                        }
-                        state.entries = next_entries;
-                        cur_idx = index + 1;
-                        return Walk::Pass;
-                    }
+                if compose_unpopped_delim(
+                    item.piece_delim(tag),
+                    item.piece_has_veiled_tail(tag),
+                    state,
+                    common_floors,
+                    common_delims,
+                ) {
+                    cur_idx = index + 1;
+                    return Walk::Pass;
                 }
                 Walk::Stop
             }
@@ -5292,7 +5643,7 @@ where
         if lo >= hi {
             return;
         }
-        self.walk_span(lo, hi, &mut |visit| match visit {
+        walk_flat_span(self.tree, lo, hi, &mut |visit| match visit {
             Visit::Tree { stats, .. } => {
                 let ss = stats.seam_stats();
                 if ss.byte_mask.first_shared(&mask).is_some() || ss.has_veiled_lead {
@@ -5301,9 +5652,11 @@ where
                     Walk::Pass
                 }
             }
-            Visit::Item { item, index, .. } => {
+            Visit::Item {
+                item, index, tag, ..
+            } => {
                 let ps = item.piece_seam();
-                if ps.byte_mask.first_shared(&mask).is_some() || ps.has_veiled_lead {
+                if ps.byte_mask.first_shared(&mask).is_some() || item.piece_has_veiled_lead(tag) {
                     out.push(index);
                 }
                 Walk::Pass
@@ -5323,7 +5676,7 @@ where
         if lo >= hi {
             return;
         }
-        self.walk_span(lo, hi, &mut |visit| match visit {
+        walk_flat_span(self.tree, lo, hi, &mut |visit| match visit {
             Visit::Tree { stats, .. } => {
                 if stats.seam_stats().has_exhausted_inline {
                     Walk::Open
@@ -5331,8 +5684,10 @@ where
                     Walk::Pass
                 }
             }
-            Visit::Item { item, index, .. } => {
-                if item.piece_seam().has_exhausted_inline {
+            Visit::Item {
+                item, index, tag, ..
+            } => {
+                if item.piece_has_exhausted_inline(tag) {
                     out.push(index);
                 }
                 Walk::Pass
@@ -5352,7 +5707,7 @@ where
         if lo >= hi {
             return;
         }
-        self.walk_span(lo, hi, &mut |visit| match visit {
+        walk_flat_span(self.tree, lo, hi, &mut |visit| match visit {
             Visit::Tree { stats, .. } => {
                 if stats.seam_stats().has_veiled_lead {
                     Walk::Open
@@ -5360,116 +5715,15 @@ where
                     Walk::Pass
                 }
             }
-            Visit::Item { item, index, .. } => {
-                if item.piece_seam().has_veiled_lead {
+            Visit::Item {
+                item, index, tag, ..
+            } => {
+                if item.piece_has_veiled_lead(tag) {
                     out.push(index);
                 }
                 Walk::Pass
             }
         });
-    }
-}
-
-impl SpanOps for SliceAhead<'_> {
-    fn find_tick_run(&self, from: usize, open_ticks: usize, host_end: usize) -> Option<Bounds> {
-        self.ctx().find_tick_run(from, open_ticks, host_end)
-    }
-
-    fn find_raw_close(&self, from: usize, kind: u8, host_end: usize) -> Option<Bounds> {
-        self.ctx().find_raw_close(from, kind, host_end)
-    }
-
-    fn find_autolink_stop(&self, from: usize, host_end: usize) -> Option<(usize, u8)> {
-        self.ctx().find_autolink_stop(from, host_end)
-    }
-
-    fn find_esc_close(
-        &self,
-        from: usize,
-        mode: u8,
-        entry_escaped: bool,
-        host_end: usize,
-    ) -> Option<Bounds> {
-        self.ctx()
-            .find_esc_close(from, mode, entry_escaped, host_end)
-    }
-
-    fn find_raw_dest_stop(
-        &self,
-        from: usize,
-        entry_escaped: bool,
-        host_end: usize,
-    ) -> Result<usize, Miss> {
-        self.ctx().find_raw_dest_stop(from, entry_escaped, host_end)
-    }
-
-    fn find_url_extent(&self, from: usize, stop_on_ket: bool, host_end: usize) -> UrlExtent {
-        self.ctx().find_url_extent(from, stop_on_ket, host_end)
-    }
-
-    fn scan_colon_email(&self, after_colon: usize, limit: usize) -> (bool, usize) {
-        scan_colon_email_in_store(self.store, self.holes, after_colon, limit)
-    }
-
-    fn bra_open_bounds(&self, piece_owner: OwnerId, local_ord: u32) -> Option<Bounds> {
-        self.bra_bounds.get(&(piece_owner, local_ord)).copied()
-    }
-
-    fn load_bra_state(&self, host: Bounds) -> (usize, BraState) {
-        let Some((idx, piece_bounds, _)) = self.ctx().piece_at_offset(host.start) else {
-            return (host.start, BraState::default());
-        };
-        if idx == 0 {
-            return (piece_bounds.start.max(host.start), BraState::default());
-        }
-        let mut entries = SumTree::default();
-        compose_bra_tree_span(&self.tree, 0, idx, &mut entries);
-        (
-            piece_bounds.start.max(host.start),
-            BraState {
-                lex_mode: 0,
-                entries,
-            },
-        )
-    }
-
-    fn step_kept_bra_subtree(
-        &self,
-        at: usize,
-        host_end: usize,
-        state: &mut BraState,
-    ) -> Option<usize> {
-        self.ctx().step_kept_bra_subtree(at, host_end, state)
-    }
-
-    fn load_delim_state(&self, host: Bounds, from: usize) -> DelimState {
-        self.ctx().load_delim_state(host, from)
-    }
-
-    fn step_kept_delim_subtree(
-        &self,
-        at: usize,
-        host_end: usize,
-        state: &mut DelimState,
-    ) -> Option<usize> {
-        self.ctx().step_kept_delim_subtree(at, host_end, state)
-    }
-
-    fn find_attr_close(&self, from: usize, host_end: usize) -> Option<Result<(usize, bool), Miss>> {
-        self.ctx().find_attr_close(from, host_end)
-    }
-
-    fn collect_str_delims(
-        &self,
-        bounds: Bounds,
-        allow_esc: bool,
-        allow_ref: bool,
-    ) -> Option<Vec<StrMark>> {
-        self.ctx().collect_str_delims(bounds, allow_esc, allow_ref)
-    }
-
-    fn has_esc_or_amp(&self, bounds: Bounds) -> Option<bool> {
-        self.ctx().has_esc_or_amp(bounds)
     }
 }
 

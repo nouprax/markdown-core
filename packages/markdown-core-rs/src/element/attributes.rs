@@ -178,7 +178,7 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
                     at: (at + 1).min(probe.host_bounds.end),
                 });
             }
-            Ok((end, false)) => {
+            Ok((end, false, has_anchor)) => {
                 probe.sink.push_parsed_attrs_leaves(
                     RuleId::ATTRIBUTES_INLINE,
                     Bounds::new(pos, end),
@@ -191,13 +191,13 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
                     state: ElemState {
                         rule: RuleId::ATTRIBUTES_INLINE,
                         flag: 0,
-                        word_a: 0,
+                        word_a: u32::from(has_anchor),
                         word_b: 0,
                         aux: NONE_LINK,
                     },
                 };
             }
-            Ok((_end, true)) => {}
+            Ok((_end, true, _)) => {}
         }
     }
 
@@ -245,41 +245,67 @@ fn lower_inline(
     _block_anc: Option<String>,
     _block_attrs: Attributes,
 ) -> InlineNodeAction {
-    if !view.whole_in_window || view.omit_text_data {
+    if !view.whole_in_window {
+        let attrs = if !view.omit_text_data && view.clip_window.is_some() {
+            let clipped = view.slice_in(view.bounds);
+            if clipped.is_empty() {
+                Attributes::default()
+            } else {
+                Attributes {
+                    classes: vec![clipped],
+                    records: Vec::new(),
+                }
+            }
+        } else {
+            Attributes::default()
+        };
         return InlineNodeAction::InlineAttrs {
             anchor: None,
-            attrs: Attributes::default(),
-            fallback_literal: view.raw_inline_literal(false, false, false),
+            attrs,
         };
     }
-    let (anchor, attrs) = if state.aux != NONE_LINK && (state.aux & (1u32 << 31)) != 0 {
+    if state.aux != NONE_LINK && (state.aux & (1u32 << 31)) != 0 {
+        if view.omit_text_data && state.flag == 0 {
+            let has_anc = view.leaves.iter().any(|leaf| leaf.flag == 1);
+            return InlineNodeAction::InlineAttrs {
+                anchor: has_anc.then(String::new),
+                attrs: Attributes::default(),
+            };
+        }
         let attrs = view
             .aux_attrs(state.aux & 0x7FFF_FFFF)
             .cloned()
             .unwrap_or_default();
         let anchor = view.leaves.iter().find_map(|leaf| {
             (leaf.flag == 1)
-                .then(|| leaf.text.as_deref().map(str::to_string))
+                .then(|| {
+                    if view.omit_text_data {
+                        Some(String::new())
+                    } else {
+                        leaf.text.as_deref().map(str::to_string)
+                    }
+                })
                 .flatten()
         });
-        (anchor, attrs)
-    } else {
-        let cur = view.text.cursor_in_with_holes(view.raw_bounds, view.holes);
-        match scan_attributes_cur(
-            &cur,
-            view.raw_bounds.start,
-            view.raw_bounds.end,
-            state.flag != 0,
-        ) {
-            Ok(parsed) => (parsed.anchor, parsed.attrs),
-            Err(_) => (None, Attributes::default()),
-        }
-    };
-    InlineNodeAction::InlineAttrs {
-        anchor,
-        attrs,
-        fallback_literal: view.raw_inline_literal(false, false, false),
+        return InlineNodeAction::InlineAttrs { anchor, attrs };
     }
+    if view.omit_text_data {
+        return InlineNodeAction::InlineAttrs {
+            anchor: (state.word_a != 0).then(String::new),
+            attrs: Attributes::default(),
+        };
+    }
+    let cur = view.text.cursor_in_with_holes(view.raw_bounds, view.holes);
+    let (anchor, attrs) = match scan_attributes_cur(
+        &cur,
+        view.raw_bounds.start,
+        view.raw_bounds.end,
+        state.flag != 0,
+    ) {
+        Ok(parsed) => (parsed.anchor, parsed.attrs),
+        Err(_) => (None, Attributes::default()),
+    };
+    InlineNodeAction::InlineAttrs { anchor, attrs }
 }
 
 fn lower(view: &LowerView<'_>, _state: ElemState, _children: Vec<Node>) -> Kind {

@@ -12,7 +12,7 @@ pub mod walk;
 
 #[cfg(test)]
 mod tests {
-    use super::inline::run_inline_host;
+    use super::inline::run_lone_inline_events;
     use super::pair::{
         bra_stats, compose_bra_transfer, concat_bra, concat_delim, delim_stats, match_delim_closer,
         push_bra, push_delim, push_idempotent_link_barrier, push_idempotent_word_break,
@@ -20,17 +20,17 @@ mod tests {
         DELIM_RULE_OF_THREE, DELIM_WORD_INNER, GROUP_ASTERISK, GROUP_SUBSCRIPT, PAIR_WALLS_LABEL,
     };
     use super::probe::{
-        BarrenCache, BlockHooks, BlockProbe, ByteMask, ContOutcome, DefLookup, ElemState,
-        ElementSpec, EmailStats, FlowKind, InlineHooks, InlineOutcome, InlineProbe, LowerView,
-        Miss, PairCheck, PairToken, PairVerdict, PostTextHit, PostTextMode, ProbeOutcome,
-        SemanticHooks, StackBra, StackDelim,
+        BlockHooks, BlockProbe, ByteMask, ContOutcome, ElemState, ElementSpec, EmailStats,
+        FlowKind, InlineHooks, InlineOutcome, InlineProbe, LowerView, Miss, PairCheck, PairToken,
+        PairVerdict, PostTextHit, PostTextMode, ProbeOutcome, SemanticHooks, SliceLimits,
+        SliceResume, StackBra, StackDelim,
     };
-    use super::run::{is_blank_rest, scan_indent, Kernel};
+    use super::run::{is_blank_rest, scan_indent, PieceEntryRef, PieceScanHooks, PieceScanner};
     use super::table::{all_features_mask, feature_bit, PhaseTable, RuleOrderOverride};
     use crate::ast::{Bounds, Destination, Kind, Node};
     use crate::contract::{
         Feature, MarkRole, MarkState, OwnerId, Phase, ProfileError, RecTag, RuleId, TapeAux,
-        NONE_LINK,
+        EXIT_FOLDED, NONE_LINK,
     };
     use crate::sum::{SumTree, TreeItem, TreeStats};
     use crate::text::TextStore;
@@ -694,18 +694,9 @@ mod tests {
         .expect("A before B must compile");
 
         let store = TextStore::from_text("#");
-        let mut barren = BarrenCache::new();
-        let out_ab = run_inline_host(
-            &store,
-            &table_ab,
-            OwnerId(1),
-            (Bounds::new(0, 1), None, crate::text::HoleSlice::NONE),
-            DefLookup::none(),
-            None,
-            &mut barren,
-        );
+        let out_ab = run_lone_inline_events(&store, &table_ab, Bounds::new(0, 1));
         assert!(matches!(
-            out_ab.events.first(),
+            out_ab.first(),
             Some(super::probe::DraftEvent::Enter { state, .. }) if state.rule == RuleId(200)
         ));
 
@@ -725,18 +716,9 @@ mod tests {
         .expect("B before A must compile");
         assert_ne!(table_ab.id(), table_ba.id());
 
-        barren.clear();
-        let out_ba = run_inline_host(
-            &store,
-            &table_ba,
-            OwnerId(1),
-            (Bounds::new(0, 1), None, crate::text::HoleSlice::NONE),
-            DefLookup::none(),
-            None,
-            &mut barren,
-        );
+        let out_ba = run_lone_inline_events(&store, &table_ba, Bounds::new(0, 1));
         assert!(matches!(
-            out_ba.events.first(),
+            out_ba.first(),
             Some(super::probe::DraftEvent::Enter { state, .. }) if state.rule == RuleId(201)
         ));
 
@@ -745,18 +727,9 @@ mod tests {
         let table_no_topics =
             PhaseTable::compile(&[RULE_A, RULE_B], mask_no_topics, &[]).expect("B inactive");
         assert!(!table_no_topics.has_rule(RuleId(201)));
-        barren.clear();
-        let out_no_topics = run_inline_host(
-            &store,
-            &table_no_topics,
-            OwnerId(1),
-            (Bounds::new(0, 1), None, crate::text::HoleSlice::NONE),
-            DefLookup::none(),
-            None,
-            &mut barren,
-        );
+        let out_no_topics = run_lone_inline_events(&store, &table_no_topics, Bounds::new(0, 1));
         assert!(matches!(
-            out_no_topics.events.first(),
+            out_no_topics.first(),
             Some(super::probe::DraftEvent::Enter { state, .. }) if state.rule == RuleId(200)
         ));
 
@@ -864,6 +837,7 @@ mod tests {
                 local_ord: 0,
                 rem_len: wide_len,
                 token: star_tok,
+                prev_owner: None,
             },
         );
         delims = push_delim(
@@ -873,6 +847,7 @@ mod tests {
                 local_ord: 1,
                 rem_len: 1,
                 token: sub_tok,
+                prev_owner: None,
             },
         );
         delims = push_idempotent_word_break(&delims);
@@ -917,6 +892,7 @@ mod tests {
                 group: 2,
                 ..star_tok
             },
+            prev_owner: None,
         })
         .stats();
         assert_eq!(id.combine(&sa), sa);
@@ -1190,162 +1166,166 @@ mod tests {
         ];
 
         for doc in samples {
-            let store = TextStore::from_text(doc);
-            let bounds = Bounds::new(0, store.len_bytes());
-            let mut kernel = Kernel::new(&store, &table, OwnerId(1), bounds, DefLookup::none());
-            kernel.step_piece_lines();
-            let out = kernel.finish_piece(true, None);
-            assert_partition_and_mates(&out.tape, &out.aux, store.len_bytes());
+            let _ = run_mini_dialect_rules(doc, &table);
         }
 
         // Verify exact semantic invariants on the 6 key cases:
         // 1. `> foo\n---\n` -> `BLOCK_QUOTE(PARAGRAPH)` followed by top-level `THEMATIC_BREAK` (zero `HEADING_SETEXT`)!
-        let s1 = TextStore::from_text("> foo\n---\n");
-        let mut k1 = Kernel::new(
-            &s1,
-            &table,
-            OwnerId(1),
-            Bounds::new(0, s1.len_bytes()),
-            DefLookup::none(),
-        );
-        k1.step_piece_lines();
-        let o1 = k1.finish_piece(true, None);
-        assert!(o1
-            .tape
-            .iter()
-            .any(|r| r.tag == RecTag::ENTER && r.rule_or_depth == RuleId::THEMATIC_BREAK.0));
-        assert!(!o1
-            .tape
-            .iter()
-            .any(|r| r.tag == RecTag::ENTER && r.rule_or_depth == RuleId::HEADING_SETEXT.0));
+        let o1 = run_mini_dialect_rules("> foo\n---\n", &table);
+        assert!(o1.contains(&RuleId::THEMATIC_BREAK));
+        assert!(!o1.contains(&RuleId::HEADING_SETEXT));
 
         // 2. `> foo\n===\n` -> single `PARAGRAPH` inside `BLOCK_QUOTE` (zero `HEADING_SETEXT`)!
-        let s2 = TextStore::from_text("> foo\n===\n");
-        let mut k2 = Kernel::new(
-            &s2,
-            &table,
-            OwnerId(1),
-            Bounds::new(0, s2.len_bytes()),
-            DefLookup::none(),
-        );
-        k2.step_piece_lines();
-        let o2 = k2.finish_piece(true, None);
-        let para_enters = o2
-            .tape
-            .iter()
-            .filter(|r| r.tag == RecTag::ENTER && r.rule_or_depth == RuleId::PARAGRAPH.0)
-            .count();
-        assert_eq!(para_enters, 1);
-        assert!(!o2
-            .tape
-            .iter()
-            .any(|r| r.tag == RecTag::ENTER && r.rule_or_depth == RuleId::HEADING_SETEXT.0));
+        let o2 = run_mini_dialect_rules("> foo\n===\n", &table);
+        assert_eq!(o2.iter().filter(|&&r| r == RuleId::PARAGRAPH).count(), 1);
+        assert!(!o2.contains(&RuleId::HEADING_SETEXT));
 
         // 3. `> foo\n> ---\n` -> promoted to `HEADING_SETEXT` inside `BLOCK_QUOTE`!
-        let s3 = TextStore::from_text("> foo\n> ---\n");
-        let mut k3 = Kernel::new(
-            &s3,
-            &table,
-            OwnerId(1),
-            Bounds::new(0, s3.len_bytes()),
-            DefLookup::none(),
-        );
-        k3.step_piece_lines();
-        let o3 = k3.finish_piece(true, None);
-        assert!(o3
-            .tape
-            .iter()
-            .any(|r| r.tag == RecTag::ENTER && r.rule_or_depth == RuleId::HEADING_SETEXT.0));
+        let o3 = run_mini_dialect_rules("> foo\n> ---\n", &table);
+        assert!(o3.contains(&RuleId::HEADING_SETEXT));
 
         // 4. `[![a [b](c)](d)](e)` -> inner `[b](c)` Link + `![...](d)` Image, outer `[` is Unmatched/Unclosed (NOT Link)!
-        let s4 = TextStore::from_text("[![a [b](c)](d)](e)");
-        let mut k4 = Kernel::new(
-            &s4,
-            &table,
-            OwnerId(1),
-            Bounds::new(0, s4.len_bytes()),
-            DefLookup::none(),
-        );
-        k4.step_piece_lines();
-        let o4 = k4.finish_piece(true, None);
-        let link_enters = o4
-            .tape
-            .iter()
-            .filter(|r| r.tag == RecTag::ENTER && r.rule_or_depth == RuleId::LINK_START.0)
-            .count();
-        let image_enters = o4
-            .tape
-            .iter()
-            .filter(|r| r.tag == RecTag::ENTER && r.rule_or_depth == RuleId::IMAGE_START.0)
-            .count();
+        let o4 = run_mini_dialect_rules("[![a [b](c)](d)](e)", &table);
+        let link_enters = o4.iter().filter(|&&r| r == RuleId::LINK_START).count();
+        let image_enters = o4.iter().filter(|&&r| r == RuleId::IMAGE_START).count();
         assert_eq!((link_enters, image_enters), (1, 1));
 
         // 5. `[x ^[a [b](c)]](e)` -> `InlineNote` stops `LinkBarrier`, so BOTH inner `[b](c)` AND outer `[x ...](e)` form `Link`s!
-        let s5 = TextStore::from_text("[x ^[a [b](c)]](e)");
-        let mut k5 = Kernel::new(
-            &s5,
-            &table,
-            OwnerId(1),
-            Bounds::new(0, s5.len_bytes()),
-            DefLookup::none(),
-        );
-        k5.step_piece_lines();
-        let o5 = k5.finish_piece(true, None);
-        let link_enters_5 = o5
-            .tape
-            .iter()
-            .filter(|r| r.tag == RecTag::ENTER && r.rule_or_depth == RuleId::LINK_START.0)
-            .count();
+        let o5 = run_mini_dialect_rules("[x ^[a [b](c)]](e)", &table);
+        let link_enters_5 = o5.iter().filter(|&&r| r == RuleId::LINK_START).count();
         assert_eq!(link_enters_5, 2);
 
         // 6. `a&#64;b.c and a\@b.c` -> TWO `EMAIL_AUTOLINK` nodes formed over decoded `@`!
-        let s6 = TextStore::from_text("a&#64;b.c and a\\@b.c");
-        let mut k6 = Kernel::new(
-            &s6,
-            &table,
-            OwnerId(1),
-            Bounds::new(0, s6.len_bytes()),
-            DefLookup::none(),
-        );
-        k6.step_piece_lines();
-        let o6 = k6.finish_piece(true, None);
-        let email_enters = o6
-            .tape
-            .iter()
-            .filter(|r| r.tag == RecTag::ENTER && r.rule_or_depth == RuleId::EMAIL_AUTOLINK.0)
-            .count();
+        let o6 = run_mini_dialect_rules("a&#64;b.c and a\\@b.c", &table);
+        let email_enters = o6.iter().filter(|&&r| r == RuleId::EMAIL_AUTOLINK).count();
         assert_eq!(email_enters, 2);
     }
 
+    fn run_mini_dialect_rules(doc: &str, table: &PhaseTable) -> Vec<RuleId> {
+        let store = TextStore::from_text(doc);
+        let doc_len = store.len_bytes();
+        let mut scanner = PieceScanner::new();
+        let mut piece_start = 0usize;
+        let mut slice = SliceResume::LINE_START;
+        let mut containers: Vec<(ElemState, FlowKind)> = Vec::new();
+        let mut leaf: Option<(ElemState, FlowKind)> = None;
+        let mut in_prose = false;
+        let mut peers: Vec<Option<ElemState>> = vec![None];
+        let mut blanks: Vec<bool> = vec![false];
+        let mut headed: Vec<bool> = vec![false];
+        let mut open_cross_stack: Vec<u16> = Vec::new();
+        let mut entered_rules: Vec<RuleId> = Vec::new();
+
+        while piece_start < doc_len {
+            let entry = PieceEntryRef {
+                slice,
+                containers: &containers,
+                leaf,
+                in_prose_body: in_prose,
+                peers_at_depth: &peers,
+                blanks_at_depth: &blanks,
+                headed_at_depth: &headed,
+            };
+            let scan = scanner.scan_piece(
+                (&store, table),
+                piece_start,
+                entry,
+                (
+                    SliceLimits {
+                        prose_span: 512,
+                        row_limits: (8, 512),
+                        prior_cut: None,
+                    },
+                    PieceScanHooks::default(),
+                ),
+                false,
+            );
+            assert!(scan.piece_end > piece_start);
+            assert_skeleton_partition_and_mates(
+                &scan.tape,
+                &scan.aux,
+                scan.piece_end - piece_start,
+                &mut open_cross_stack,
+                &mut entered_rules,
+            );
+            for host in scan.hosts.iter() {
+                let host_bounds = Bounds::new(
+                    piece_start + host.rel_bounds.start,
+                    piece_start + host.rel_bounds.end,
+                );
+                for ev in run_lone_inline_events(&store, table, host_bounds) {
+                    if let super::probe::DraftEvent::Enter { state, .. } = ev {
+                        entered_rules.push(state.rule);
+                    }
+                }
+            }
+            piece_start = scan.piece_end;
+            slice = scan.exit_slice;
+            containers.clear();
+            containers.extend_from_slice(scan.exit_containers);
+            leaf = scan.exit_leaf;
+            in_prose = scan.in_prose_body;
+            peers.clear();
+            peers.extend_from_slice(scan.peers_at_depth);
+            blanks.clear();
+            blanks.extend_from_slice(scan.blanks_at_depth);
+            headed.clear();
+            headed.extend_from_slice(scan.headed_at_depth);
+        }
+        assert!(
+            open_cross_stack.is_empty(),
+            "all cross-piece Enters must Exit by EOF"
+        );
+        entered_rules
+    }
+
     #[allow(clippy::cast_possible_truncation)]
-    fn assert_partition_and_mates(
+    fn assert_skeleton_partition_and_mates(
         tape: &[crate::contract::TapeRec],
         aux: &crate::contract::TapeAux,
         piece_len: usize,
+        open_cross_stack: &mut Vec<u16>,
+        entered_rules: &mut Vec<RuleId>,
     ) {
         let mut cur = 0u32;
-        let mut open_enters: Vec<usize> = Vec::new();
+        let mut local_open: Vec<(usize, usize, u16)> = Vec::new();
         for (idx, rec) in tape.iter().enumerate() {
-            if rec.tag.is_leaf() {
+            if rec.tag.is_leaf() || rec.tag == RecTag::HOST {
                 assert_eq!(
                     rec.rel_start, cur,
-                    "leaf gap or overlap at tape[{idx}]: expected start {cur}, found {}",
+                    "leaf/host gap or overlap at tape[{idx}]: expected start {cur}, found {}",
                     rec.rel_start
                 );
-                assert!(rec.rel_end > rec.rel_start);
+                assert!(rec.rel_end >= rec.rel_start);
                 cur = rec.rel_end;
             } else if rec.tag == RecTag::ENTER {
                 let slot = rec.link as usize;
                 assert!(slot < aux.states.len());
-                open_enters.push(idx);
+                entered_rules.push(RuleId(rec.rule_or_depth));
+                local_open.push((idx, slot, rec.rule_or_depth));
             } else if rec.tag == RecTag::EXIT {
-                let enter_idx = open_enters.pop().expect("balanced Enter before Exit");
-                assert_eq!(rec.link, enter_idx as u32);
-                let enter_slot = tape[enter_idx].link as usize;
-                assert_eq!(aux.mates[enter_slot], idx as u32);
+                if rec.link != NONE_LINK && (rec.flag & EXIT_FOLDED) == 0 {
+                    let (enter_idx, enter_slot, _) =
+                        local_open.pop().expect("balanced local Enter before Exit");
+                    assert_eq!(rec.link, enter_idx as u32);
+                    assert_eq!(aux.mates[enter_slot], idx as u32);
+                } else {
+                    if (rec.flag & EXIT_FOLDED) != 0 {
+                        assert!((rec.link as usize) < aux.states.len());
+                    }
+                    let _ = open_cross_stack
+                        .pop()
+                        .expect("open cross-piece Enter before Exit");
+                }
             }
         }
-        assert!(open_enters.is_empty(), "all local Enters must Exit");
-        assert_eq!(cur, piece_len as u32, "leaves must cover [0, piece_len)");
+        for &(_, enter_slot, rule) in &local_open {
+            assert_eq!(aux.mates[enter_slot], NONE_LINK);
+            open_cross_stack.push(rule);
+        }
+        assert_eq!(
+            cur, piece_len as u32,
+            "leaves and hosts must cover [0, piece_len)"
+        );
     }
 }

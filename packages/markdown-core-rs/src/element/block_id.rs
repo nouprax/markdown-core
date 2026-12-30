@@ -20,13 +20,6 @@ const fn peer_kind(state: ElemState) -> BlockPeerKind {
     }
 }
 
-const fn canonical_tile_state(state: ElemState) -> ElemState {
-    ElemState {
-        flag: state.flag & !4,
-        ..state
-    }
-}
-
 pub const SPEC: ElementSpec = ElementSpec {
     id: RuleId::BLOCK_IDENTIFIER,
     name: "block_identifier",
@@ -38,7 +31,6 @@ pub const SPEC: ElementSpec = ElementSpec {
     requires: &[],
     block: Some(BlockHooks {
         peer_kind,
-        canonical_tile_state,
         can_interrupt_prose: false,
         peel_prose_tail: Some(peel_prose_tail),
         find_tail_start: Some(find_tail_block_id_open),

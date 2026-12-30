@@ -44,6 +44,9 @@ fn piece_literal(
     if !has_code_after && !has_ink {
         return None;
     }
+    if view.omit_text_data {
+        return Some((view.bounds, String::new()));
+    }
     let literal = if has_code_after {
         let mut out = String::new();
         let mut ended = false;

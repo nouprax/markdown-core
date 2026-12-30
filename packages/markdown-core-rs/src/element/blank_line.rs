@@ -12,10 +12,6 @@ const fn peer_kind(_: ElemState) -> BlockPeerKind {
     BlockPeerKind::Vacant
 }
 
-const fn canonical_tile_state(state: ElemState) -> ElemState {
-    ElemState { word_a: 0, ..state }
-}
-
 pub const SPEC: ElementSpec = ElementSpec {
     id: RuleId::BLANK_LINE,
     name: "blank_line",
@@ -42,7 +38,6 @@ pub const SPEC: ElementSpec = ElementSpec {
     requires: &[],
     block: Some(BlockHooks {
         peer_kind,
-        canonical_tile_state,
         is_blank_line: true,
         ..BlockHooks::simple(open, None)
     }),

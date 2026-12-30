@@ -116,7 +116,9 @@ impl RowScan {
         let mut marks = 0usize;
         let mut kept = false;
         for byte in slice {
-            out.turns = turned(out.turns, ROW_TURNS[usize::from(*byte)]);
+            if out.turns != ROW_ALL_DEAD {
+                out.turns = turned(out.turns, ROW_TURNS[usize::from(*byte)]);
+            }
             if !matches!(byte, b'\t' | b' ') {
                 let mark = if *byte == b'|' && !kept {
                     out.pipes += 1;

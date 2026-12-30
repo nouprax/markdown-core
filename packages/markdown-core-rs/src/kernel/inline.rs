@@ -6,10 +6,10 @@
 //! and post-text scanning flow through [`PhaseTable`] and [`super::probe::InlineHooks`].
 
 use super::pair::{
-    bra_ctx_bits, bra_stats, concat_delim, delim_close_compat_masks, delim_stats, for_each_bra_rev,
-    has_any_bra, has_semi_scope_floor, in_label, match_delim_closer, peek_last_scope_floor_meta,
-    peek_top_delim, pop_scope_floors, push_bra_span, push_delim, push_idempotent_word_break,
-    set_last_scope_floor_meta, split_last_scope_floor, DELIM_CONT_RUN, DELIM_MIN_TWO,
+    bra_stats, concat_delim, delim_close_compat_masks, delim_stats, for_each_bra_rev, has_any_bra,
+    has_semi_scope_floor, in_label, match_delim_closer, peek_last_scope_floor_meta, peek_top_delim,
+    pop_scope_floors, push_bra_span, push_idempotent_word_break, set_last_scope_floor_meta,
+    split_last_scope_floor, DELIM_CONT_RUN, DELIM_MAX_TWO, DELIM_MIN_TWO, DELIM_SEAM_CLOSER,
     DELIM_SPLIT_TAIL, PAIR_AFTER_FUSABLE_ATOM, PAIR_WALLS_LABEL,
 };
 use super::probe::{
@@ -18,7 +18,7 @@ use super::probe::{
     InlineProbe, InlineSink, Miss, PairCheck, PairToken, PairVerdict, PostTextHit, PostTextMode,
     SettledBra, SpanAhead, SpanOps, StackBra, StackDelim, UrlExtent,
 };
-use super::seam::{delim_prefix_item_count, BraTransfer, DelimTransfer, SliceAhead};
+use super::seam::{delim_prefix_item_count, BraTransfer, DelimTransfer};
 pub use super::seam::{
     is_atext_byte, is_email_run_byte, scan_colon_email_in_store, scan_url_extent_in_store,
     StoreAhead, ESC_MODE_ATTR_BRACE, ESC_MODE_FORMULA_ONE, ESC_MODE_FORMULA_PAREN,
@@ -32,110 +32,18 @@ use crate::contract::{
     DefKey, MarkRole, MarkState, OwnerId, Phase, RecTag, RuleId, TapeAux, NONE_LINK,
 };
 use crate::sum::SumTree;
-use crate::text::{HoleSlice, RopeCursor, TextStore};
+use crate::text::{HoleList, HoleSlice, RopeCursor, TextStore};
 use std::collections::BTreeMap;
 
-#[derive(Clone, Debug)]
-enum LexItem {
-    Atom {
-        bounds: Bounds,
-        state: ElemState,
-        events: Vec<DraftEvent>,
-        has_word_break: bool,
-        splits_section_scope: bool,
-    },
-    PlainText {
-        bounds: Bounds,
-        has_word_space: bool,
-    },
-    MarkerLeaf {
-        bounds: Bounds,
-        tag: RecTag,
-        rule_or_depth: u16,
-        has_word_space: bool,
-    },
-    LineBreak {
-        bounds: Bounds,
-    },
-    BracketOpen {
-        ord: u32,
-        bounds: Bounds,
-        rule: RuleId,
-        token_flag: u16,
-    },
-    BracketClose {
-        ord: u32,
-        bounds: Bounds,
-        rule: RuleId,
-    },
-    DelimRun {
-        ord: u32,
-        bounds: Bounds,
-        token: PairToken,
-    },
-}
-
-#[derive(Clone, Debug)]
-struct FormedBracket {
-    open_ord: u32,
-    close_ord: u32,
-    open_bounds: Bounds,
-    open_take: usize,
-    close_bounds: Bounds,
-    suffix_end: usize,
-    state: ElemState,
-    lone_close: bool,
-    suffix_events: Vec<DraftEvent>,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct DelimUse {
-    delim_ord: u32,
-    take: usize,
-    is_open: bool,
-    pair_id: usize,
-    rule: RuleId,
-    state: ElemState,
-}
-
-/// Complete output of running [`run_inline_host`] on an inline host slice.
-#[derive(Clone, Debug, Default)]
-pub struct InlineHostOut {
-    pub events: Vec<DraftEvent>,
-    pub texts: Vec<Box<str>>,
-    pub attrs: Vec<Attributes>,
-    pub unresolved_defs: Vec<(DefKey, Bounds)>,
-    pub probed_defs: Vec<DefKey>,
-    pub named_defs: Vec<DefKey>,
-    pub bra_flow: BraFlow,
-    pub delim_flow: DelimFlow,
-    pub email_stats: EmailStats,
-    pub exit_bras: BraState,
-    pub exit_delims: DelimState,
-    pub max_read_to: usize,
-}
+const ONE_SPEC_IDX: &[u16] = &[0];
 
 struct InlineCtx<'a> {
     text: &'a TextStore,
     table: &'a PhaseTable,
-    piece_owner: OwnerId,
     host: Bounds,
     host_delim: Option<u8>,
     holes: HoleSlice<'a>,
     defs: DefLookup<'a>,
-    barren: &'a mut BarrenCache,
-}
-
-struct LexPass {
-    out: InlineHostOut,
-    items: Vec<LexItem>,
-    formed: Vec<FormedBracket>,
-    unresolved_bits: Vec<bool>,
-    unclosed_inner_bits: Vec<bool>,
-    next_ord: u32,
-    host: Bounds,
-    host_delim: Option<u8>,
-    is_root: bool,
 }
 
 #[inline]
@@ -152,331 +60,180 @@ fn has_ord_bit(bits: &[bool], ord: u32) -> bool {
     bits.get(ord as usize).copied().unwrap_or(false)
 }
 
-struct HostWorkFrame {
-    pass: LexPass,
-    await_slot: Option<(usize, usize)>,
-    scan_item_from: usize,
+struct LoneSpanAccess {
+    owner: OwnerId,
+    bounds: Bounds,
+    trim_outer_ws: bool,
+    rel_holes: Vec<Bounds>,
+    stale: core::ops::Range<usize>,
 }
 
-fn find_next_nested_host(
-    items: &[LexItem],
-    from_item: usize,
-) -> Option<(usize, usize, Bounds, Option<u8>)> {
-    for (offset, item) in items[from_item..].iter().enumerate() {
-        if let LexItem::Atom { events, .. } = item {
-            for (ev_idx, ev) in events.iter().enumerate() {
-                if let DraftEvent::Host(sub_host) = ev {
-                    return Some((
-                        from_item + offset,
-                        ev_idx,
-                        sub_host.bounds,
-                        sub_host.host_delim,
-                    ));
-                }
+impl LoneSpanAccess {
+    fn new(owner: OwnerId, bounds: Bounds, trim_outer_ws: bool, holes: HoleSlice<'_>) -> Self {
+        let mut rel_holes = Vec::new();
+        for h in holes.iter_bounds() {
+            let hs = h.start.max(bounds.start);
+            let he = h.end.min(bounds.end);
+            if hs < he {
+                rel_holes.push(Bounds::new(hs - bounds.start, he - bounds.start));
             }
         }
+        Self {
+            owner,
+            bounds,
+            trim_outer_ws,
+            rel_holes,
+            stale: 0..1,
+        }
     }
-    None
 }
 
-/// Executes the unified `L2` two-stage inline engine + Stage-C decoded post-text pass
-/// over `host`, skipping any continuation container prefix `holes` zero-copy.
-pub fn run_inline_host(
+impl HostPieceAccess for LoneSpanAccess {
+    fn piece_count(&self) -> usize {
+        1
+    }
+
+    fn piece_at(&self, _rel_idx: usize) -> HostPieceRef {
+        HostPieceRef {
+            owner: self.owner,
+            bounds: self.bounds,
+            piece_mask: ByteMask::ALL,
+            at_line_start: self.trim_outer_ws,
+            trim_outer_ws: self.trim_outer_ws,
+            is_pure_plain: false,
+            has_word_space: false,
+            has_veiled_tag: false,
+            raw_email: EmailStats::default(),
+            rel_holes: self.rel_holes.clone(),
+            prior: None,
+        }
+    }
+
+    fn piece_index_of_offset(&self, _offset: usize) -> usize {
+        0
+    }
+
+    fn piece_index_of_owner(&self, owner: OwnerId) -> Option<usize> {
+        (owner == self.owner).then_some(0)
+    }
+
+    fn stale_spans(&self) -> &[core::ops::Range<usize>] {
+        core::slice::from_ref(&self.stale)
+    }
+
+    fn seam_word_has_at(&self, _rel_idx: usize) -> bool {
+        false
+    }
+
+    fn collect_token_pieces(
+        &self,
+        span: core::ops::Range<usize>,
+        _mask: ByteMask,
+        out: &mut Vec<usize>,
+    ) {
+        if span.start == 0 && span.end > 0 {
+            out.push(0);
+        }
+    }
+
+    fn load_prior_bra_state(&self, _host: Bounds, _rel_idx: usize) -> BraState {
+        BraState::default()
+    }
+
+    fn step_unpopped_bra(
+        &self,
+        _from_rel: usize,
+        _limit_rel: usize,
+        _state: &mut BraState,
+        _common_bras: &mut u32,
+    ) -> Option<usize> {
+        None
+    }
+
+    fn load_prior_delim_state(&self, _host: Bounds, _rel_idx: usize) -> DelimState {
+        DelimState::default()
+    }
+
+    fn step_unpopped_delim(
+        &self,
+        _from_rel: usize,
+        _limit_rel: usize,
+        _state: &mut DelimState,
+        _common_counts: (&mut u32, &mut u32),
+    ) -> Option<usize> {
+        None
+    }
+}
+
+struct ResolvedSubHost {
+    abs_events: Vec<DraftEvent>,
+    texts: Vec<Box<str>>,
+    attrs: Vec<Attributes>,
+    had_wb: bool,
+    probed_defs: Vec<DefKey>,
+    named_defs: Vec<DefKey>,
+    unresolved_defs: Vec<(DefKey, Bounds)>,
+}
+
+fn offset_draft_event(ev: DraftEvent, base: usize) -> DraftEvent {
+    match ev {
+        DraftEvent::Enter { start, state } => DraftEvent::Enter {
+            start: base + start,
+            state,
+        },
+        DraftEvent::Exit { end, rule } => DraftEvent::Exit {
+            end: base + end,
+            rule,
+        },
+        DraftEvent::Leaf {
+            bounds,
+            tag,
+            flag,
+            rule_or_depth,
+            text_slot,
+        } => DraftEvent::Leaf {
+            bounds: Bounds::new(base + bounds.start, base + bounds.end),
+            tag,
+            flag,
+            rule_or_depth,
+            text_slot,
+        },
+        DraftEvent::Host(mut hs) => {
+            hs.bounds = Bounds::new(base + hs.bounds.start, base + hs.bounds.end);
+            DraftEvent::Host(hs)
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) fn run_lone_inline_events(
     text: &TextStore,
     table: &PhaseTable,
-    piece_owner: OwnerId,
-    (host, host_delim, holes): (Bounds, Option<u8>, HoleSlice<'_>),
-    defs: DefLookup<'_>,
-    ahead_opt: Option<SpanAhead<'_>>,
-    barren: &mut BarrenCache,
-) -> InlineHostOut {
-    run_inline_host_with_cuts(
+    host: Bounds,
+) -> Vec<DraftEvent> {
+    let access = LoneSpanAccess::new(OwnerId(1), host, true, HoleSlice::NONE);
+    let store_ahead = StoreAhead::new(text);
+    let mut external_owners = Vec::new();
+    match update_inline_host_pieces(
         text,
         table,
-        piece_owner,
-        (host, host_delim, true, holes),
-        defs,
-        (ahead_opt, None),
-        barren,
-    )
-}
-
-fn clamp_cuts_to_host(cuts: &[usize], host: Bounds) -> Vec<usize> {
-    let lo = cuts.partition_point(|&c| c <= host.start);
-    let hi = lo + cuts[lo..].partition_point(|&c| c < host.end);
-    let mut out = Vec::with_capacity(hi.saturating_sub(lo) + 2);
-    out.push(host.start);
-    for &c in &cuts[lo..hi] {
-        if out.last() != Some(&c) {
-            out.push(c);
+        (host, None),
+        DefLookup::none(),
+        SpanAhead::of(&store_ahead),
+        &access,
+        &mut external_owners,
+    ) {
+        InlineHostUpdate::Done { caches, .. } => {
+            caches.into_iter().next().map_or_else(Vec::new, |(_, c)| {
+                c.rel_events
+                    .iter()
+                    .copied()
+                    .map(|ev| offset_draft_event(ev, host.start))
+                    .collect()
+            })
         }
+        InlineHostUpdate::ClearVeilAt(_) => Vec::new(),
     }
-    if out.last() != Some(&host.end) {
-        out.push(host.end);
-    }
-    out
-}
-
-/// Executes [`run_inline_host`] while partitioning `host` (and any nested inline sub-hosts)
-/// across forced UTF-8 boundaries `cuts_opt` via hole-skipping [`SliceAhead`] (`SumTree<SeamPiece>`).
-#[allow(clippy::cast_possible_truncation)]
-pub fn run_inline_host_with_cuts(
-    text: &TextStore,
-    table: &PhaseTable,
-    piece_owner: OwnerId,
-    (host, host_delim, trim_outer_ws, holes): (Bounds, Option<u8>, bool, HoleSlice<'_>),
-    defs: DefLookup<'_>,
-    (ahead_opt, cuts_opt): (Option<SpanAhead<'_>>, Option<&[usize]>),
-    barren: &mut BarrenCache,
-) -> InlineHostOut {
-    run_inline_host_with_word_break(
-        (text, table),
-        piece_owner,
-        (host, host_delim, holes),
-        defs,
-        (ahead_opt, cuts_opt),
-        trim_outer_ws,
-        barren,
-    )
-    .0
-}
-
-const ONE_SPEC_IDX: &[u16] = &[0];
-
-#[allow(clippy::cast_possible_truncation)]
-fn run_inline_host_with_word_break(
-    (text, table): (&TextStore, &PhaseTable),
-    piece_owner: OwnerId,
-    (host, host_delim, holes): (Bounds, Option<u8>, HoleSlice<'_>),
-    defs: DefLookup<'_>,
-    (ahead_opt, cuts_opt): (Option<SpanAhead<'_>>, Option<&[usize]>),
-    is_root: bool,
-    barren: &mut BarrenCache,
-) -> (InlineHostOut, bool) {
-    barren.clear();
-    if host.start >= host.end {
-        return (
-            InlineHostOut {
-                max_read_to: host.end,
-                ..InlineHostOut::default()
-            },
-            false,
-        );
-    }
-
-    let first_non_hole = text.cursor_in_with_holes(host, holes).pos();
-    if first_non_hole >= host.end {
-        return (
-            InlineHostOut {
-                max_read_to: host.end,
-                ..InlineHostOut::default()
-            },
-            false,
-        );
-    }
-
-    let work_cuts = cuts_opt.map(|cuts| clamp_cuts_to_host(cuts, host));
-    let mut root_slice_ahead = work_cuts
-        .as_ref()
-        .filter(|wc| wc.len() >= 3)
-        .map(|wc| SliceAhead::from_cuts_with_holes(text, wc, holes));
-
-    let root_pass = {
-        let mut local_store_ahead = StoreAhead::with_holes(text, holes);
-        let mut ctx = InlineCtx {
-            text,
-            table,
-            piece_owner,
-            host,
-            host_delim,
-            holes,
-            defs,
-            barren,
-        };
-        if let (Some(ref mut sa), Some(ref wc)) = (&mut root_slice_ahead, &work_cuts) {
-            lex_inline_pass_sliced(&mut ctx, sa, wc, is_root)
-        } else {
-            lex_inline_pass(&mut ctx, ahead_opt, &mut local_store_ahead, is_root)
-        }
-    };
-
-    let mut work_frames: Vec<HostWorkFrame> = vec![HostWorkFrame {
-        pass: root_pass,
-        await_slot: None,
-        scan_item_from: 0,
-    }];
-
-    let mut root_out = InlineHostOut::default();
-    let mut root_wb = false;
-
-    // Iteratively lex & resolve nested inline `DraftEvent::Host` spans in post-order
-    // with zero recursion in the call graph so inner word breaks propagate to outer Stage B.
-    while let Some(top_idx) = work_frames.len().checked_sub(1) {
-        let from_item = work_frames[top_idx].scan_item_from;
-        if let Some((item_idx, ev_idx, sub_bounds, sub_host_delim)) =
-            find_next_nested_host(&work_frames[top_idx].pass.items, from_item)
-        {
-            work_frames[top_idx].scan_item_from = item_idx;
-            work_frames[top_idx].await_slot = Some((item_idx, ev_idx));
-            let mut sub_barren = BarrenCache::default();
-            let mut sub_ahead = StoreAhead::with_holes(text, holes);
-            let mut sub_ctx = InlineCtx {
-                text,
-                table,
-                piece_owner,
-                host: sub_bounds,
-                host_delim: sub_host_delim,
-                holes,
-                defs,
-                barren: &mut sub_barren,
-            };
-            let sub_cuts = work_cuts
-                .as_ref()
-                .map(|wc| clamp_cuts_to_host(wc, sub_bounds));
-            let sub_pass = if let Some(sc) = sub_cuts.as_ref().filter(|sc| sc.len() >= 3) {
-                let mut sub_sa = SliceAhead::from_cuts_with_holes(text, sc, holes);
-                lex_inline_pass_sliced(&mut sub_ctx, &mut sub_sa, sc, false)
-            } else {
-                lex_inline_pass(&mut sub_ctx, None, &mut sub_ahead, false)
-            };
-            work_frames.push(HostWorkFrame {
-                pass: sub_pass,
-                await_slot: None,
-                scan_item_from: 0,
-            });
-            continue;
-        }
-
-        let done = work_frames.pop().expect("non-vacant work_frames");
-        let done_ahead = StoreAhead::with_holes(text, holes);
-        let mut done_barren = BarrenCache::default();
-        let done_ctx = InlineCtx {
-            text,
-            table,
-            piece_owner,
-            host: done.pass.host,
-            host_delim: done.pass.host_delim,
-            holes,
-            defs,
-            barren: &mut done_barren,
-        };
-        let is_root = done.pass.is_root;
-        let (sub_out, sub_word_break) = if is_root {
-            if let (Some(ref mut sa), Some(ref wc)) = (&mut root_slice_ahead, &work_cuts) {
-                finish_inline_pass_with_slice(
-                    &done_ctx,
-                    Some((sa, wc.as_slice())),
-                    &done_ahead,
-                    done.pass,
-                )
-            } else {
-                finish_inline_pass(&done_ctx, ahead_opt, &done_ahead, done.pass)
-            }
-        } else {
-            finish_inline_pass(&done_ctx, None, &done_ahead, done.pass)
-        };
-
-        if let Some(parent) = work_frames.last_mut() {
-            let (item_idx, ev_idx) = parent.await_slot.take().expect("await_slot");
-            let mut sub_sink = InlineSink {
-                events: sub_out.events,
-                texts: sub_out.texts,
-                attrs: sub_out.attrs,
-                unresolved_defs: Vec::new(),
-                probed_defs: Vec::new(),
-                post_marks: Vec::new(),
-                open_read_to: 0,
-            };
-            let mut stub_state = ElemState {
-                aux: NONE_LINK,
-                ..ElemState::default()
-            };
-            let mapped_events = remap_sink_slots(
-                &mut stub_state,
-                &mut sub_sink,
-                &mut parent.pass.out.texts,
-                &mut parent.pass.out.attrs,
-            );
-            parent.pass.out.max_read_to = parent.pass.out.max_read_to.max(sub_out.max_read_to);
-            parent
-                .pass
-                .out
-                .unresolved_defs
-                .extend(sub_out.unresolved_defs);
-            for key in sub_out.probed_defs {
-                if !parent.pass.out.probed_defs.contains(&key) {
-                    parent.pass.out.probed_defs.push(key);
-                }
-            }
-            for key in sub_out.named_defs {
-                if !parent.pass.out.named_defs.contains(&key) {
-                    parent.pass.out.named_defs.push(key);
-                }
-            }
-            if let LexItem::Atom {
-                events,
-                has_word_break,
-                ..
-            } = &mut parent.pass.items[item_idx]
-            {
-                events.splice(ev_idx..=ev_idx, mapped_events);
-                *has_word_break = *has_word_break || sub_word_break;
-            }
-        } else {
-            root_out = sub_out;
-            root_wb = sub_word_break;
-            break;
-        }
-    }
-
-    (root_out, root_wb)
-}
-
-/// Builds and populates a [`SliceAhead`] (`BraTransfer`, `DelimTransfer`, `EmailStats`)
-/// across forced UTF-8 `cuts` on a single hole-free inline host `store` (`[0..store.len_bytes())`)
-/// for Stage 3 subtree-skip tests (`step_kept_bra_subtree` & `step_kept_delim_subtree`).
-pub fn build_host_slice_ahead<'a>(
-    store: &'a TextStore,
-    table: &PhaseTable,
-    cuts: &[usize],
-    defs: DefLookup<'_>,
-) -> (SliceAhead<'a>, InlineHostOut) {
-    let host = Bounds::new(0, store.len_bytes());
-    let work_cuts = clamp_cuts_to_host(cuts, host);
-    let mut sa = SliceAhead::from_cuts(store, &work_cuts);
-    let mut barren = BarrenCache::default();
-    let pass = {
-        let mut ctx = InlineCtx {
-            text: store,
-            table,
-            piece_owner: OwnerId(1),
-            host,
-            host_delim: None,
-            holes: HoleSlice::NONE,
-            defs,
-            barren: &mut barren,
-        };
-        lex_inline_pass_sliced(&mut ctx, &mut sa, &work_cuts, true)
-    };
-    let done_ahead = StoreAhead::new(store);
-    let mut done_barren = BarrenCache::default();
-    let done_ctx = InlineCtx {
-        text: store,
-        table,
-        piece_owner: OwnerId(1),
-        host,
-        host_delim: None,
-        holes: HoleSlice::NONE,
-        defs,
-        barren: &mut done_barren,
-    };
-    let (out, _) = finish_inline_pass_with_slice(
-        &done_ctx,
-        Some((&mut sa, work_cuts.as_slice())),
-        &done_ahead,
-        pass,
-    );
-    (sa, out)
 }
 
 /// Checks whether a non-prose inline lexical token in `host` (skipping container `holes` zero-copy)
@@ -493,25 +250,30 @@ pub fn inline_crosses_cut(
     if cut <= host.start || cut >= host.end {
         return false;
     }
-    let mut barren = BarrenCache::default();
-    let mut store_ahead = StoreAhead::with_holes(text, holes);
-    let mut ctx = InlineCtx {
+    let rel_cut = cut - host.start;
+    let access = LoneSpanAccess::new(OwnerId(1), host, true, holes);
+    let store_ahead = StoreAhead::with_holes(text, holes);
+    let mut external_owners = Vec::new();
+    let InlineHostUpdate::Done { caches, .. } = update_inline_host_pieces(
         text,
         table,
-        piece_owner: OwnerId(0),
-        host,
-        host_delim: None,
-        holes,
-        defs: DefLookup::none(),
-        barren: &mut barren,
+        (host, None),
+        DefLookup::none(),
+        SpanAhead::of(&store_ahead),
+        &access,
+        &mut external_owners,
+    ) else {
+        return false;
     };
-    let pass = lex_inline_pass(&mut ctx, None, &mut store_ahead, true);
+    let Some((_, cache)) = caches.into_iter().next() else {
+        return false;
+    };
     let is_tail_attrs_at_cut = |events: &[DraftEvent]| {
         events.iter().any(|ev| {
             matches!(
                 ev,
                 DraftEvent::Enter { start, state: s }
-                    if *start == cut
+                    if *start == rel_cut
                         && table
                             .spec_of(s.rule)
                             .and_then(|sp| sp.inline)
@@ -519,17 +281,20 @@ pub fn inline_crosses_cut(
             )
         })
     };
-    for item in &pass.items {
-        if let LexItem::Atom { bounds, events, .. } = item {
-            if bounds.start < cut && bounds.end > cut && !is_tail_attrs_at_cut(events) {
+    for item in &cache.lex.items {
+        if let RelLexItem::Atom {
+            rel, rel_events, ..
+        } = item
+        {
+            if rel.start < rel_cut && rel.end > rel_cut && !is_tail_attrs_at_cut(rel_events) {
                 return true;
             }
         }
     }
-    for fb in &pass.formed {
-        if fb.close_bounds.start < cut
-            && fb.suffix_end > cut
-            && !is_tail_attrs_at_cut(&fb.suffix_events)
+    for fb in &cache.lex.local_formed {
+        if fb.close_rel.start < rel_cut
+            && fb.suffix_end_rel > rel_cut
+            && !is_tail_attrs_at_cut(&fb.rel_suffix_events)
         {
             return true;
         }
@@ -581,25 +346,6 @@ fn scan_bra_span_cur(
         cur.step(1);
     }
     out
-}
-
-fn lex_inline_pass(
-    ctx: &mut InlineCtx<'_>,
-    ahead_opt: Option<SpanAhead<'_>>,
-    local_ahead: &mut StoreAhead<'_>,
-    is_root: bool,
-) -> LexPass {
-    lex_inline_pass_core(ctx, ahead_opt, None, local_ahead, is_root)
-}
-
-fn lex_inline_pass_sliced(
-    ctx: &mut InlineCtx<'_>,
-    sa: &mut SliceAhead<'_>,
-    work_cuts: &[usize],
-    is_root: bool,
-) -> LexPass {
-    let mut local_ahead = StoreAhead::with_holes(ctx.text, ctx.holes);
-    lex_inline_pass_core(ctx, None, Some((sa, work_cuts)), &mut local_ahead, is_root)
 }
 
 #[inline]
@@ -658,15 +404,6 @@ fn plain_has_word_space_cur(
         cur.step(1);
     }
     false
-}
-
-#[inline]
-fn is_plain_or_literal_ending_at(item: &LexItem, end_pos: usize) -> bool {
-    matches!(
-        item,
-        LexItem::PlainText { bounds, .. } | LexItem::MarkerLeaf { bounds, .. }
-            if bounds.end == end_pos
-    )
 }
 
 struct LocalBraSlot {
@@ -899,999 +636,14 @@ impl LocalPushedBra {
     }
 }
 
-#[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
-fn lex_inline_pass_core(
-    ctx: &mut InlineCtx<'_>,
-    ahead_opt: Option<SpanAhead<'_>>,
-    mut slice_opt: Option<(&mut SliceAhead<'_>, &[usize])>,
-    local_ahead: &mut StoreAhead<'_>,
-    is_root: bool,
-) -> LexPass {
-    let mut out = InlineHostOut {
-        max_read_to: ctx.host.end,
-        ..InlineHostOut::default()
-    };
-    let entry_bras = if let Some(ahead) = ahead_opt {
-        let (_, state) = ahead.load_bra_state(ctx.host);
-        state
-    } else {
-        BraState::default()
-    };
-    let entry_bra_ctx = bra_ctx_bits(&entry_bras.entries);
-    let mut bra_lex_mode = entry_bras.lex_mode;
-    let mut bra_stack = LocalBraStack::from_tree(entry_bras.entries);
-    let mut popped_from_entry = 0u32;
-    let mut open_above_entry = 0u32;
-    let mut unmatched_ket = false;
-    let mut depends_on_bra_ctx = false;
-
-    let mut items: Vec<LexItem> = Vec::new();
-    let mut formed: Vec<FormedBracket> = Vec::new();
-    let mut forced_marks: BTreeMap<usize, (usize, RecTag, u16)> = BTreeMap::new();
-    let mut plain_run = (0u8, 0usize);
-    let mut fusable_ws = 0u8;
-    let mut unresolved_bits: Vec<bool> = Vec::new();
-    let mut unclosed_inner_bits: Vec<bool> = Vec::new();
-    let mut next_ord = 0u32;
-    let mut sink = InlineSink::default();
-
-    let stop_mask = ctx.table.inline_stop_mask();
-    let sec_split_mask = ctx.table.section_split_mask();
-    let esc_mask = ctx.table.escape_mask();
-    let bra_ctx_mask = ctx.table.bra_ctx_dep_mask();
-    let mut cur = ctx.text.cursor_in_with_holes(ctx.host, ctx.holes);
-    let mut hole_idx = ctx.holes.partition_end_le(ctx.host.start);
-
-    let track_slice = slice_opt.is_some();
-    let cuts_buf = [ctx.host.start, ctx.host.end];
-    let piece_count = slice_opt
-        .as_ref()
-        .map_or(1, |(_, wc)| wc.len().saturating_sub(1));
-
-    for p_idx in 0..piece_count {
-        let w_bounds = if let Some((_, wc)) = slice_opt.as_ref() {
-            Bounds::new(wc[p_idx], wc[p_idx + 1])
-        } else {
-            Bounds::new(cuts_buf[0], cuts_buf[1])
-        };
-        let p_owner = if track_slice {
-            OwnerId((p_idx + 1) as u64)
-        } else {
-            ctx.piece_owner
-        };
-        let text_entry = if track_slice {
-            let piece_non_hole_start = ctx.text.cursor_in_with_holes(w_bounds, ctx.holes).pos();
-            cur.pos() == w_bounds.start || cur.pos() == piece_non_hole_start
-        } else {
-            true
-        };
-        if text_entry && p_idx > 0 {
-            if let Some((ref sa, _)) = slice_opt {
-                let (_, loaded) = sa.load_bra_state(Bounds::new(w_bounds.start, ctx.host.end));
-                bra_lex_mode = loaded.lex_mode;
-                bra_stack = LocalBraStack::from_tree(loaded.entries);
-            }
-        }
-        let mut p_popped = 0u32;
-        let mut p_pushed = LocalPushedBra::new();
-        let mut p_unmatched_ket = false;
-        let mut p_bra_tr = BraTransfer {
-            is_non_vacant: true,
-            ..BraTransfer::default()
-        };
-
-        while !cur.at_end() && cur.pos() < w_bounds.end {
-            let pos = cur.pos();
-            while forced_marks
-                .first_key_value()
-                .is_some_and(|(&m_start, _)| m_start < pos)
-            {
-                forced_marks.pop_first();
-            }
-            while let Some(hole) = ctx.holes.get(hole_idx) {
-                if hole.end <= pos {
-                    hole_idx += 1;
-                } else {
-                    break;
-                }
-            }
-            if let Some(hole) = ctx.holes.get(hole_idx) {
-                if hole.start <= pos && pos < hole.end {
-                    cur.advance_to(hole.end);
-                    continue;
-                }
-            }
-            let next_hole_start = ctx
-                .holes
-                .get(hole_idx)
-                .map_or(ctx.host.end, |h| h.start.min(ctx.host.end));
-            let next_forced_start = forced_marks
-                .range((pos + 1)..)
-                .next()
-                .map_or(ctx.host.end, |(&k, _)| k);
-            let plain_limit = next_hole_start.min(w_bounds.end).min(next_forced_start);
-
-            let Some(byte) = cur.peek() else {
-                break;
-            };
-
-            let mut tail_space_end: Option<(usize, bool)> = None;
-            if !stop_mask.has(byte) {
-                if let Some((m_end, m_tag, m_rule)) = forced_marks.remove(&pos) {
-                    let end = clamp_before_eol(&cur, m_end, next_hole_start);
-                    if end > pos {
-                        let mb = Bounds::new(pos, end);
-                        let m_span = scan_bra_span_cur(cur, end, sec_split_mask, &mut fusable_ws);
-                        bra_stack.push_span(m_span);
-                        if track_slice {
-                            p_pushed.push_span(m_span);
-                        }
-                        update_plain_run_cur(cur, end, &mut plain_run);
-                        let prev_slash = items
-                            .last()
-                            .is_some_and(|it| is_plain_or_literal_ending_at(it, pos))
-                            && cur
-                                .prev_pos_before(ctx.host.start, pos)
-                                .is_some_and(|(_, b)| esc_mask.has(b));
-                        let has_ws = plain_has_word_space_cur(cur, end, prev_slash, esc_mask);
-                        items.push(LexItem::MarkerLeaf {
-                            bounds: mb,
-                            tag: m_tag,
-                            rule_or_depth: m_rule,
-                            has_word_space: has_ws,
-                        });
-                        cur.advance_to(end);
-                        continue;
-                    }
-                }
-
-                let run_start = pos;
-                let mut prev_slash = items
-                    .last()
-                    .is_some_and(|it| is_plain_or_literal_ending_at(it, run_start))
-                    && cur
-                        .prev_pos_before(ctx.host.start, run_start)
-                        .is_some_and(|(_, b)| esc_mask.has(b));
-                let mut has_word_space = false;
-                let mut ws_run_start: Option<usize> = None;
-                let mut has_ws_before_tail = false;
-                let mut plain_run_before_tail = plain_run;
-                let mut run_span = BraSpan::VACANT;
-                let mut span_before_tail = BraSpan::VACANT;
-                let mut fusable_before_tail = fusable_ws;
-                while cur.pos() < plain_limit {
-                    let cur_at = cur.pos();
-                    let Some(b) = cur.peek() else {
-                        break;
-                    };
-                    if stop_mask.has(b) {
-                        break;
-                    }
-                    if b == b' ' || b == b'\t' {
-                        if ws_run_start.is_none() {
-                            ws_run_start = Some(cur_at);
-                            has_ws_before_tail = has_word_space;
-                            plain_run_before_tail = plain_run;
-                            span_before_tail = run_span;
-                            fusable_before_tail = fusable_ws;
-                        }
-                        run_span = run_span.combine(BraSpan::SPACE_TAB);
-                    } else {
-                        ws_run_start = None;
-                        fusable_ws = 0;
-                        let tok_span = if sec_split_mask.has(b) {
-                            BraSpan::SEMI
-                        } else {
-                            BraSpan::INK
-                        };
-                        run_span = run_span.combine(tok_span);
-                    }
-                    if b == b'\t' || (b == b' ' && !prev_slash) {
-                        has_word_space = true;
-                    }
-                    step_plain_run(&mut plain_run, b);
-                    prev_slash = esc_mask.has(b);
-                    cur.step(1);
-                }
-                let run_end = cur.pos();
-                if let Some(ws_start) = ws_run_start {
-                    if ctx.table.tail_space_break_rule().is_some() && run_end < ctx.host.end {
-                        let next_b = cur.peek();
-                        if matches!(next_b, Some(b' ' | b'\t' | b'\n' | b'\r')) {
-                            if ws_start > run_start {
-                                plain_run = plain_run_before_tail;
-                                fusable_ws = fusable_before_tail;
-                                bra_stack.push_span(span_before_tail);
-                                if track_slice {
-                                    p_pushed.push_span(span_before_tail);
-                                }
-                                items.push(LexItem::PlainText {
-                                    bounds: Bounds::new(run_start, ws_start),
-                                    has_word_space: has_ws_before_tail,
-                                });
-                                cur.advance_to(ws_start);
-                                continue;
-                            }
-                            fusable_ws = fusable_before_tail;
-                            cur.advance_to(ws_start);
-                            tail_space_end = Some((run_end, has_word_space));
-                        } else if run_end == w_bounds.end {
-                            let next_at = if next_b.is_some() {
-                                (cur.pos() + 1).min(ctx.host.end)
-                            } else {
-                                ctx.host.end
-                            };
-                            out.max_read_to = out.max_read_to.max(next_at);
-                        }
-                    }
-                }
-                if tail_space_end.is_none() {
-                    bra_stack.push_span(run_span);
-                    if track_slice {
-                        p_pushed.push_span(run_span);
-                    }
-                    items.push(LexItem::PlainText {
-                        bounds: Bounds::new(run_start, run_end),
-                        has_word_space,
-                    });
-                    continue;
-                }
-            }
-
-            // Line endings become Space leaves (`flag = 1`) and act as `WordBreak` in Stage B.
-            if byte == b'\n' || byte == b'\r' {
-                plain_run = (0, 0);
-                fusable_ws = if fusable_ws == 1 { 2 } else { 0 };
-                bra_stack.push_span(BraSpan::LINE_BREAK);
-                if track_slice {
-                    p_pushed.push_span(BraSpan::LINE_BREAK);
-                }
-                let mut end_cur = cur;
-                if byte == b'\r' && cur.peek_rel(1) == Some(b'\n') {
-                    end_cur.step(2);
-                } else {
-                    end_cur.step(1);
-                }
-                let end = end_cur.pos().min(ctx.host.end);
-                items.push(LexItem::LineBreak {
-                    bounds: Bounds::new(pos, end),
-                });
-                cur.advance_to(end);
-                continue;
-            }
-
-            let cur_in_label = bra_stack.in_label();
-            let cur_in_bra = bra_stack.has_bra();
-            let _ = bra_ctx_mask;
-
-            let prev_scalar = cur.prev_char_at(ctx.host.start, pos);
-            let (prev_atom, prev_atom_state) = match items.last() {
-                Some(LexItem::Atom { bounds, state, .. }) if bounds.end == pos => {
-                    (Some(state.rule), Some(*state))
-                }
-                Some(LexItem::BracketClose { ord, .. }) => formed
-                    .last()
-                    .filter(|fb| fb.close_ord == *ord && fb.suffix_end == pos)
-                    .map_or((None, None), |fb| (Some(fb.state.rule), Some(fb.state))),
-                _ => (None, None),
-            };
-            let prev_attaches_attrs = prev_atom_state.is_some_and(|st| {
-                ctx.table
-                    .spec_of(st.rule)
-                    .and_then(|s| s.inline)
-                    .is_some_and(|ih| (ih.attaches_inline_attrs)(st))
-            });
-            let prev_is_escape = matches!(items.last(), Some(LexItem::Atom { bounds, .. }) if {
-                bounds.end == pos
-                    && prev_atom_state.is_some_and(|st| {
-                        ctx.table
-                            .spec_of(st.rule)
-                            .and_then(|s| s.inline)
-                            .is_some_and(|ih| {
-                                ih.is_escape_prefix
-                                    && (ih.post_text_mode)(st) == PostTextMode::DecodedInline
-                            })
-                    })
-            });
-
-            let after_note_open = match items.last() {
-                Some(LexItem::BracketOpen {
-                    bounds, token_flag, ..
-                }) => (*token_flag & PAIR_WALLS_LABEL) != 0 && bounds.end == pos,
-                None if cur_in_bra => bra_stack.top_bra().is_some_and(|open| {
-                    (open.token.flag & PAIR_WALLS_LABEL) != 0
-                        && (if let Some((ref sa, _)) = slice_opt {
-                            sa.bra_open_bounds(open.piece_owner, open.local_ord)
-                        } else if open.piece_owner == ctx.piece_owner {
-                            local_ahead.bra_open_bounds(open.piece_owner, open.local_ord)
-                        } else if let Some(ahead) = ahead_opt {
-                            ahead.bra_open_bounds(open.piece_owner, open.local_ord)
-                        } else {
-                            None
-                        })
-                        .is_some_and(|ob| ob.end == pos)
-                }),
-                _ => false,
-            };
-
-            let mut matched_step = false;
-            let mut best_missed: Option<(u8, usize, RuleId)> = None;
-
-            let record_missed = |best: &mut Option<(u8, usize, RuleId)>,
-                                 marks: &mut BTreeMap<usize, (usize, RecTag, u16)>,
-                                 rule: RuleId,
-                                 opened_end: Option<(usize, bool)>,
-                                 miss: Miss| {
-                let (n_tier, n_end) = missed_rank(pos, opened_end, miss);
-                if let Some((k_tier, k_end, _)) = *best {
-                    let stands = (k_tier, k_end) >= (n_tier, n_end);
-                    if n_tier >= 2 && k_tier >= 2 {
-                        let (first_end, other_end) = if stands {
-                            (k_end, n_end)
-                        } else {
-                            (n_end, k_end)
-                        };
-                        if byte.is_ascii_punctuation() && first_end < other_end {
-                            marks.insert(first_end, (other_end, RecTag::LITERAL, 0));
-                        }
-                    }
-                    if !stands {
-                        *best = Some((n_tier, n_end, rule));
-                    }
-                } else if n_tier > 0 {
-                    *best = Some((n_tier, n_end, rule));
-                }
-            };
-
-            for phase in [Phase::InlineLexical, Phase::Bracket, Phase::Delimiter] {
-                let (specs, cand_indices): (&[crate::kernel::probe::ElementSpec], &[u16]) =
-                    if tail_space_end.is_some() {
-                        if phase == Phase::InlineLexical {
-                            if let Some(hb_spec) = ctx
-                                .table
-                                .tail_space_break_rule()
-                                .and_then(|r| ctx.table.spec_of(r))
-                            {
-                                (core::slice::from_ref(hb_spec), ONE_SPEC_IDX)
-                            } else {
-                                (&[], &[])
-                            }
-                        } else {
-                            (&[], &[])
-                        }
-                    } else {
-                        ctx.table.candidates_at(phase, byte)
-                    };
-                for &spec_idx in cand_indices {
-                    let spec = &specs[spec_idx as usize];
-                    let Some(hooks) = spec.inline else {
-                        continue;
-                    };
-                    if let Some((cached_miss, cached_opened)) = ctx.barren.lookup(spec.id, pos) {
-                        if let Miss::Exhausted { read_to } = cached_miss {
-                            out.max_read_to = out.max_read_to.max(read_to);
-                        }
-                        record_missed(
-                            &mut best_missed,
-                            &mut forced_marks,
-                            spec.id,
-                            cached_opened,
-                            cached_miss,
-                        );
-                        continue;
-                    }
-
-                    sink.clear();
-                    let (outcome, opened_end) = {
-                        let ahead = if let Some((ref sa, _)) = slice_opt {
-                            SpanAhead::of(&**sa)
-                        } else {
-                            ahead_opt.unwrap_or_else(|| SpanAhead::of(&*local_ahead))
-                        };
-                        let mut probe = InlineProbe {
-                            rule: spec.id,
-                            features: ctx.table.features_mask(),
-                            cursor: cur,
-                            host_bounds: ctx.host,
-                            escape_code: ctx.table.escape_code(),
-                            host_delim: ctx.host_delim,
-                            in_label_val: cur_in_label,
-                            in_bra_val: cur_in_bra,
-                            probed_bra_ctx: false,
-                            after_note_open,
-                            prev_attaches_attrs,
-                            prev_is_escape,
-                            prev_scalar,
-                            prev_atom,
-                            prev_plain_run: plain_run,
-                            opened_end: None,
-                            custom_fn: hooks.custom_fn,
-                            ahead,
-                            defs: ctx.defs,
-                            barren: ctx.barren,
-                            sink: &mut sink,
-                        };
-                        let res = (hooks.scan)(&mut probe);
-                        if probe.probed_bra_ctx {
-                            if open_above_entry == 0 {
-                                depends_on_bra_ctx = true;
-                            }
-                            if track_slice {
-                                p_bra_tr.record_ctx_probe(
-                                    p_popped,
-                                    p_pushed.has_bra(),
-                                    cur_in_bra,
-                                    cur_in_label,
-                                );
-                            }
-                        }
-                        (res, probe.opened_end)
-                    };
-
-                    match outcome {
-                        InlineOutcome::Miss(miss) => {
-                            if let Miss::Exhausted { read_to } = miss {
-                                out.max_read_to = out.max_read_to.max(read_to);
-                            }
-                            ctx.barren.insert(spec.id, pos, miss, opened_end);
-                            record_missed(
-                                &mut best_missed,
-                                &mut forced_marks,
-                                spec.id,
-                                opened_end,
-                                miss,
-                            );
-                        }
-                        InlineOutcome::Plain { next_pos, read_to } => {
-                            out.max_read_to = out.max_read_to.max(read_to);
-                            let pb = Bounds::new(pos, next_pos);
-                            let p_span =
-                                scan_bra_span_cur(cur, next_pos, sec_split_mask, &mut fusable_ws);
-                            bra_stack.push_span(p_span);
-                            if track_slice {
-                                p_pushed.push_span(p_span);
-                            }
-                            update_plain_run_cur(cur, next_pos, &mut plain_run);
-                            let prev_slash = items
-                                .last()
-                                .is_some_and(|it| is_plain_or_literal_ending_at(it, pos))
-                                && cur
-                                    .prev_pos_before(ctx.host.start, pos)
-                                    .is_some_and(|(_, b)| esc_mask.has(b));
-                            let has_ws =
-                                plain_has_word_space_cur(cur, next_pos, prev_slash, esc_mask);
-                            items.push(LexItem::PlainText {
-                                bounds: pb,
-                                has_word_space: has_ws,
-                            });
-                            cur.advance_to(next_pos);
-                            matched_step = true;
-                            break;
-                        }
-                        InlineOutcome::Atom {
-                            next_pos,
-                            read_to,
-                            mut state,
-                        } => {
-                            out.max_read_to = out.max_read_to.max(read_to);
-                            let events = remap_sink_slots(
-                                &mut state,
-                                &mut sink,
-                                &mut out.texts,
-                                &mut out.attrs,
-                            );
-                            let atom_hooks = ctx.table.spec_of(state.rule).and_then(|sp| sp.inline);
-                            let is_break = atom_hooks.is_some_and(|ih| ih.is_word_break);
-                            let splits_sec = atom_hooks.is_some_and(|ih| ih.splits_section_scope);
-                            let is_tail_space = atom_hooks.is_some_and(|ih| ih.is_tail_space_break);
-                            let atom_span = if is_tail_space {
-                                BraSpan::SPACE_TAB
-                            } else {
-                                fusable_ws = u8::from(
-                                    atom_hooks.is_some_and(|ih| ih.fuses_prior_atom.is_some()),
-                                );
-                                if atom_hooks.is_some_and(|ih| ih.is_section_key) {
-                                    BraSpan::KEY
-                                } else {
-                                    BraSpan::INK
-                                }
-                            };
-                            bra_stack.push_span(atom_span);
-                            if track_slice {
-                                p_pushed.push_span(atom_span);
-                            }
-                            items.push(LexItem::Atom {
-                                bounds: Bounds::new(pos, next_pos),
-                                state,
-                                events,
-                                has_word_break: is_break,
-                                splits_section_scope: splits_sec,
-                            });
-                            plain_run = (0, 0);
-                            cur.advance_to(next_pos);
-                            matched_step = true;
-                            break;
-                        }
-                        InlineOutcome::Candidate {
-                            next_pos,
-                            read_to,
-                            token,
-                        } => {
-                            plain_run = (0, 0);
-                            out.max_read_to = out.max_read_to.max(read_to);
-                            let ord = next_ord;
-                            next_ord += 1;
-                            let cand_bounds = Bounds::new(pos, next_pos);
-                            if phase == Phase::Bracket {
-                                if token.can_close {
-                                    fusable_ws = 0;
-                                    let mut advance_end = next_pos;
-                                    items.push(LexItem::BracketClose {
-                                        ord,
-                                        bounds: cand_bounds,
-                                        rule: spec.id,
-                                    });
-                                    if let Some((open, inner_span)) = bra_stack.pop_last_bra() {
-                                        let has_inner_link = inner_span.has_link_barrier;
-                                        if open_above_entry > 0 {
-                                            open_above_entry -= 1;
-                                        } else {
-                                            popped_from_entry += 1;
-                                        }
-                                        let open_bounds = if let Some((ref sa, _)) = slice_opt {
-                                            sa.bra_open_bounds(open.piece_owner, open.local_ord)
-                                        } else if open.piece_owner == ctx.piece_owner {
-                                            local_ahead
-                                                .bra_open_bounds(open.piece_owner, open.local_ord)
-                                        } else if let Some(ahead) = ahead_opt {
-                                            ahead.bra_open_bounds(open.piece_owner, open.local_ord)
-                                        } else {
-                                            None
-                                        };
-
-                                        sink.clear();
-                                        let verdict = if let Some(pair_fn) = hooks.pair {
-                                            let ahead = if let Some((ref sa, _)) = slice_opt {
-                                                SpanAhead::of(&**sa)
-                                            } else {
-                                                ahead_opt
-                                                    .unwrap_or_else(|| SpanAhead::of(&*local_ahead))
-                                            };
-                                            let open_start = open_bounds
-                                                .map_or(cand_bounds.start, |ob| ob.start);
-                                            let mut check = PairCheck {
-                                                features: ctx.table.features_mask(),
-                                                table_opt: Some(ctx.table),
-                                                cursor: ctx.text.cursor_in_with_holes(
-                                                    Bounds::new(next_pos, ctx.host.end),
-                                                    ctx.holes,
-                                                ),
-                                                open_cursor: ctx.text.cursor_in_with_holes(
-                                                    Bounds::new(open_start, cand_bounds.start),
-                                                    ctx.holes,
-                                                ),
-                                                host_bounds: ctx.host,
-                                                open_bounds,
-                                                close_bounds: cand_bounds,
-                                                has_inner_link,
-                                                inner_span,
-                                                piece_start: w_bounds.start,
-                                                ahead,
-                                                defs: ctx.defs,
-                                                sink: &mut sink,
-                                            };
-                                            pair_fn(&mut check, open.token, token)
-                                        } else {
-                                            PairVerdict::Pass
-                                        };
-                                        for key in sink.probed_defs.drain(..) {
-                                            if !out.probed_defs.contains(&key) {
-                                                out.probed_defs.push(key);
-                                            }
-                                        }
-
-                                        match verdict {
-                                            PairVerdict::Paired {
-                                                mut state,
-                                                open_take,
-                                                suffix_end,
-                                                read_to: pair_read,
-                                                forms_link,
-                                                lone_close,
-                                                ..
-                                            } => {
-                                                out.max_read_to = out.max_read_to.max(pair_read);
-                                                let paired_hooks = ctx
-                                                    .table
-                                                    .spec_of(state.rule)
-                                                    .and_then(|sp| sp.inline);
-                                                let rule_forms_link = forms_link
-                                                    || paired_hooks.is_some_and(|ih| ih.forms_link);
-                                                let walls_label =
-                                                    (open.token.flag & PAIR_WALLS_LABEL) != 0;
-                                                let want_barrier = rule_forms_link
-                                                    || (!walls_label && has_inner_link);
-                                                let closed_span = BraSpan {
-                                                    has_link_barrier: want_barrier,
-                                                    has_non_space_tab: true,
-                                                    cite: CiteScan::INK_TOKEN,
-                                                };
-                                                bra_stack.push_span(closed_span);
-                                                if track_slice {
-                                                    p_pushed.close_one(closed_span, &mut p_popped);
-                                                }
-                                                let resume_at = suffix_end.unwrap_or(next_pos);
-                                                for (mb, mark_code, mrule) in
-                                                    sink.post_marks.drain(..)
-                                                {
-                                                    if mb.start >= resume_at {
-                                                        forced_marks.insert(
-                                                            mb.start,
-                                                            (mb.end, mark_code, mrule),
-                                                        );
-                                                    }
-                                                }
-                                                out.unresolved_defs
-                                                    .append(&mut sink.unresolved_defs);
-                                                let suffix_events = remap_sink_slots(
-                                                    &mut state,
-                                                    &mut sink,
-                                                    &mut out.texts,
-                                                    &mut out.attrs,
-                                                );
-                                                if let Some(ob) = open_bounds {
-                                                    formed.push(FormedBracket {
-                                                        open_ord: open.local_ord,
-                                                        close_ord: ord,
-                                                        open_bounds: ob,
-                                                        open_take,
-                                                        close_bounds: cand_bounds,
-                                                        suffix_end: resume_at,
-                                                        state,
-                                                        lone_close,
-                                                        suffix_events,
-                                                    });
-                                                }
-                                                cur.advance_to(resume_at);
-                                                matched_step = true;
-                                                break;
-                                            }
-                                            PairVerdict::UnclosedSuffix {
-                                                extra_close_len,
-                                                quote_marks,
-                                                read_to: pair_read,
-                                            } => {
-                                                out.max_read_to = out.max_read_to.max(pair_read);
-                                                set_ord_bit(&mut unclosed_inner_bits, ord);
-                                                if extra_close_len > 0 {
-                                                    let mut ec = cur;
-                                                    ec.advance_to(next_pos);
-                                                    ec.step(extra_close_len);
-                                                    let ext_end = ec.pos().min(ctx.host.end);
-                                                    if let Some(LexItem::BracketClose {
-                                                        bounds: cb,
-                                                        ..
-                                                    }) = items.last_mut()
-                                                    {
-                                                        cb.end = ext_end;
-                                                    }
-                                                    advance_end = ext_end;
-                                                }
-                                                for q_at in quote_marks {
-                                                    forced_marks.insert(
-                                                        q_at,
-                                                        (
-                                                            q_at + 1,
-                                                            RecTag::delimiter(
-                                                                MarkRole::Inner,
-                                                                MarkState::Unclosed,
-                                                            ),
-                                                            0,
-                                                        ),
-                                                    );
-                                                }
-                                                let closed_span = BraSpan {
-                                                    has_link_barrier: has_inner_link,
-                                                    has_non_space_tab: true,
-                                                    cite: CiteScan::INK_TOKEN,
-                                                };
-                                                bra_stack.push_span(closed_span);
-                                                if track_slice {
-                                                    p_pushed.close_one(closed_span, &mut p_popped);
-                                                }
-                                            }
-                                            PairVerdict::Unresolved {
-                                                probed_def,
-                                                literal_marks,
-                                                read_to: pair_read,
-                                            } => {
-                                                out.max_read_to = out.max_read_to.max(pair_read);
-                                                if let Some(def_pair) = probed_def {
-                                                    out.unresolved_defs.push(def_pair);
-                                                }
-                                                if track_slice
-                                                    || open.piece_owner == ctx.piece_owner
-                                                {
-                                                    set_ord_bit(
-                                                        &mut unresolved_bits,
-                                                        open.local_ord,
-                                                    );
-                                                }
-                                                set_ord_bit(&mut unresolved_bits, ord);
-                                                for l_at in literal_marks {
-                                                    forced_marks.insert(
-                                                        l_at,
-                                                        (l_at + 1, RecTag::LITERAL, 0),
-                                                    );
-                                                }
-                                                let closed_span = BraSpan {
-                                                    has_link_barrier: has_inner_link,
-                                                    has_non_space_tab: true,
-                                                    cite: CiteScan::INK_TOKEN,
-                                                };
-                                                bra_stack.push_span(closed_span);
-                                                if track_slice {
-                                                    p_pushed.close_one(closed_span, &mut p_popped);
-                                                }
-                                            }
-                                            PairVerdict::Pass => {
-                                                if track_slice
-                                                    || open.piece_owner == ctx.piece_owner
-                                                {
-                                                    set_ord_bit(
-                                                        &mut unresolved_bits,
-                                                        open.local_ord,
-                                                    );
-                                                }
-                                                set_ord_bit(&mut unresolved_bits, ord);
-                                                let closed_span = BraSpan {
-                                                    has_link_barrier: has_inner_link,
-                                                    has_non_space_tab: true,
-                                                    cite: CiteScan::INK_TOKEN,
-                                                };
-                                                bra_stack.push_span(closed_span);
-                                                if track_slice {
-                                                    p_pushed.close_one(closed_span, &mut p_popped);
-                                                }
-                                            }
-                                        }
-                                    } else {
-                                        unmatched_ket = true;
-                                        p_unmatched_ket = true;
-                                    }
-                                    cur.advance_to(advance_end);
-                                    matched_step = true;
-                                    break;
-                                } else if token.can_open {
-                                    let mut open_tok = token;
-                                    if fusable_ws != 0 {
-                                        open_tok.flag |= PAIR_AFTER_FUSABLE_ATOM;
-                                    }
-                                    fusable_ws = 0;
-                                    if let Some((ref mut sa, _)) = slice_opt {
-                                        sa.record_bra(p_owner, ord, cand_bounds);
-                                    } else {
-                                        local_ahead.record_bra(p_owner, ord, cand_bounds);
-                                    }
-                                    items.push(LexItem::BracketOpen {
-                                        ord,
-                                        bounds: cand_bounds,
-                                        rule: spec.id,
-                                        token_flag: open_tok.flag,
-                                    });
-                                    let sb = StackBra {
-                                        piece_owner: p_owner,
-                                        local_ord: ord,
-                                        rule: spec.id,
-                                        token: open_tok,
-                                    };
-                                    bra_stack.push_bra(sb);
-                                    if track_slice {
-                                        p_pushed.push_bra(sb);
-                                    }
-                                    open_above_entry += 1;
-                                    cur.advance_to(next_pos);
-                                    matched_step = true;
-                                    break;
-                                }
-                            }
-
-                            fusable_ws = 0;
-                            bra_stack.push_span(BraSpan::INK);
-                            if track_slice {
-                                p_pushed.push_span(BraSpan::INK);
-                            }
-                            items.push(LexItem::DelimRun {
-                                ord,
-                                bounds: cand_bounds,
-                                token,
-                            });
-                            cur.advance_to(next_pos);
-                            matched_step = true;
-                            break;
-                        }
-                    }
-                }
-                if matched_step {
-                    break;
-                }
-            }
-
-            if !matched_step {
-                if let Some((ts_end, ts_has_ws)) = tail_space_end {
-                    bra_stack.push_span(BraSpan::SPACE_TAB);
-                    if track_slice {
-                        p_pushed.push_span(BraSpan::SPACE_TAB);
-                    }
-                    items.push(LexItem::PlainText {
-                        bounds: Bounds::new(pos, ts_end),
-                        has_word_space: ts_has_ws,
-                    });
-                    cur.advance_to(ts_end);
-                    continue;
-                }
-                let marker_choice = forced_marks.remove(&pos).or_else(|| {
-                    if !byte.is_ascii_punctuation() {
-                        return None;
-                    }
-                    best_missed.and_then(|(tier, m_end, m_rule)| match tier {
-                        3 => Some((
-                            m_end,
-                            RecTag::delimiter(MarkRole::Open, MarkState::Unclosed),
-                            m_rule.0,
-                        )),
-                        1 | 2 => Some((m_end, RecTag::LITERAL, m_rule.0)),
-                        _ => None,
-                    })
-                });
-
-                if let Some((m_end, m_tag, m_rule)) = marker_choice {
-                    let end = clamp_before_eol(&cur, m_end, next_hole_start);
-                    if end > pos {
-                        let mb = Bounds::new(pos, end);
-                        let m_span = scan_bra_span_cur(cur, end, sec_split_mask, &mut fusable_ws);
-                        bra_stack.push_span(m_span);
-                        if track_slice {
-                            p_pushed.push_span(m_span);
-                        }
-                        update_plain_run_cur(cur, end, &mut plain_run);
-                        let prev_slash = items
-                            .last()
-                            .is_some_and(|it| is_plain_or_literal_ending_at(it, pos))
-                            && cur
-                                .prev_pos_before(ctx.host.start, pos)
-                                .is_some_and(|(_, b)| esc_mask.has(b));
-                        let has_ws = plain_has_word_space_cur(cur, end, prev_slash, esc_mask);
-                        items.push(LexItem::MarkerLeaf {
-                            bounds: mb,
-                            tag: m_tag,
-                            rule_or_depth: m_rule,
-                            has_word_space: has_ws,
-                        });
-                        cur.advance_to(end);
-                        continue;
-                    }
-                }
-
-                step_plain_run(&mut plain_run, byte);
-                let step = cur.peek_char().map_or(1, char::len_utf8);
-                let mut sc = cur;
-                sc.step(step);
-                let end = sc.pos().min(ctx.host.end);
-                let s_span = if sec_split_mask.has(byte) {
-                    fusable_ws = 0;
-                    BraSpan::SEMI
-                } else if byte == b' ' || byte == b'\t' {
-                    BraSpan::SPACE_TAB
-                } else {
-                    fusable_ws = 0;
-                    BraSpan::INK
-                };
-                bra_stack.push_span(s_span);
-                if track_slice {
-                    p_pushed.push_span(s_span);
-                }
-                let has_space = byte == b'\t'
-                    || (byte == b' '
-                        && !(items
-                            .last()
-                            .is_some_and(|it| is_plain_or_literal_ending_at(it, pos))
-                            && cur
-                                .prev_pos_before(ctx.host.start, pos)
-                                .is_some_and(|(_, b)| esc_mask.has(b))));
-                if end <= w_bounds.end && end <= next_hole_start {
-                    if let Some(LexItem::PlainText {
-                        bounds,
-                        has_word_space,
-                    }) = items.last_mut()
-                    {
-                        if bounds.end == pos && bounds.start >= w_bounds.start {
-                            bounds.end = end;
-                            *has_word_space = *has_word_space || has_space;
-                            cur.advance_to(end);
-                            continue;
-                        }
-                    }
-                }
-                items.push(LexItem::PlainText {
-                    bounds: Bounds::new(pos, end),
-                    has_word_space: has_space,
-                });
-                cur.advance_to(end);
-            }
-        }
-
-        if let Some((ref mut sa, _)) = slice_opt {
-            let piece_after_start = ctx
-                .text
-                .cursor_in_with_holes(Bounds::new(w_bounds.end, ctx.host.end), ctx.holes)
-                .pos();
-            let text_exit = cur.pos() == w_bounds.end || cur.pos() == piece_after_start;
-            p_bra_tr.flow.text_entry_and_exit = text_entry && text_exit;
-            p_bra_tr.flow.has_unmatched_ket_past_popped = p_unmatched_ket;
-            p_bra_tr.flow.popped_bras = p_popped;
-            p_bra_tr.pushed = p_pushed.into_tree();
-            p_bra_tr.refresh_flow_ctx();
-            sa.set_piece_transfers(p_idx, Some(p_bra_tr), None, None);
-        }
-    }
-
-    out.bra_flow = BraFlow {
-        text_entry_and_exit: bra_lex_mode == 0,
-        has_unmatched_ket_past_popped: unmatched_ket,
-        depends_on_bra_ctx,
-        recorded_bra_ctx: entry_bra_ctx,
-        popped_bras: popped_from_entry,
-    };
-    out.exit_bras = BraState {
-        lex_mode: bra_lex_mode,
-        entries: bra_stack.into_tree(),
-    };
-
-    LexPass {
-        out,
-        items,
-        formed,
-        unresolved_bits,
-        unclosed_inner_bits,
-        next_ord,
-        host: ctx.host,
-        host_delim: ctx.host_delim,
-        is_root,
-    }
-}
-
-fn finish_inline_pass(
-    ctx: &InlineCtx<'_>,
-    ahead_opt: Option<SpanAhead<'_>>,
-    local_ahead: &StoreAhead<'_>,
-    pass: LexPass,
-) -> (InlineHostOut, bool) {
-    finish_inline_pass_core(ctx, ahead_opt, None, local_ahead, pass)
-}
-
-fn finish_inline_pass_with_slice(
-    ctx: &InlineCtx<'_>,
-    slice_opt: Option<(&mut SliceAhead<'_>, &[usize])>,
-    local_ahead: &StoreAhead<'_>,
-    pass: LexPass,
-) -> (InlineHostOut, bool) {
-    finish_inline_pass_core(ctx, None, slice_opt, local_ahead, pass)
-}
-
-struct ActiveScope {
-    outer_stack: SumTree<DelimEntry>,
-    splits_on_semi: bool,
-    seen_sec_key: bool,
-    unpaired_bra_depth: usize,
-}
-
 fn scan_unpaired_suffix_as_delim(
     ctx: &InlineCtx<'_>,
+    piece_start: usize,
     rem_bounds: Bounds,
     next_ord: &mut u32,
     sink: &mut InlineSink,
-) -> LexItem {
+) -> RelLexItem {
+    let rel = Bounds::new(rem_bounds.start - piece_start, rem_bounds.end - piece_start);
     let cur = ctx.text.cursor_in_with_holes(rem_bounds, ctx.holes);
     if let Some(byte) = cur.peek() {
         let (specs, cand_indices) = ctx.table.candidates_at(Phase::Delimiter, byte);
@@ -1940,1023 +692,15 @@ fn scan_unpaired_suffix_as_delim(
                 if next_pos == rem_bounds.end {
                     let ord = *next_ord;
                     *next_ord += 1;
-                    return LexItem::DelimRun {
-                        ord,
-                        bounds: rem_bounds,
-                        token,
-                    };
+                    return RelLexItem::DelimRun { ord, rel, token };
                 }
             }
         }
     }
-    LexItem::PlainText {
-        bounds: rem_bounds,
+    RelLexItem::PlainText {
+        rel,
         has_word_space: false,
     }
-}
-
-#[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
-fn finish_inline_pass_core(
-    ctx: &InlineCtx<'_>,
-    ahead_opt: Option<SpanAhead<'_>>,
-    mut slice_opt: Option<(&mut SliceAhead<'_>, &[usize])>,
-    local_ahead: &StoreAhead<'_>,
-    pass: LexPass,
-) -> (InlineHostOut, bool) {
-    let is_root = pass.is_root;
-    let mut out = pass.out;
-    let mut items = pass.items;
-    let mut formed = pass.formed;
-    let mut unresolved_bits = pass.unresolved_bits;
-    let unclosed_inner_bits = pass.unclosed_inner_bits;
-    let mut next_ord = pass.next_ord;
-    let mut sink = InlineSink::default();
-    let sec_split_mask = ctx.table.section_split_mask();
-    let esc_mask = ctx.table.escape_mask();
-
-    // Dispatch post-Stage-A nested bracket settling hooks registered on active elements.
-    if !formed.is_empty() {
-        let mut settle_fns = Vec::new();
-        for phase in [Phase::InlineLexical, Phase::Bracket] {
-            for spec in ctx.table.rules_in(phase) {
-                if let Some(f) = spec.inline.and_then(|ih| ih.settle_brackets) {
-                    settle_fns.push(f);
-                }
-            }
-        }
-        if !settle_fns.is_empty() {
-            let mut atom_aux_slots: Vec<u32> = Vec::with_capacity(items.len());
-            let summaries: Vec<BraItemInfo> = items
-                .iter()
-                .map(|it| match it {
-                    LexItem::BracketOpen { ord, bounds, .. } => {
-                        atom_aux_slots.push(NONE_LINK);
-                        BraItemInfo {
-                            bounds: *bounds,
-                            open_ord: Some(*ord),
-                            close_ord: None,
-                            atom_rule: None,
-                            atom_flag: 0,
-                            is_plain_text: false,
-                        }
-                    }
-                    LexItem::BracketClose { ord, bounds, .. } => {
-                        atom_aux_slots.push(NONE_LINK);
-                        BraItemInfo {
-                            bounds: *bounds,
-                            open_ord: None,
-                            close_ord: Some(*ord),
-                            atom_rule: None,
-                            atom_flag: 0,
-                            is_plain_text: false,
-                        }
-                    }
-                    LexItem::Atom { bounds, state, .. } => {
-                        atom_aux_slots.push(state.aux);
-                        BraItemInfo {
-                            bounds: *bounds,
-                            open_ord: None,
-                            close_ord: None,
-                            atom_rule: Some(state.rule),
-                            atom_flag: state.flag,
-                            is_plain_text: false,
-                        }
-                    }
-                    LexItem::PlainText { bounds, .. } | LexItem::MarkerLeaf { bounds, .. } => {
-                        atom_aux_slots.push(NONE_LINK);
-                        BraItemInfo {
-                            bounds: *bounds,
-                            open_ord: None,
-                            close_ord: None,
-                            atom_rule: None,
-                            atom_flag: 0,
-                            is_plain_text: true,
-                        }
-                    }
-                    LexItem::LineBreak { bounds, .. } | LexItem::DelimRun { bounds, .. } => {
-                        atom_aux_slots.push(NONE_LINK);
-                        BraItemInfo {
-                            bounds: *bounds,
-                            open_ord: None,
-                            close_ord: None,
-                            atom_rule: None,
-                            atom_flag: 0,
-                            is_plain_text: false,
-                        }
-                    }
-                })
-                .collect();
-            let mut settled: Vec<SettledBra> = formed
-                .iter()
-                .map(|fb| SettledBra {
-                    open_ord: fb.open_ord,
-                    close_ord: fb.close_ord,
-                    open_bounds: fb.open_bounds,
-                    close_bounds: fb.close_bounds,
-                    suffix_end: fb.suffix_end,
-                    state: fb.state,
-                    lone_close: fb.lone_close,
-                    alive: true,
-                    head_atom_item: None,
-                })
-                .collect();
-            for settle_fn in settle_fns {
-                settle_fn(ctx.text, ctx.holes, &summaries, &mut settled);
-            }
-            let mut retained = Vec::with_capacity(formed.len());
-            for (mut fb, sb) in formed.into_iter().zip(settled) {
-                if sb.alive {
-                    fb.state = sb.state;
-                    if let Some(item_i) = sb.head_atom_item {
-                        if let Some(&slot) = atom_aux_slots.get(item_i as usize) {
-                            if slot != NONE_LINK {
-                                fb.state.aux = slot;
-                            }
-                        }
-                    }
-                    fb.lone_close = sb.lone_close;
-                    retained.push(fb);
-                } else {
-                    set_ord_bit(&mut unresolved_bits, sb.open_ord);
-                    set_ord_bit(&mut unresolved_bits, sb.close_ord);
-                }
-            }
-            formed = retained;
-        }
-    }
-
-    // Index confirmed `FormedBracket`s by `open_ord` and `close_ord`, and check whether any
-    // formed bracket splits attention scopes on `;`.
-    let ord_slots = next_ord as usize;
-    let mut formed_at_open: Vec<usize> = if formed.is_empty() {
-        Vec::new()
-    } else {
-        vec![usize::MAX; ord_slots]
-    };
-    let mut formed_at_close: Vec<usize> = if formed.is_empty() {
-        Vec::new()
-    } else {
-        vec![usize::MAX; ord_slots]
-    };
-    let mut any_splits_on_semi = false;
-    for (idx, fb) in formed.iter().enumerate() {
-        let open_pos = fb.open_ord as usize;
-        if open_pos < formed_at_open.len() {
-            formed_at_open[open_pos] = idx;
-        }
-        let close_pos = fb.close_ord as usize;
-        if close_pos < formed_at_close.len() {
-            formed_at_close[close_pos] = idx;
-        }
-        if !any_splits_on_semi
-            && ctx
-                .table
-                .spec_of(fb.state.rule)
-                .and_then(|sp| sp.inline)
-                .and_then(|ih| ih.splits_scope_on_semi)
-                .is_some_and(|pred| pred(fb.state))
-        {
-            any_splits_on_semi = true;
-        }
-        if let Some(ref_fn) = ctx
-            .table
-            .spec_of(fb.state.rule)
-            .and_then(|sp| sp.inline)
-            .and_then(|ih| ih.ref_def_of_state)
-        {
-            if let Some(key) = ref_fn(fb.state, &out.texts) {
-                if !out.named_defs.contains(&key) {
-                    out.named_defs.push(key);
-                }
-            }
-        }
-    }
-
-    // Expand any `unpaired_prefix_len > 0` bracket opener that did not pair as its own rule
-    // (e.g. `[^` -> `[` + `^` re-probed through `Phase::Delimiter`) and split `;` when active.
-    let host_cur = ctx.text.cursor_in_with_holes(ctx.host, ctx.holes);
-    let mut expanded_items: Vec<LexItem> = Vec::with_capacity(items.len() + 2);
-    for item in items {
-        if let LexItem::BracketOpen {
-            ord,
-            bounds,
-            rule,
-            token_flag,
-        } = item
-        {
-            let prefix_len = ctx
-                .table
-                .spec_of(rule)
-                .and_then(|sp| sp.inline)
-                .map_or(0, |ih| usize::from(ih.unpaired_prefix_len));
-            if prefix_len > 0 && bounds.end > bounds.start + prefix_len {
-                let open_idx = formed_at_open
-                    .get(ord as usize)
-                    .copied()
-                    .filter(|&i| i != usize::MAX);
-                let paired_as_self = open_idx.is_some_and(|idx| formed[idx].state.rule == rule);
-                if !paired_as_self {
-                    let mut pcur = ctx.text.cursor_in_with_holes(bounds, ctx.holes);
-                    pcur.step(prefix_len);
-                    let split_pos = pcur.pos().min(bounds.end);
-                    let ket_start = Bounds::new(bounds.start, split_pos);
-                    let rem_bounds = Bounds::new(split_pos, bounds.end);
-                    if let Some(idx) = open_idx {
-                        formed[idx].open_bounds = ket_start;
-                    }
-                    expanded_items.push(LexItem::BracketOpen {
-                        ord,
-                        bounds: ket_start,
-                        rule,
-                        token_flag,
-                    });
-                    if rem_bounds.start < rem_bounds.end {
-                        let rem_item = scan_unpaired_suffix_as_delim(
-                            ctx,
-                            rem_bounds,
-                            &mut next_ord,
-                            &mut sink,
-                        );
-                        expanded_items.push(rem_item);
-                    }
-                    continue;
-                }
-            }
-        }
-        if any_splits_on_semi {
-            if let LexItem::PlainText { bounds, .. } = item {
-                let mut c = ctx.text.cursor_in_with_holes(bounds, ctx.holes);
-                let mut has_semi = false;
-                while let Some(b) = c.peek() {
-                    if sec_split_mask.has(b) {
-                        has_semi = true;
-                        break;
-                    }
-                    c.step(1);
-                }
-                if has_semi {
-                    let prev_slash_at_start = expanded_items
-                        .last()
-                        .is_some_and(|it| is_plain_or_literal_ending_at(it, bounds.start))
-                        && host_cur
-                            .prev_pos_before(ctx.host.start, bounds.start)
-                            .is_some_and(|(_, b)| esc_mask.has(b));
-                    let mut part_start = bounds.start;
-                    let mut pcur = ctx.text.cursor_in_with_holes(bounds, ctx.holes);
-                    while let Some(b) = pcur.peek() {
-                        let p = pcur.pos();
-                        if sec_split_mask.has(b) {
-                            if part_start < p {
-                                let sb = Bounds::new(part_start, p);
-                                let lead_slash = part_start == bounds.start && prev_slash_at_start;
-                                expanded_items.push(LexItem::PlainText {
-                                    bounds: sb,
-                                    has_word_space: plain_range_has_word_space(
-                                        ctx.text, ctx.holes, sb, lead_slash, esc_mask,
-                                    ),
-                                });
-                            }
-                            expanded_items.push(LexItem::PlainText {
-                                bounds: Bounds::new(p, p + 1),
-                                has_word_space: false,
-                            });
-                            pcur.step(1);
-                            part_start = pcur.pos();
-                        } else {
-                            pcur.step(1);
-                        }
-                    }
-                    if part_start < bounds.end {
-                        let sb = Bounds::new(part_start, bounds.end);
-                        let lead_slash = part_start == bounds.start && prev_slash_at_start;
-                        expanded_items.push(LexItem::PlainText {
-                            bounds: sb,
-                            has_word_space: plain_range_has_word_space(
-                                ctx.text, ctx.holes, sb, lead_slash, esc_mask,
-                            ),
-                        });
-                    }
-                    continue;
-                }
-            }
-        }
-        expanded_items.push(item);
-    }
-    items = expanded_items;
-
-    // Stage B: Confirmed-scope online attention pairing (`SumTree<DelimEntry>`, zero deferred closers!).
-    let mut delim_state = if let Some(ahead) = ahead_opt {
-        ahead.load_delim_state(ctx.host, ctx.host.start)
-    } else {
-        DelimState::default()
-    };
-    let mut scope_depth = 0usize;
-    let mut active_scopes: Vec<ActiveScope> = Vec::new();
-    let mut popped_delims_from_entry = 0u32;
-    let mut local_delims_above_entry = 0u32;
-    let mut exposed_delim_mask = 0u32;
-    let mut exposed_word_mask = 0u32;
-    let mut past_delim_mask = 0u32;
-    let mut past_word_mask = 0u32;
-    let mut word_broken_since_entry = false;
-    let mut saw_word_break = false;
-
-    let mut delim_uses: Vec<DelimUse> = Vec::new();
-    let mut next_pair_id = 0usize;
-
-    let mut cur_p_idx = 0usize;
-    let mut p_clean_entry = true;
-    let mut all_prefix_clean = true;
-    let mut p_entry_stack = delim_state.entries.clone();
-    let mut p_entry_delims = delim_stats(&p_entry_stack).top_delim_count;
-    let mut p_untouched_delims = p_entry_delims;
-    let mut p_exposed_delim = 0u32;
-    let mut p_exposed_word = 0u32;
-    let mut p_past_delim = 0u32;
-    let mut p_past_word = 0u32;
-    let mut p_word_broken = false;
-    let mut p_lead_word_break = false;
-    let mut last_item_end = ctx.host.start;
-
-    for item in &items {
-        let item_bounds = lex_item_bounds(item);
-
-        if let Some((ref mut sa, wc)) = slice_opt {
-            while cur_p_idx + 1 < wc.len().saturating_sub(1)
-                && item_bounds.start >= wc[cur_p_idx + 1]
-            {
-                let seam_pos = wc[cur_p_idx + 1];
-                let clean_exit = p_clean_entry && scope_depth == 0 && last_item_end <= seam_pos;
-                if clean_exit {
-                    let p_popped = p_entry_delims.saturating_sub(p_untouched_delims);
-                    let cut_idx = if p_popped == 0 {
-                        p_entry_stack.count()
-                    } else {
-                        delim_prefix_item_count(&p_entry_stack, p_untouched_delims)
-                    };
-                    let mut p_pushed = delim_state.entries.suffix(cut_idx);
-                    if p_lead_word_break {
-                        p_pushed = concat_delim(&one_word_break(), &p_pushed);
-                    }
-                    let d_tr = DelimTransfer {
-                        is_non_vacant: true,
-                        flow: DelimFlow {
-                            popped_delims: p_popped,
-                            exposed_delim_close_mask: p_exposed_delim,
-                            exposed_word_close_mask: p_exposed_word,
-                            past_popped_delim_close_mask: p_past_delim,
-                            past_popped_word_close_mask: p_past_word,
-                        },
-                        pushed: p_pushed,
-                        ..DelimTransfer::default()
-                    };
-                    sa.set_piece_transfers(cur_p_idx, None, Some(d_tr), None);
-                } else {
-                    all_prefix_clean = false;
-                }
-
-                cur_p_idx += 1;
-                p_clean_entry = scope_depth == 0 && last_item_end <= seam_pos;
-                if p_clean_entry && all_prefix_clean {
-                    delim_state = sa.load_delim_state(ctx.host, seam_pos);
-                }
-                p_entry_stack = delim_state.entries.clone();
-                p_entry_delims = delim_stats(&p_entry_stack).top_delim_count;
-                p_untouched_delims = p_entry_delims;
-                p_exposed_delim = 0;
-                p_exposed_word = 0;
-                p_past_delim = 0;
-                p_past_word = 0;
-                p_word_broken = false;
-                p_lead_word_break = false;
-            }
-        }
-
-        let item_owner = if slice_opt.is_some() {
-            OwnerId((cur_p_idx + 1) as u64)
-        } else {
-            ctx.piece_owner
-        };
-
-        match item {
-            LexItem::PlainText {
-                bounds,
-                has_word_space,
-            } => {
-                if bounds.end == bounds.start + 1
-                    && ctx
-                        .text
-                        .byte_at(bounds.start)
-                        .is_some_and(|b| sec_split_mask.has(b))
-                    && active_scopes
-                        .last()
-                        .is_some_and(|s| s.splits_on_semi && s.unpaired_bra_depth == 0)
-                {
-                    delim_state.entries = reset_top_scope(&delim_state.entries);
-                    if let Some(top) = active_scopes.last_mut() {
-                        top.seen_sec_key = false;
-                    }
-                }
-                if *has_word_space {
-                    delim_state.entries = push_idempotent_word_break(&delim_state.entries);
-                    saw_word_break = true;
-                    if scope_depth == 0 {
-                        word_broken_since_entry = true;
-                        p_word_broken = true;
-                        if delim_stats(&delim_state.entries).top_delim_count == p_untouched_delims {
-                            p_lead_word_break = true;
-                        }
-                    }
-                }
-            }
-            LexItem::MarkerLeaf { has_word_space, .. } => {
-                if *has_word_space {
-                    delim_state.entries = push_idempotent_word_break(&delim_state.entries);
-                    saw_word_break = true;
-                    if scope_depth == 0 {
-                        word_broken_since_entry = true;
-                        p_word_broken = true;
-                        if delim_stats(&delim_state.entries).top_delim_count == p_untouched_delims {
-                            p_lead_word_break = true;
-                        }
-                    }
-                }
-            }
-            LexItem::LineBreak { .. } => {
-                delim_state.entries = push_idempotent_word_break(&delim_state.entries);
-                saw_word_break = true;
-                if scope_depth == 0 {
-                    word_broken_since_entry = true;
-                    p_word_broken = true;
-                    if delim_stats(&delim_state.entries).top_delim_count == p_untouched_delims {
-                        p_lead_word_break = true;
-                    }
-                }
-            }
-            LexItem::Atom {
-                has_word_break,
-                splits_section_scope,
-                ..
-            } => {
-                if *splits_section_scope
-                    && active_scopes.last().is_some_and(|s| {
-                        s.splits_on_semi && s.unpaired_bra_depth == 0 && !s.seen_sec_key
-                    })
-                {
-                    delim_state.entries = reset_top_scope(&delim_state.entries);
-                    if let Some(top) = active_scopes.last_mut() {
-                        top.seen_sec_key = true;
-                    }
-                }
-                if *has_word_break {
-                    delim_state.entries = push_idempotent_word_break(&delim_state.entries);
-                    saw_word_break = true;
-                    if scope_depth == 0 {
-                        word_broken_since_entry = true;
-                        p_word_broken = true;
-                        if delim_stats(&delim_state.entries).top_delim_count == p_untouched_delims {
-                            p_lead_word_break = true;
-                        }
-                    }
-                }
-            }
-            LexItem::BracketOpen { ord, .. } => {
-                if let Some(f_idx) = formed_at_open
-                    .get(*ord as usize)
-                    .copied()
-                    .filter(|&i| i != usize::MAX)
-                {
-                    let f_state = formed[f_idx].state;
-                    let splits_on_semi = ctx
-                        .table
-                        .spec_of(f_state.rule)
-                        .and_then(|sp| sp.inline)
-                        .and_then(|ih| ih.splits_scope_on_semi)
-                        .is_some_and(|pred| pred(f_state));
-                    let outer_stack = core::mem::take(&mut delim_state.entries);
-                    scope_depth += 1;
-                    active_scopes.push(ActiveScope {
-                        outer_stack,
-                        splits_on_semi,
-                        seen_sec_key: false,
-                        unpaired_bra_depth: 0,
-                    });
-                } else if let Some(top) = active_scopes.last_mut() {
-                    top.unpaired_bra_depth += 1;
-                }
-            }
-            LexItem::BracketClose { ord, .. } => {
-                if let Some(f_idx) = formed_at_close
-                    .get(*ord as usize)
-                    .copied()
-                    .filter(|&i| i != usize::MAX)
-                {
-                    last_item_end = last_item_end.max(formed[f_idx].suffix_end);
-                    let had_wb = delim_stats(&delim_state.entries).has_word_barrier;
-                    scope_depth = scope_depth.saturating_sub(1);
-                    delim_state.entries = active_scopes
-                        .pop()
-                        .map_or_else(SumTree::default, |popped| popped.outer_stack);
-                    if had_wb {
-                        delim_state.entries = push_idempotent_word_break(&delim_state.entries);
-                        saw_word_break = true;
-                        if scope_depth == 0 {
-                            word_broken_since_entry = true;
-                            p_word_broken = true;
-                            if delim_stats(&delim_state.entries).top_delim_count
-                                == p_untouched_delims
-                            {
-                                p_lead_word_break = true;
-                            }
-                        }
-                    }
-                } else if let Some(top) = active_scopes.last_mut() {
-                    top.unpaired_bra_depth = top.unpaired_bra_depth.saturating_sub(1);
-                }
-            }
-            LexItem::DelimRun { ord, bounds, token } => {
-                let mut rem = bounds.end.saturating_sub(bounds.start);
-                let min_take = if (token.flag & DELIM_MIN_TWO) != 0 {
-                    2
-                } else {
-                    1
-                };
-                if token.can_close && scope_depth == 0 && local_delims_above_entry == 0 {
-                    let (want_open, want_word) = delim_close_compat_masks(*token);
-                    exposed_delim_mask |= want_open;
-                    if !word_broken_since_entry {
-                        exposed_word_mask |= want_word;
-                    }
-                }
-
-                while token.can_close && rem >= min_take {
-                    if let Some(matched) = match_delim_closer(&delim_state.entries, *token, rem) {
-                        let open = matched.open;
-                        let take = matched.take;
-                        rem -= take;
-                        let open_left = open.rem_len - take;
-
-                        if scope_depth == 0 {
-                            let before_count = delim_stats(&matched.before_open).top_delim_count;
-                            if before_count < p_untouched_delims {
-                                let (want_open, want_word) = delim_close_compat_masks(*token);
-                                p_exposed_delim |= want_open;
-                                if !p_word_broken {
-                                    p_exposed_word |= want_word;
-                                }
-                                p_untouched_delims = before_count;
-                            }
-                        }
-
-                        let pair_ahead = if let Some((ref sa, _)) = slice_opt {
-                            Some(SpanAhead::of(&**sa))
-                        } else {
-                            ahead_opt
-                        };
-                        let pair_state = resolve_delim_pair_state(
-                            ctx,
-                            pair_ahead,
-                            local_ahead,
-                            open.token,
-                            *token,
-                            take,
-                            &mut sink,
-                        );
-                        let pair_id = next_pair_id;
-                        next_pair_id += 1;
-                        delim_uses.push(DelimUse {
-                            delim_ord: open.local_ord,
-                            take,
-                            is_open: true,
-                            pair_id,
-                            rule: pair_state.rule,
-                            state: pair_state,
-                        });
-                        delim_uses.push(DelimUse {
-                            delim_ord: *ord,
-                            take,
-                            is_open: false,
-                            pair_id,
-                            rule: pair_state.rule,
-                            state: pair_state,
-                        });
-
-                        let mut next_tree = matched.before_open;
-                        let touched_piece_entry = scope_depth == 0
-                            && delim_stats(&next_tree).top_delim_count < p_entry_delims;
-                        if open_left >= min_take && open.token.can_open {
-                            next_tree = push_delim(
-                                &next_tree,
-                                StackDelim {
-                                    rem_len: open_left,
-                                    ..open
-                                },
-                            );
-                        } else if scope_depth == 0 {
-                            if local_delims_above_entry > 0 {
-                                local_delims_above_entry -= 1;
-                            } else {
-                                popped_delims_from_entry += 1;
-                            }
-                        }
-                        if matched.inner_had_word_break {
-                            next_tree = push_idempotent_word_break(&next_tree);
-                            saw_word_break = true;
-                            if scope_depth == 0 {
-                                word_broken_since_entry = true;
-                                if !touched_piece_entry {
-                                    p_word_broken = true;
-                                    if delim_stats(&next_tree).top_delim_count == p_untouched_delims
-                                    {
-                                        p_lead_word_break = true;
-                                    }
-                                }
-                            }
-                        }
-                        delim_state.entries = next_tree;
-                    } else {
-                        if scope_depth == 0 {
-                            let (want_open, want_word) = delim_close_compat_masks(*token);
-                            exposed_delim_mask |= want_open;
-                            past_delim_mask |= want_open;
-                            if !word_broken_since_entry {
-                                exposed_word_mask |= want_word;
-                                past_word_mask |= want_word;
-                            }
-                            p_exposed_delim |= want_open;
-                            p_past_delim |= want_open;
-                            if !p_word_broken {
-                                p_exposed_word |= want_word;
-                                p_past_word |= want_word;
-                            }
-                        }
-                        break;
-                    }
-                }
-
-                if token.can_open && rem >= min_take {
-                    delim_state.entries = push_delim(
-                        &delim_state.entries,
-                        StackDelim {
-                            piece_owner: item_owner,
-                            local_ord: *ord,
-                            rem_len: rem,
-                            token: *token,
-                        },
-                    );
-                    if scope_depth == 0 {
-                        local_delims_above_entry += 1;
-                    }
-                }
-            }
-        }
-        last_item_end = last_item_end.max(item_bounds.end);
-    }
-
-    // Finalize trailing piece(s) in `slice_opt` after the last `LexItem`.
-    if let Some((ref mut sa, wc)) = slice_opt {
-        while cur_p_idx < wc.len().saturating_sub(1) {
-            let seam_pos = wc[cur_p_idx + 1];
-            let clean_exit = p_clean_entry && scope_depth == 0 && last_item_end <= seam_pos;
-            if clean_exit {
-                let p_popped = p_entry_delims.saturating_sub(p_untouched_delims);
-                let cut_idx = if p_popped == 0 {
-                    p_entry_stack.count()
-                } else {
-                    delim_prefix_item_count(&p_entry_stack, p_untouched_delims)
-                };
-                let mut p_pushed = delim_state.entries.suffix(cut_idx);
-                if p_lead_word_break {
-                    p_pushed = concat_delim(&one_word_break(), &p_pushed);
-                }
-                let d_tr = DelimTransfer {
-                    is_non_vacant: true,
-                    flow: DelimFlow {
-                        popped_delims: p_popped,
-                        exposed_delim_close_mask: p_exposed_delim,
-                        exposed_word_close_mask: p_exposed_word,
-                        past_popped_delim_close_mask: p_past_delim,
-                        past_popped_word_close_mask: p_past_word,
-                    },
-                    pushed: p_pushed,
-                    ..DelimTransfer::default()
-                };
-                sa.set_piece_transfers(cur_p_idx, None, Some(d_tr), None);
-            } else {
-                all_prefix_clean = false;
-            }
-
-            cur_p_idx += 1;
-            if cur_p_idx < wc.len().saturating_sub(1) {
-                p_clean_entry = scope_depth == 0 && last_item_end <= seam_pos;
-                if p_clean_entry && all_prefix_clean {
-                    delim_state = sa.load_delim_state(ctx.host, seam_pos);
-                }
-                p_entry_stack = delim_state.entries.clone();
-                p_entry_delims = delim_stats(&p_entry_stack).top_delim_count;
-                p_untouched_delims = p_entry_delims;
-                p_exposed_delim = 0;
-                p_exposed_word = 0;
-                p_past_delim = 0;
-                p_past_word = 0;
-                p_lead_word_break = false;
-            }
-        }
-    }
-
-    out.delim_flow = DelimFlow {
-        popped_delims: popped_delims_from_entry,
-        exposed_delim_close_mask: exposed_delim_mask,
-        exposed_word_close_mask: exposed_word_mask,
-        past_popped_delim_close_mask: past_delim_mask,
-        past_popped_word_close_mask: past_word_mask,
-    };
-    out.exit_delims = delim_state;
-
-    // Assemble ordered `DraftEvent` stream from Stage A + Stage B pairs, then run Stage C post-text pass.
-    let mut uses_per_ord: Vec<Vec<DelimUse>> = if delim_uses.is_empty() {
-        Vec::new()
-    } else {
-        vec![Vec::new(); next_ord as usize]
-    };
-    for u in delim_uses {
-        let idx = u.delim_ord as usize;
-        if idx >= uses_per_ord.len() {
-            uses_per_ord.resize_with(idx + 1, Vec::new);
-        }
-        uses_per_ord[idx].push(u);
-    }
-
-    for item in items {
-        match item {
-            LexItem::PlainText { bounds, .. } => {
-                out.events.push(DraftEvent::Leaf {
-                    bounds,
-                    tag: RecTag::CONTENT,
-                    flag: 0,
-                    rule_or_depth: 0,
-                    text_slot: NONE_LINK,
-                });
-            }
-            LexItem::MarkerLeaf {
-                bounds,
-                tag,
-                rule_or_depth,
-                ..
-            } => {
-                out.events.push(DraftEvent::Leaf {
-                    bounds,
-                    tag,
-                    flag: 0,
-                    rule_or_depth,
-                    text_slot: NONE_LINK,
-                });
-            }
-            LexItem::LineBreak { bounds } => {
-                out.events.push(DraftEvent::Leaf {
-                    bounds,
-                    tag: RecTag::SPACE,
-                    flag: 1,
-                    rule_or_depth: 0,
-                    text_slot: NONE_LINK,
-                });
-            }
-            LexItem::Atom {
-                bounds,
-                state,
-                events,
-                ..
-            } => {
-                out.events.push(DraftEvent::Enter {
-                    start: bounds.start,
-                    state,
-                });
-                out.events.extend(events);
-                out.events.push(DraftEvent::Exit {
-                    end: bounds.end,
-                    rule: state.rule,
-                });
-            }
-            LexItem::BracketOpen {
-                ord, bounds, rule, ..
-            } => {
-                if let Some(fb_idx) = formed_at_open
-                    .get(ord as usize)
-                    .copied()
-                    .filter(|&i| i != usize::MAX)
-                {
-                    let fb = &formed[fb_idx];
-                    let open_len = bounds.end.saturating_sub(bounds.start);
-                    let take = if fb.open_take == 0 || fb.open_take > open_len {
-                        open_len
-                    } else {
-                        fb.open_take
-                    };
-                    let pair_open_start = bounds.end - take;
-                    if bounds.start < pair_open_start {
-                        out.events.push(DraftEvent::Leaf {
-                            bounds: Bounds::new(bounds.start, pair_open_start),
-                            tag: RecTag::LITERAL,
-                            flag: 0,
-                            rule_or_depth: rule.0,
-                            text_slot: NONE_LINK,
-                        });
-                    }
-                    out.events.push(DraftEvent::Enter {
-                        start: pair_open_start,
-                        state: fb.state,
-                    });
-                    if take >= 2 {
-                        let mid = if bounds.end.saturating_sub(pair_open_start) == take {
-                            pair_open_start + 1
-                        } else {
-                            let mut oc = ctx.text.cursor_in_with_holes(
-                                Bounds::new(pair_open_start, bounds.end),
-                                ctx.holes,
-                            );
-                            oc.step(1);
-                            oc.pos()
-                        };
-                        out.events.push(DraftEvent::Leaf {
-                            bounds: Bounds::new(pair_open_start, mid),
-                            tag: RecTag::delimiter(MarkRole::Open, MarkState::Paired),
-                            flag: if fb.lone_close {
-                                super::probe::LONE_DELIM_LEAF
-                            } else {
-                                0
-                            },
-                            rule_or_depth: fb.state.rule.0,
-                            text_slot: NONE_LINK,
-                        });
-                        if mid < bounds.end {
-                            out.events.push(DraftEvent::Leaf {
-                                bounds: Bounds::new(mid, bounds.end),
-                                tag: RecTag::delimiter(MarkRole::Inner, MarkState::Paired),
-                                flag: 0,
-                                rule_or_depth: fb.state.rule.0,
-                                text_slot: NONE_LINK,
-                            });
-                        }
-                    } else {
-                        out.events.push(DraftEvent::Leaf {
-                            bounds: Bounds::new(pair_open_start, bounds.end),
-                            tag: RecTag::delimiter(MarkRole::Open, MarkState::Paired),
-                            flag: if fb.lone_close {
-                                super::probe::LONE_DELIM_LEAF
-                            } else {
-                                0
-                            },
-                            rule_or_depth: fb.state.rule.0,
-                            text_slot: NONE_LINK,
-                        });
-                    }
-                } else {
-                    let state = if has_ord_bit(&unresolved_bits, ord) {
-                        MarkState::Unresolved
-                    } else {
-                        MarkState::Unclosed
-                    };
-                    out.events.push(DraftEvent::Leaf {
-                        bounds,
-                        tag: RecTag::delimiter(MarkRole::Open, state),
-                        flag: 0,
-                        rule_or_depth: rule.0,
-                        text_slot: NONE_LINK,
-                    });
-                }
-            }
-            LexItem::BracketClose {
-                ord, bounds, rule, ..
-            } => {
-                if let Some(fb_idx) = formed_at_close
-                    .get(ord as usize)
-                    .copied()
-                    .filter(|&i| i != usize::MAX)
-                {
-                    let fb = &formed[fb_idx];
-                    let has_direct_suffix_delim = {
-                        let mut depth = 0usize;
-                        fb.suffix_events.iter().any(|ev| match ev {
-                            DraftEvent::Enter { .. } => {
-                                depth += 1;
-                                false
-                            }
-                            DraftEvent::Exit { .. } => {
-                                depth = depth.saturating_sub(1);
-                                false
-                            }
-                            DraftEvent::Leaf { tag, .. } => {
-                                depth == 0 && tag.as_delimiter().is_some()
-                            }
-                            DraftEvent::Host(_) => false,
-                        })
-                    };
-                    let role = if has_direct_suffix_delim {
-                        MarkRole::Inner
-                    } else if fb.lone_close {
-                        MarkRole::Open
-                    } else {
-                        MarkRole::Close
-                    };
-                    out.events.push(DraftEvent::Leaf {
-                        bounds,
-                        tag: RecTag::delimiter(role, MarkState::Paired),
-                        flag: 1 | if fb.lone_close {
-                            super::probe::LONE_DELIM_LEAF
-                        } else {
-                            0
-                        },
-                        rule_or_depth: fb.state.rule.0,
-                        text_slot: NONE_LINK,
-                    });
-                    out.events.extend(fb.suffix_events.iter().copied());
-                    out.events.push(DraftEvent::Exit {
-                        end: fb.suffix_end,
-                        rule: fb.state.rule,
-                    });
-                } else if has_ord_bit(&unclosed_inner_bits, ord) {
-                    out.events.push(DraftEvent::Leaf {
-                        bounds,
-                        tag: RecTag::delimiter(MarkRole::Inner, MarkState::Unclosed),
-                        flag: 0,
-                        rule_or_depth: rule.0,
-                        text_slot: NONE_LINK,
-                    });
-                } else {
-                    let state = if has_ord_bit(&unresolved_bits, ord) {
-                        MarkState::Unresolved
-                    } else {
-                        MarkState::Unmatched
-                    };
-                    out.events.push(DraftEvent::Leaf {
-                        bounds,
-                        tag: RecTag::delimiter(MarkRole::Close, state),
-                        flag: 0,
-                        rule_or_depth: rule.0,
-                        text_slot: NONE_LINK,
-                    });
-                }
-            }
-            LexItem::DelimRun { ord, bounds, token } => {
-                emit_resolved_delim_run(ord, bounds, token, &mut uses_per_ord, &mut out.events);
-            }
-        }
-    }
-
-    trim_inline_whitespace(
-        ctx.text,
-        ctx.holes,
-        (is_root, is_root, false),
-        &mut out.events,
-    );
-
-    // Stage C: Decoded post-text pass driven by active `Phase::PostText` rules.
-    let post_specs = ctx.table.rules_in(Phase::PostText);
-    if !post_specs.is_empty() {
-        let cross_post_mask = ctx.table.cross_seam_post_mask();
-        let all_at_starters = cross_post_mask != ByteMask::NONE
-            && post_specs.iter().all(|sp| sp.starts == cross_post_mask);
-        if let Some((ref mut sa, wc)) = slice_opt {
-            let piece_stats = compute_piece_decoded_email_stats(
-                (ctx.text, ctx.table, ctx.holes),
-                &[],
-                (&out.events, &out.texts, &out.attrs),
-                wc,
-            );
-            for (p_idx, e_stats) in piece_stats.into_iter().enumerate() {
-                sa.set_piece_transfers(p_idx, None, None, Some(e_stats));
-            }
-            let has_starter = !all_at_starters || sa.tree().stats().is_some_and(|s| s.email.has_at);
-            if has_starter {
-                let mut local_opaque = Vec::new();
-                out.email_stats = resolve_post_text(
-                    ctx.text,
-                    ctx.table,
-                    ctx.holes,
-                    &mut local_opaque,
-                    &mut out.events,
-                    &mut out.texts,
-                    &out.attrs,
-                );
-            } else {
-                out.email_stats = sa.tree().stats().map(|s| s.email).unwrap_or_default();
-            }
-        } else {
-            let mut local_opaque = Vec::new();
-            out.email_stats = resolve_post_text(
-                ctx.text,
-                ctx.table,
-                ctx.holes,
-                &mut local_opaque,
-                &mut out.events,
-                &mut out.texts,
-                &out.attrs,
-            );
-        }
-    }
-
-    let _ = formed.first().map(|f| (f.open_bounds, f.close_bounds));
-    (out, saw_word_break)
 }
 
 #[inline]
@@ -3327,77 +1071,6 @@ fn resolve_delim_pair_state(
     }
 }
 
-fn emit_resolved_delim_run(
-    ord: u32,
-    bounds: Bounds,
-    token: PairToken,
-    uses_per_ord: &mut [Vec<DelimUse>],
-    out: &mut Vec<DraftEvent>,
-) {
-    let ord_idx = ord as usize;
-    let uses_opt = if ord_idx < uses_per_ord.len() && !uses_per_ord[ord_idx].is_empty() {
-        Some(core::mem::take(&mut uses_per_ord[ord_idx]))
-    } else {
-        None
-    };
-    let Some(mut uses) = uses_opt else {
-        emit_leftover_delim(bounds, token, out);
-        return;
-    };
-
-    let mut closers: Vec<DelimUse> = uses.iter().copied().filter(|u| !u.is_open).collect();
-    let mut openers: Vec<DelimUse> = uses.drain(..).filter(|u| u.is_open).collect();
-    closers.sort_by_key(|u| u.pair_id);
-    openers.sort_by_key(|b| core::cmp::Reverse(b.pair_id));
-
-    let mut left_pos = bounds.start;
-    for c in closers {
-        let end = (left_pos + c.take).min(bounds.end);
-        out.push(DraftEvent::Leaf {
-            bounds: Bounds::new(left_pos, end),
-            tag: RecTag::delimiter(MarkRole::Close, MarkState::Paired),
-            flag: 0,
-            rule_or_depth: c.rule.0,
-            text_slot: NONE_LINK,
-        });
-        out.push(DraftEvent::Exit { end, rule: c.rule });
-        left_pos = end;
-    }
-
-    let total_open_take: usize = openers.iter().map(|o| o.take).sum();
-    let open_start = bounds.end.saturating_sub(total_open_take).max(left_pos);
-    if left_pos < open_start {
-        emit_leftover_delim(Bounds::new(left_pos, open_start), token, out);
-    }
-
-    let mut cur_open = open_start;
-    for o in openers {
-        let end = (cur_open + o.take).min(bounds.end);
-        out.push(DraftEvent::Enter {
-            start: cur_open,
-            state: o.state,
-        });
-        out.push(DraftEvent::Leaf {
-            bounds: Bounds::new(cur_open, end),
-            tag: RecTag::delimiter(MarkRole::Open, MarkState::Paired),
-            flag: 0,
-            rule_or_depth: o.rule.0,
-            text_slot: NONE_LINK,
-        });
-        cur_open = end;
-    }
-}
-
-fn emit_leftover_delim(bounds: Bounds, token: PairToken, out: &mut Vec<DraftEvent>) {
-    emit_leftover_delim_ext(
-        bounds,
-        token,
-        bounds.end.saturating_sub(bounds.start),
-        false,
-        out,
-    );
-}
-
 fn emit_leftover_delim_ext(
     bounds: Bounds,
     token: PairToken,
@@ -3496,14 +1169,6 @@ struct PostTextPiece {
     bounds: Bounds,
     decoded_start: usize,
     is_plain_data: bool,
-}
-
-fn reset_top_scope(tree: &SumTree<DelimEntry>) -> SumTree<DelimEntry> {
-    if delim_stats(tree).has_word_barrier {
-        one_word_break()
-    } else {
-        SumTree::default()
-    }
 }
 
 fn step_opaque_event(
@@ -3956,18 +1621,6 @@ fn splice_post_text_hits(
             });
         }
         cut_idx += 1;
-    }
-}
-
-const fn lex_item_bounds(item: &LexItem) -> Bounds {
-    match item {
-        LexItem::PlainText { bounds, .. }
-        | LexItem::MarkerLeaf { bounds, .. }
-        | LexItem::LineBreak { bounds, .. }
-        | LexItem::Atom { bounds, .. }
-        | LexItem::BracketOpen { bounds, .. }
-        | LexItem::BracketClose { bounds, .. }
-        | LexItem::DelimRun { bounds, .. } => *bounds,
     }
 }
 
@@ -4566,6 +2219,7 @@ pub fn pure_plain_delim_transfer(has_word_space: bool) -> DelimTransfer {
     DelimTransfer {
         is_non_vacant: true,
         mutates_floor_meta: false,
+        probes_floor_meta: false,
         popped_floors: 0,
         lead_wb: has_word_space,
         had_wb: has_word_space,
@@ -4642,14 +2296,14 @@ pub struct HostPieceRef {
     pub trim_outer_ws: bool,
     pub is_pure_plain: bool,
     pub has_word_space: bool,
-    pub has_folded_veil: bool,
+    pub has_veiled_tag: bool,
     pub raw_email: EmailStats,
     pub rel_holes: Vec<Bounds>,
     pub prior: Option<std::sync::Arc<PieceInlineCache>>,
 }
 
-/// Request from [`update_inline_host_pieces`] for `L4`/`L5` to fold a contiguous,
-/// self-contained unveiled interior span `rel_span` into one persistent veiled subtree piece.
+/// Request from [`update_inline_host_pieces`] for `L4`/`L5` to apply a lazy range veil tag
+/// over a contiguous, self-contained unveiled interior span `rel_span`.
 #[derive(Clone, Debug)]
 pub struct VeilFoldPlan {
     pub rel_span: core::ops::Range<usize>,
@@ -4662,11 +2316,11 @@ pub struct VeilFoldPlan {
     pub init_unveiled: bool,
 }
 
-/// Outcome of [`update_inline_host_pieces`]: either request `L4`/`L5` to unfold a previously
-/// folded veiled subtree at `rel_idx` and re-run, or commit `caches` + `folds`.
+/// Outcome of [`update_inline_host_pieces`]: either request `L4`/`L5` to clear a lazy veil tag
+/// run covering `rel_idx` in `O(log B)` and re-run, or commit `caches` + `folds`.
 #[derive(Clone, Debug)]
 pub enum InlineHostUpdate {
-    UnfoldPiece(usize),
+    ClearVeilAt(usize),
     Done {
         caches: Vec<(usize, std::sync::Arc<PieceInlineCache>)>,
         folds: Vec<VeilFoldPlan>,
@@ -4984,7 +2638,11 @@ impl SpanOps for FreshAhead<'_> {
         self.base.step_kept_delim_subtree(at, host_end, state)
     }
 
-    fn find_attr_close(&self, from: usize, host_end: usize) -> Option<Result<(usize, bool), Miss>> {
+    fn find_attr_close(
+        &self,
+        from: usize,
+        host_end: usize,
+    ) -> Option<Result<(usize, bool, bool), Miss>> {
         self.base.find_attr_close(from, host_end)
     }
 
@@ -5434,7 +3092,7 @@ fn plan_veiled_middle_pieces(
     let first_b = pieces.piece_at(mid_range.start).bounds.start;
     let can_fold = mid_range.len() >= 6
         && v_start <= first_b
-        && matches!(v_tag, RecTag::CONTENT | RecTag::LITERAL);
+        && matches!(v_tag, RecTag::CONTENT | RecTag::LITERAL | RecTag::SPACE);
     if !can_fold {
         for mid_idx in mid_range {
             stamp_one(mid_idx, woken_a, forced_veiled_mids);
@@ -5525,7 +3183,6 @@ type OpaqueItem = (RuleId, PostTextMode, bool);
 
 /// Incrementally updates an inline host spanning `0..pieces.piece_count()` in
 /// `O(log P + |Δpieces|)`, returning [`InlineHostUpdate`].
-#[allow(clippy::too_many_lines, clippy::cast_possible_truncation)]
 pub fn update_inline_host_pieces(
     text: &TextStore,
     table: &PhaseTable,
@@ -5534,6 +3191,121 @@ pub fn update_inline_host_pieces(
     ahead: SpanAhead<'_>,
     pieces: &dyn HostPieceAccess,
     external_owners: &mut Vec<OwnerId>,
+) -> InlineHostUpdate {
+    let mut resolved_sub_hosts: BTreeMap<(usize, usize, Option<u8>), ResolvedSubHost> =
+        BTreeMap::new();
+    let mut needed_sub_hosts: Vec<(Bounds, Option<u8>, HoleList)> = Vec::new();
+    let saved_ext_len = external_owners.len();
+    let first = update_inline_host_pieces_core(
+        (text, table),
+        (host, host_delim),
+        (defs, ahead, pieces),
+        external_owners,
+        &resolved_sub_hosts,
+        &mut needed_sub_hosts,
+    );
+    if needed_sub_hosts.is_empty() || matches!(first, InlineHostUpdate::ClearVeilAt(_)) {
+        return first;
+    }
+
+    external_owners.truncate(saved_ext_len);
+    let mut work_stack = needed_sub_hosts;
+    while let Some((sub_span, sub_delim, sub_holes)) = work_stack.last().cloned() {
+        let sub_id = (sub_span.start, sub_span.end, sub_delim);
+        if resolved_sub_hosts.contains_key(&sub_id) {
+            work_stack.pop();
+            continue;
+        }
+        let hole_slice = sub_holes.as_slice();
+        let sub_access = LoneSpanAccess::new(OwnerId(1), sub_span, false, hole_slice);
+        let sub_store_ahead = StoreAhead::with_holes(text, hole_slice);
+        let mut sub_ext = Vec::new();
+        let mut child_needed = Vec::new();
+        let sub_outcome = update_inline_host_pieces_core(
+            (text, table),
+            (sub_span, sub_delim),
+            (defs, SpanAhead::of(&sub_store_ahead), &sub_access),
+            &mut sub_ext,
+            &resolved_sub_hosts,
+            &mut child_needed,
+        );
+        if !child_needed.is_empty() {
+            for item in child_needed {
+                if !resolved_sub_hosts.contains_key(&(item.0.start, item.0.end, item.1)) {
+                    work_stack.push(item);
+                }
+            }
+            continue;
+        }
+        work_stack.pop();
+        let sub_res = match sub_outcome {
+            InlineHostUpdate::Done { caches, .. } => caches.into_iter().next().map_or_else(
+                || ResolvedSubHost {
+                    abs_events: Vec::new(),
+                    texts: Vec::new(),
+                    attrs: Vec::new(),
+                    had_wb: false,
+                    probed_defs: Vec::new(),
+                    named_defs: Vec::new(),
+                    unresolved_defs: Vec::new(),
+                },
+                |(_, c)| ResolvedSubHost {
+                    abs_events: c
+                        .rel_events
+                        .iter()
+                        .copied()
+                        .map(|ev| offset_draft_event(ev, sub_span.start))
+                        .collect(),
+                    texts: c.out_texts.to_vec(),
+                    attrs: c.out_attrs.to_vec(),
+                    had_wb: c.delim_transfer.had_wb,
+                    probed_defs: c.lex.probed_defs.clone(),
+                    named_defs: c.named_defs.to_vec(),
+                    unresolved_defs: c
+                        .lex
+                        .unresolved_defs
+                        .iter()
+                        .map(|(k, rb)| {
+                            (
+                                k.clone(),
+                                Bounds::new(sub_span.start + rb.start, sub_span.start + rb.end),
+                            )
+                        })
+                        .collect(),
+                },
+            ),
+            InlineHostUpdate::ClearVeilAt(_) => ResolvedSubHost {
+                abs_events: Vec::new(),
+                texts: Vec::new(),
+                attrs: Vec::new(),
+                had_wb: false,
+                probed_defs: Vec::new(),
+                named_defs: Vec::new(),
+                unresolved_defs: Vec::new(),
+            },
+        };
+        resolved_sub_hosts.insert(sub_id, sub_res);
+    }
+
+    let mut final_needed = Vec::new();
+    update_inline_host_pieces_core(
+        (text, table),
+        (host, host_delim),
+        (defs, ahead, pieces),
+        external_owners,
+        &resolved_sub_hosts,
+        &mut final_needed,
+    )
+}
+
+#[allow(clippy::too_many_lines, clippy::cast_possible_truncation)]
+fn update_inline_host_pieces_core(
+    (text, table): (&TextStore, &PhaseTable),
+    (host, host_delim): (Bounds, Option<u8>),
+    (defs, ahead, pieces): (DefLookup<'_>, SpanAhead<'_>, &dyn HostPieceAccess),
+    external_owners: &mut Vec<OwnerId>,
+    resolved_sub_hosts: &BTreeMap<(usize, usize, Option<u8>), ResolvedSubHost>,
+    needed_sub_hosts: &mut Vec<(Bounds, Option<u8>, HoleList)>,
 ) -> InlineHostUpdate {
     let count = pieces.piece_count();
     if count == 0 {
@@ -6056,8 +3828,8 @@ pub fn update_inline_host_pieces(
                 }
                 continue;
             }
-            if cur_info.has_folded_veil {
-                return InlineHostUpdate::UnfoldPiece(p_idx);
+            if cur_info.has_veiled_tag {
+                return InlineHostUpdate::ClearVeilAt(p_idx);
             }
             let limit_idx = next_stale_from(stale_spans, &woken_a, p_idx + 1).unwrap_or(count);
             if let Some(stepped_idx) =
@@ -6082,8 +3854,8 @@ pub fn update_inline_host_pieces(
         veil_folds.remove(&p_idx);
 
         let info = pieces.piece_at(p_idx);
-        if info.has_folded_veil && !has_forced_mid {
-            return InlineHostUpdate::UnfoldPiece(p_idx);
+        if info.has_veiled_tag && !has_forced_mid {
+            return InlineHostUpdate::ClearVeilAt(p_idx);
         }
         let old_veiled_end: Option<usize> = info
             .prior
@@ -6218,8 +3990,8 @@ pub fn update_inline_host_pieces(
             }
         }
 
-        if info.has_folded_veil && (!has_forced_mid || has_queued_lead || has_queued_marks) {
-            return InlineHostUpdate::UnfoldPiece(p_idx);
+        if info.has_veiled_tag && (!has_forced_mid || has_queued_lead || has_queued_marks) {
+            return InlineHostUpdate::ClearVeilAt(p_idx);
         }
 
         let b_lo = info.bounds.start;
@@ -6253,6 +4025,15 @@ pub fn update_inline_host_pieces(
             if let Some(old_end_idx) = old_veiled_end {
                 wake_unveiled_span(p_idx + 1, old_end_idx, &mut woken_a);
             }
+            let mid_out_fusable = if v_mid_rule
+                .and_then(|r| table.spec_of(r))
+                .and_then(|s| s.inline)
+                .is_some_and(|ih| ih.is_tail_space_break)
+            {
+                cur_entry_fusable
+            } else {
+                0
+            };
             if v_tag == RecTag::CONTENT && info.is_pure_plain && info.rel_holes.is_empty() {
                 let mut pl = pure_plain_piece_cache(p_len, false, info.raw_email)
                     .lex
@@ -6268,6 +4049,7 @@ pub fn update_inline_host_pieces(
                 pl.entry_bras = bra_state.clone();
                 pl.exit_bras = bra_state.clone();
                 pl.entry_fusable_atom = cur_entry_fusable;
+                pl.ends_with_fusable_atom = mid_out_fusable;
                 pl.entry_attr_base = cur_entry_attr;
                 lexed.insert(p_idx, std::sync::Arc::new(pl));
             } else {
@@ -6291,6 +4073,7 @@ pub fn update_inline_host_pieces(
                     entry_bras: bra_state.clone(),
                     exit_bras: bra_state.clone(),
                     entry_fusable_atom: cur_entry_fusable,
+                    ends_with_fusable_atom: mid_out_fusable,
                     entry_attr_base: cur_entry_attr,
                     rel_max_read_to: p_len,
                     ..PieceInlineLex::default()
@@ -6305,7 +4088,8 @@ pub fn update_inline_host_pieces(
             }
             if p_idx + 1 < count {
                 if let Some(ref next_pr) = pieces.piece_at(p_idx + 1).prior {
-                    if next_pr.lex.entry_fusable_atom != 0 || next_pr.lex.entry_attr_base.is_some()
+                    if next_pr.lex.entry_fusable_atom != mid_out_fusable
+                        || next_pr.lex.entry_attr_base.is_some()
                     {
                         woken_a.insert(p_idx + 1);
                     }
@@ -6486,14 +4270,15 @@ pub fn update_inline_host_pieces(
         let mut forced_mark_source_owners: Vec<OwnerId> = Vec::new();
         let mut fusable_ws: u8 = if start_pos > b_lo {
             match lead_veiled_events.last().copied() {
-                Some(DraftEvent::Exit { end, rule })
-                    if b_lo + end == start_pos
-                        && table
-                            .spec_of(rule)
-                            .and_then(|s| s.inline)
-                            .is_some_and(|ih| ih.fuses_prior_atom.is_some()) =>
-                {
-                    1
+                Some(DraftEvent::Exit { end, rule }) if b_lo + end == start_pos => {
+                    let ih_opt = table.spec_of(rule).and_then(|s| s.inline);
+                    if ih_opt.is_some_and(|ih| ih.fuses_prior_atom.is_some()) {
+                        1
+                    } else if ih_opt.is_some_and(|ih| ih.is_tail_space_break) {
+                        cur_entry_fusable
+                    } else {
+                        0
+                    }
                 }
                 _ => 0,
             }
@@ -6835,16 +4620,13 @@ pub fn update_inline_host_pieces(
                     .and_then(|s| s.inline)
                     .is_some_and(|ih| (ih.attaches_inline_attrs)(st))
             });
-            let prev_is_escape = matches!(rel_items.last(), Some(RelLexItem::Atom { rel, .. }) if {
-                b_lo + rel.end == pos
-                    && prev_atom_state.is_some_and(|st| {
-                        table
-                            .spec_of(st.rule)
-                            .and_then(|s| s.inline)
-                            .is_some_and(|ih| {
-                                ih.is_escape_prefix
-                                    && (ih.post_text_mode)(st) == PostTextMode::DecodedInline
-                            })
+            let prev_is_escape = prev_atom_state.is_some_and(|st| {
+                table
+                    .spec_of(st.rule)
+                    .and_then(|s| s.inline)
+                    .is_some_and(|ih| {
+                        ih.is_escape_prefix
+                            && (ih.post_text_mode)(st) == PostTextMode::DecodedInline
                     })
             });
             let after_note_open = match rel_items.last() {
@@ -7096,58 +4878,62 @@ pub fn update_inline_host_pieces(
                             let mut ev_idx = 0usize;
                             while ev_idx < sink.events.len() {
                                 if let DraftEvent::Host(sub_host) = sink.events[ev_idx] {
-                                    let mut sub_barren = BarrenCache::new();
-                                    let (sub_out, sub_wb) = run_inline_host_with_word_break(
-                                        (text, table),
-                                        info.owner,
-                                        (
-                                            sub_host.bounds,
-                                            sub_host.host_delim,
-                                            hole_list.as_slice(),
-                                        ),
-                                        defs,
-                                        (Some(SpanAhead::of(&fresh_ahead)), None),
-                                        false,
-                                        &mut sub_barren,
-                                    );
-                                    sub_had_wb = sub_had_wb || sub_wb;
-                                    for key in sub_out.probed_defs {
-                                        if !probed_defs.contains(&key) {
-                                            probed_defs.push(key);
+                                    if let Some(sub_res) = resolved_sub_hosts.get(&(
+                                        sub_host.bounds.start,
+                                        sub_host.bounds.end,
+                                        sub_host.host_delim,
+                                    )) {
+                                        sub_had_wb = sub_had_wb || sub_res.had_wb;
+                                        for key in &sub_res.probed_defs {
+                                            if !probed_defs.contains(key) {
+                                                probed_defs.push(key.clone());
+                                            }
                                         }
-                                    }
-                                    for key in sub_out.named_defs {
-                                        if !sub_named_defs.contains(&key) {
-                                            sub_named_defs.push(key);
+                                        for key in &sub_res.named_defs {
+                                            if !sub_named_defs.contains(key) {
+                                                sub_named_defs.push(key.clone());
+                                            }
                                         }
+                                        for (uk, ub) in &sub_res.unresolved_defs {
+                                            let rs = ub.start.saturating_sub(b_lo).min(p_len);
+                                            let re = ub.end.saturating_sub(b_lo).min(p_len);
+                                            unresolved_defs.push((uk.clone(), Bounds::new(rs, re)));
+                                        }
+                                        let mut sub_sink = InlineSink {
+                                            events: sub_res.abs_events.clone(),
+                                            texts: sub_res.texts.clone(),
+                                            attrs: sub_res.attrs.clone(),
+                                            unresolved_defs: Vec::new(),
+                                            probed_defs: Vec::new(),
+                                            post_marks: Vec::new(),
+                                            open_read_to: 0,
+                                        };
+                                        let mut stub = ElemState {
+                                            aux: NONE_LINK,
+                                            ..ElemState::default()
+                                        };
+                                        let mapped_sub = remap_sink_slots(
+                                            &mut stub,
+                                            &mut sub_sink,
+                                            &mut sink.texts,
+                                            &mut sink.attrs,
+                                        );
+                                        let step_len = mapped_sub.len();
+                                        sink.events.splice(ev_idx..=ev_idx, mapped_sub);
+                                        ev_idx += step_len;
+                                    } else {
+                                        let seen_sub = needed_sub_hosts.iter().any(|(b, d, _)| {
+                                            *b == sub_host.bounds && *d == sub_host.host_delim
+                                        });
+                                        if !seen_sub {
+                                            needed_sub_hosts.push((
+                                                sub_host.bounds,
+                                                sub_host.host_delim,
+                                                hole_list.clone(),
+                                            ));
+                                        }
+                                        ev_idx += 1;
                                     }
-                                    for (uk, ub) in sub_out.unresolved_defs {
-                                        let rs = ub.start.saturating_sub(b_lo).min(p_len);
-                                        let re = ub.end.saturating_sub(b_lo).min(p_len);
-                                        unresolved_defs.push((uk, Bounds::new(rs, re)));
-                                    }
-                                    let mut sub_sink = InlineSink {
-                                        events: sub_out.events,
-                                        texts: sub_out.texts,
-                                        attrs: sub_out.attrs,
-                                        unresolved_defs: Vec::new(),
-                                        probed_defs: Vec::new(),
-                                        post_marks: Vec::new(),
-                                        open_read_to: 0,
-                                    };
-                                    let mut stub = ElemState {
-                                        aux: NONE_LINK,
-                                        ..ElemState::default()
-                                    };
-                                    let mapped_sub = remap_sink_slots(
-                                        &mut stub,
-                                        &mut sub_sink,
-                                        &mut sink.texts,
-                                        &mut sink.attrs,
-                                    );
-                                    let step_len = mapped_sub.len();
-                                    sink.events.splice(ev_idx..=ev_idx, mapped_sub);
-                                    ev_idx += step_len;
                                 } else {
                                     ev_idx += 1;
                                 }
@@ -7280,7 +5066,12 @@ pub fn update_inline_host_pieces(
                                     && pieces.all_veiled_in((p_idx + 1)..end_idx);
                                 let can_fold_mids = matches!(
                                     whole_mid_leaf,
-                                    Some((_, RecTag::CONTENT | RecTag::LITERAL, _, _))
+                                    Some((
+                                        _,
+                                        RecTag::CONTENT | RecTag::LITERAL | RecTag::SPACE,
+                                        _,
+                                        _
+                                    ))
                                 ) && state_post_text_mode(table, state)
                                     == PostTextMode::Opaque
                                     && atom_span == BraSpan::INK
@@ -7906,7 +5697,9 @@ pub fn update_inline_host_pieces(
                                                         whole_mid_leaf,
                                                         Some((
                                                             _,
-                                                            RecTag::CONTENT | RecTag::LITERAL,
+                                                            RecTag::CONTENT
+                                                                | RecTag::LITERAL
+                                                                | RecTag::SPACE,
                                                             _,
                                                             _
                                                         ))
@@ -8525,7 +6318,17 @@ pub fn update_inline_host_pieces(
         };
         bra_state = next_bra_state.clone();
 
-        let ends_with_fusable_atom = if tail_veiled_events.is_empty() && veiled_to_rel == p_len {
+        let tail_veil_is_space_break = matches!(
+            tail_veiled_events.first(),
+            Some(DraftEvent::Enter { state, .. })
+                if table
+                    .spec_of(state.rule)
+                    .and_then(|sp| sp.inline)
+                    .is_some_and(|ih| ih.is_tail_space_break)
+        );
+        let ends_with_fusable_atom = if (tail_veiled_events.is_empty() && veiled_to_rel == p_len)
+            || tail_veil_is_space_break
+        {
             fusable_ws
         } else {
             0
@@ -8560,7 +6363,11 @@ pub fn update_inline_host_pieces(
                     table
                         .spec_of(st.rule)
                         .and_then(|s| s.inline)
-                        .is_some_and(|ih| (ih.attaches_inline_attrs)(*st))
+                        .is_some_and(|ih| {
+                            (ih.attaches_inline_attrs)(*st)
+                                || (ih.is_escape_prefix
+                                    && (ih.post_text_mode)(*st) == PostTextMode::DecodedInline)
+                        })
                 })
                 .map(|st| ElemState {
                     aux: NONE_LINK,
@@ -9081,7 +6888,6 @@ pub fn update_inline_host_pieces(
     let mut veiled_hold_delim: Option<(usize, DelimState)> = None;
     let mut common_floors = 0u32;
     let mut common_delims = 0u32;
-    let mut b_barren = BarrenCache::new();
     let mut leaf_cache_b = crate::text::LeafCache::new();
     let mut prior_delim_cur: Option<(usize, DelimState)> = None;
     if b_idx > 0
@@ -9157,29 +6963,19 @@ pub fn update_inline_host_pieces(
             .entry(b_idx)
             .or_insert_with(|| std::sync::Arc::clone(&p_lex));
 
-        // Clear any old cross-piece delimiter uses that `info.owner` previously recorded!
+        // Collect any prior cross-piece delimiter opener owners that `info.owner` closed!
         let mut old_open_owners: Vec<OwnerId> = Vec::new();
         if let Some(ref pr) = info.prior {
             for &(_, _, old_o_owner, _) in &pr.cross_delim_closes {
-                old_open_owners.push(old_o_owner);
+                if old_open_owners.last() != Some(&old_o_owner) {
+                    old_open_owners.push(old_o_owner);
+                }
             }
         }
         pieces.collect_prior_cross_delim_openers(b_idx, &mut old_open_owners);
-        old_open_owners.sort_unstable();
-        old_open_owners.dedup();
-        for old_o_owner in old_open_owners {
-            if let Some(o_idx) = pieces.piece_index_of_owner(old_o_owner) {
-                let list = remote_open_updates.entry(o_idx).or_insert_with(|| {
-                    piece_delim_uses
-                        .get(&o_idx)
-                        .cloned()
-                        .or_else(|| pieces.piece_at(o_idx).prior.map(|p| p.delim_uses.clone()))
-                        .unwrap_or_default()
-                });
-                list.retain(|u| u.cause_owner != Some(info.owner));
-            } else {
-                push_external_owner(external_owners, old_o_owner);
-            }
+        if old_open_owners.len() > 1 {
+            old_open_owners.sort_unstable();
+            old_open_owners.dedup();
         }
 
         let filtered_prior_opens: Vec<CrossBraOpen>;
@@ -9211,346 +7007,6 @@ pub fn update_inline_host_pieces(
             &[]
         };
 
-        let fast_b = (p_lex.is_veiled_middle && c_opens.is_empty()).then(|| {
-            (
-                pure_plain_delim_transfer(false),
-                Vec::new(),
-                Vec::new(),
-                piece_entry_delims.clone(),
-            )
-        });
-        if let Some((d_tr, mut local_uses, cross_d_closes, next_delim_state)) = fast_b {
-            if let Some(updated_remote_for_self) = remote_open_updates.remove(&b_idx) {
-                for ru in updated_remote_for_self {
-                    if !local_uses.contains(&ru) {
-                        local_uses.push(ru);
-                    }
-                }
-            }
-            piece_delim_uses.insert(b_idx, local_uses);
-            piece_cross_d_closes.insert(b_idx, cross_d_closes);
-            piece_d_transfers.insert(b_idx, (d_tr, piece_entry_delims, next_delim_state.clone()));
-            if veiled_hold_delim.is_none() {
-                if let Some(end_i) = veil_end_of(b_idx, &lexed) {
-                    veiled_hold_delim = Some((end_i, next_delim_state.clone()));
-                }
-            }
-            if let Some((hold_end, _)) = veiled_hold_delim {
-                if let Some(&next_m) = woken_b.range((b_idx + 1)..hold_end).next() {
-                    b_idx = next_m;
-                    delim_state = DelimState::default();
-                    split_b = false;
-                    continue;
-                }
-                if let Some((end_i, end_st)) = veiled_hold_delim.take() {
-                    b_idx = end_i;
-                    delim_state = end_st;
-                    if b_idx < count {
-                        split_b = pieces
-                            .prior_entry_delim_state_with(host, b_idx, &mut prior_delim_cur)
-                            .as_ref()
-                            != Some(&delim_state);
-                    } else {
-                        split_b = false;
-                    }
-                    continue;
-                }
-            }
-            if b_idx + 1 < count {
-                split_b = pieces
-                    .prior_entry_delim_state_with(host, b_idx + 1, &mut prior_delim_cur)
-                    .as_ref()
-                    != Some(&next_delim_state);
-            } else {
-                split_b = false;
-            }
-            delim_state = next_delim_state;
-            b_idx += 1;
-            continue;
-        }
-
-        // Expand `unpaired_prefix_len` openers (`[^` -> `[` + `^`) & `;` splits for Stage B!
-        let has_semi_cand = has_semi_scope_floor(&delim_state.entries)
-            || p_lex.local_formed.iter().any(|fb| {
-                table
-                    .spec_of(fb.state.rule)
-                    .and_then(|sp| sp.inline)
-                    .and_then(|ih| ih.splits_scope_on_semi)
-                    .is_some_and(|pred| pred(fb.state))
-            })
-            || c_opens.iter().any(|co| co.splits_on_semi)
-            || p_lex.cross_closes.iter().any(|cc| cc.splits_on_semi);
-
-        let prev_ended_plain_b = if b_idx > 0 {
-            let prev_p = pieces.piece_at(b_idx - 1);
-            let prev_len = prev_p.bounds.end.saturating_sub(prev_p.bounds.start);
-            lexed
-                .get(&(b_idx - 1))
-                .or_else(|| prev_p.prior.as_ref().map(|pr| &pr.lex))
-                .map_or(prev_p.is_pure_plain, |lx| {
-                    lx.items
-                        .last()
-                        .is_some_and(|it| rel_is_plain_or_literal_ending_at(it, prev_len))
-                })
-        } else {
-            true
-        };
-
-        let mut hole_list_b = crate::text::HoleList::new();
-        if b_idx > 0 {
-            let prev_p = pieces.piece_at(b_idx - 1);
-            for rh in &prev_p.rel_holes {
-                hole_list_b.push_merged(Bounds::new(
-                    prev_p.bounds.start + rh.start,
-                    prev_p.bounds.start + rh.end,
-                ));
-            }
-            if prev_p.bounds.end < info.bounds.start {
-                hole_list_b.push_merged(Bounds::new(prev_p.bounds.end, info.bounds.start));
-            }
-        }
-        for rh in &info.rel_holes {
-            hole_list_b.push_merged(Bounds::new(
-                info.bounds.start + rh.start,
-                info.bounds.start + rh.end,
-            ));
-        }
-
-        b_barren.clear();
-        let b_ctx = InlineCtx {
-            text,
-            table,
-            piece_owner: info.owner,
-            host,
-            host_delim,
-            holes: hole_list_b.as_slice(),
-            defs,
-            barren: &mut b_barren,
-        };
-        let local_open_slots = build_local_open_slots(&p_lex.local_formed, p_lex.next_ord);
-        let has_brackets = !p_lex.bra_open_rel.is_empty();
-        let mut needs_work_expand = false;
-        if has_brackets || has_semi_cand {
-            for item in &p_lex.items {
-                if has_brackets {
-                    if let RelLexItem::BracketOpen { ord, rel, rule, .. } = item {
-                        let prefix_len = table
-                            .spec_of(*rule)
-                            .and_then(|sp| sp.inline)
-                            .map_or(0, |ih| usize::from(ih.unpaired_prefix_len));
-                        if prefix_len > 0 && rel.end > rel.start + prefix_len {
-                            let paired_self =
-                                find_local_open(&p_lex.local_formed, &local_open_slots, *ord)
-                                    .is_some_and(|fb| fb.state.rule == *rule)
-                                    || find_cross_open(c_opens, *ord)
-                                        .is_some_and(|co| co.state.rule == *rule);
-                            if !paired_self {
-                                needs_work_expand = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-                if has_semi_cand {
-                    if let RelLexItem::PlainText { rel, .. } = item {
-                        let abs_b =
-                            Bounds::new(info.bounds.start + rel.start, info.bounds.start + rel.end);
-                        let mut sc = text.cursor_in_with_holes(abs_b, hole_list_b.as_slice());
-                        while let Some(ch_b) = sc.peek() {
-                            if sec_split_mask.has(ch_b) {
-                                needs_work_expand = true;
-                                break;
-                            }
-                            sc.step(1);
-                        }
-                        if needs_work_expand {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        let mut expanded_work: Vec<RelLexItem> = Vec::new();
-        let work_items_slice: &[RelLexItem] = if needs_work_expand {
-            let host_cur_b = text.cursor_in_with_holes(host, hole_list_b.as_slice());
-            let mut work_next_ord = p_lex.next_ord;
-            expanded_work.reserve(p_lex.items.len() + 2);
-            for item in &p_lex.items {
-                if let RelLexItem::BracketOpen {
-                    ord,
-                    rel,
-                    rule,
-                    token,
-                } = item
-                {
-                    let prefix_len = table
-                        .spec_of(*rule)
-                        .and_then(|sp| sp.inline)
-                        .map_or(0, |ih| usize::from(ih.unpaired_prefix_len));
-                    if prefix_len > 0 && rel.end > rel.start + prefix_len {
-                        let paired_self =
-                            find_local_open(&p_lex.local_formed, &local_open_slots, *ord)
-                                .is_some_and(|fb| fb.state.rule == *rule)
-                                || find_cross_open(c_opens, *ord)
-                                    .is_some_and(|co| co.state.rule == *rule);
-                        if !paired_self {
-                            let split_rel = rel.start + prefix_len;
-                            expanded_work.push(RelLexItem::BracketOpen {
-                                ord: *ord,
-                                rel: Bounds::new(rel.start, split_rel),
-                                rule: *rule,
-                                token: *token,
-                            });
-                            let abs_rem = Bounds::new(
-                                info.bounds.start + split_rel,
-                                info.bounds.start + rel.end,
-                            );
-                            let scanned = scan_unpaired_suffix_as_delim(
-                                &b_ctx,
-                                abs_rem,
-                                &mut work_next_ord,
-                                &mut sink_b,
-                            );
-                            match scanned {
-                                LexItem::DelimRun {
-                                    ord: d_ord,
-                                    bounds: d_b,
-                                    token: d_tok,
-                                } => expanded_work.push(RelLexItem::DelimRun {
-                                    ord: d_ord,
-                                    rel: Bounds::new(
-                                        d_b.start - info.bounds.start,
-                                        d_b.end - info.bounds.start,
-                                    ),
-                                    token: d_tok,
-                                }),
-                                LexItem::PlainText {
-                                    bounds: pt_b,
-                                    has_word_space: ws,
-                                } => expanded_work.push(RelLexItem::PlainText {
-                                    rel: Bounds::new(
-                                        pt_b.start - info.bounds.start,
-                                        pt_b.end - info.bounds.start,
-                                    ),
-                                    has_word_space: ws,
-                                }),
-                                _ => {}
-                            }
-                            continue;
-                        }
-                    }
-                }
-                if has_semi_cand {
-                    if let RelLexItem::PlainText { rel, .. } = item {
-                        let abs_b =
-                            Bounds::new(info.bounds.start + rel.start, info.bounds.start + rel.end);
-                        let mut sc = text.cursor_in_with_holes(abs_b, hole_list_b.as_slice());
-                        let mut has_semi = false;
-                        while let Some(ch_b) = sc.peek() {
-                            if sec_split_mask.has(ch_b) {
-                                has_semi = true;
-                                break;
-                            }
-                            sc.step(1);
-                        }
-                        if has_semi {
-                            let prev_slash_at_start = rel_prev_is_plain_or_literal(
-                                &expanded_work,
-                                info.bounds.start,
-                                abs_b.start,
-                                prev_ended_plain_b,
-                            ) && host_cur_b
-                                .prev_pos_before(host.start, abs_b.start)
-                                .is_some_and(|(_, b)| esc_mask.has(b));
-                            let mut part_s = abs_b.start;
-                            let mut pc = text.cursor_in_with_holes(abs_b, hole_list_b.as_slice());
-                            while let Some(ch_b) = pc.peek() {
-                                let p_at = pc.pos();
-                                if sec_split_mask.has(ch_b) {
-                                    if part_s < p_at {
-                                        let sb = Bounds::new(part_s, p_at);
-                                        let lead_slash =
-                                            part_s == abs_b.start && prev_slash_at_start;
-                                        expanded_work.push(RelLexItem::PlainText {
-                                            rel: Bounds::new(
-                                                sb.start - info.bounds.start,
-                                                sb.end - info.bounds.start,
-                                            ),
-                                            has_word_space: plain_range_has_word_space(
-                                                text,
-                                                hole_list_b.as_slice(),
-                                                sb,
-                                                lead_slash,
-                                                esc_mask,
-                                            ),
-                                        });
-                                    }
-                                    expanded_work.push(RelLexItem::PlainText {
-                                        rel: Bounds::new(
-                                            p_at - info.bounds.start,
-                                            p_at + 1 - info.bounds.start,
-                                        ),
-                                        has_word_space: false,
-                                    });
-                                    pc.step(1);
-                                    part_s = pc.pos();
-                                } else {
-                                    pc.step(1);
-                                }
-                            }
-                            if part_s < abs_b.end {
-                                let sb = Bounds::new(part_s, abs_b.end);
-                                let lead_slash = part_s == abs_b.start && prev_slash_at_start;
-                                expanded_work.push(RelLexItem::PlainText {
-                                    rel: Bounds::new(
-                                        sb.start - info.bounds.start,
-                                        sb.end - info.bounds.start,
-                                    ),
-                                    has_word_space: plain_range_has_word_space(
-                                        text,
-                                        hole_list_b.as_slice(),
-                                        sb,
-                                        lead_slash,
-                                        esc_mask,
-                                    ),
-                                });
-                            }
-                            continue;
-                        }
-                    }
-                }
-                expanded_work.push(item.clone());
-            }
-            expanded_work.as_slice()
-        } else {
-            p_lex.items.as_slice()
-        };
-
-        // Run Stage-B stack transition across `work_items_slice`, recording exact `DelimTransfer`
-        // (including `popped_floors` across `ScopeFloor` boundaries!).
-        let entry_stack = delim_state.entries.clone();
-        let mut cur_entries = entry_stack.clone();
-        let mut delim_tail: Vec<std::sync::Arc<super::probe::DelimEntry>> = Vec::new();
-        let mut delim_tail_count = 0u32;
-        let mut floor_buf: Vec<BufferedFloor> = Vec::new();
-        let mut deferred_pops = 0u32;
-        let mut popped_floors = 0u32;
-        let mut local_floors = 0u32;
-        let mut mutates_inherited_floor = false;
-        let mut base_scope_stack = entry_stack.clone();
-        let mut base_entry_delims = delim_stats(&base_scope_stack).top_delim_count;
-        let mut base_untouched_delims = base_entry_delims;
-        let mut exposed_delim = 0u32;
-        let mut exposed_word = 0u32;
-        let mut past_exposed_delim = 0u32;
-        let mut past_exposed_word = 0u32;
-        let mut scope_wb = false;
-        let mut lead_wb = false;
-        let mut had_any_wb = false;
-
-        let mut local_uses: Vec<PieceDelimUse> = Vec::new();
-        let mut cross_d_closes: Vec<(u32, usize, OwnerId, u32)> = Vec::new();
-        let mut pair_seq = 0usize;
         let mut cached_owner: Option<(OwnerId, Option<usize>)> = None;
         let mut lookup_owner_idx = |ow: OwnerId| -> Option<usize> {
             if let Some((prev_ow, prev_res)) = cached_owner {
@@ -9563,272 +7019,497 @@ pub fn update_inline_host_pieces(
             res
         };
 
-        macro_rules! flush_pops {
-            () => {
-                if deferred_pops > 0 {
-                    flush_delim_tail(&mut cur_entries, &mut delim_tail, &mut delim_tail_count);
-                    flush_deferred_pops(
-                        &mut deferred_pops,
-                        (&mut cur_entries, &mut base_scope_stack),
-                        (
-                            &mut popped_floors,
-                            &mut base_entry_delims,
-                            &mut base_untouched_delims,
-                            &mut exposed_delim,
-                            &mut exposed_word,
-                            &mut past_exposed_delim,
-                            &mut past_exposed_word,
-                        ),
-                        (&mut scope_wb, &mut lead_wb, &mut had_any_wb),
-                    );
-                }
-            };
-        }
+        let (d_tr, mut local_uses, cross_d_closes, next_delim_state, sent_remote) = if p_lex
+            .is_veiled_middle
+            && c_opens.is_empty()
+        {
+            (
+                pure_plain_delim_transfer(false),
+                Vec::new(),
+                Vec::new(),
+                piece_entry_delims.clone(),
+                Vec::new(),
+            )
+        } else {
+            // Expand `unpaired_prefix_len` openers (`[^` -> `[` + `^`) & `;` splits for Stage B!
+            let has_semi_cand = has_semi_scope_floor(&delim_state.entries)
+                || p_lex.local_formed.iter().any(|fb| {
+                    table
+                        .spec_of(fb.state.rule)
+                        .and_then(|sp| sp.inline)
+                        .and_then(|ih| ih.splits_scope_on_semi)
+                        .is_some_and(|pred| pred(fb.state))
+                })
+                || c_opens.iter().any(|co| co.splits_on_semi)
+                || p_lex.cross_closes.iter().any(|cc| cc.splits_on_semi);
 
-        for item in work_items_slice {
-            match item {
-                RelLexItem::PlainText {
-                    rel,
-                    has_word_space,
-                } => {
-                    flush_pops!();
-                    if has_semi_cand
-                        && rel.end == rel.start + 1
-                        && leaf_cache_b
-                            .byte_at(text, info.bounds.start + rel.start)
-                            .is_some_and(|b| sec_split_mask.has(b))
-                    {
-                        if let Some(top) = floor_buf.last_mut() {
-                            if top.2 .0 && top.2 .2 == 0 {
-                                top.2 = (true, false, 0);
-                            }
-                        } else {
-                            flush_delim_tail(
-                                &mut cur_entries,
-                                &mut delim_tail,
-                                &mut delim_tail_count,
-                            );
-                            if let Some((true, _, 0)) = peek_last_scope_floor_meta(&cur_entries) {
-                                if let Some(next_t) =
-                                    set_last_scope_floor_meta(&cur_entries, true, (true, false, 0))
-                                {
-                                    cur_entries = next_t;
-                                    if local_floors == 0 {
-                                        base_untouched_delims = 0;
-                                        mutates_inherited_floor = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if *has_word_space {
-                        had_any_wb = true;
-                        if let Some(top) = floor_buf.last_mut() {
-                            top.3 = true;
-                        } else {
-                            push_buffered_word_break(&cur_entries, &mut delim_tail);
-                            if local_floors == 0 {
-                                scope_wb = true;
-                                if delim_stats(&cur_entries).top_delim_count + delim_tail_count
-                                    == base_untouched_delims
-                                {
-                                    lead_wb = true;
-                                }
-                            }
-                        }
-                    }
+            let prev_ended_plain_b = if b_idx > 0 {
+                let prev_p = pieces.piece_at(b_idx - 1);
+                let prev_len = prev_p.bounds.end.saturating_sub(prev_p.bounds.start);
+                lexed
+                    .get(&(b_idx - 1))
+                    .or_else(|| prev_p.prior.as_ref().map(|pr| &pr.lex))
+                    .map_or(prev_p.is_pure_plain, |lx| {
+                        lx.items
+                            .last()
+                            .is_some_and(|it| rel_is_plain_or_literal_ending_at(it, prev_len))
+                    })
+            } else {
+                true
+            };
+
+            let mut hole_list_b = crate::text::HoleList::new();
+            if b_idx > 0 {
+                let prev_p = pieces.piece_at(b_idx - 1);
+                for rh in &prev_p.rel_holes {
+                    hole_list_b.push_merged(Bounds::new(
+                        prev_p.bounds.start + rh.start,
+                        prev_p.bounds.start + rh.end,
+                    ));
                 }
-                RelLexItem::MarkerLeaf { has_word_space, .. } => {
-                    flush_pops!();
-                    if *has_word_space {
-                        had_any_wb = true;
-                        if let Some(top) = floor_buf.last_mut() {
-                            top.3 = true;
-                        } else {
-                            push_buffered_word_break(&cur_entries, &mut delim_tail);
-                            if local_floors == 0 {
-                                scope_wb = true;
-                                if delim_stats(&cur_entries).top_delim_count + delim_tail_count
-                                    == base_untouched_delims
-                                {
-                                    lead_wb = true;
-                                }
-                            }
-                        }
-                    }
+                if prev_p.bounds.end < info.bounds.start {
+                    hole_list_b.push_merged(Bounds::new(prev_p.bounds.end, info.bounds.start));
                 }
-                RelLexItem::LineBreak { .. } => {
-                    flush_pops!();
-                    had_any_wb = true;
-                    if let Some(top) = floor_buf.last_mut() {
-                        top.3 = true;
-                    } else {
-                        push_buffered_word_break(&cur_entries, &mut delim_tail);
-                        if local_floors == 0 {
-                            scope_wb = true;
-                            if delim_stats(&cur_entries).top_delim_count + delim_tail_count
-                                == base_untouched_delims
-                            {
-                                lead_wb = true;
-                            }
-                        }
-                    }
-                }
-                RelLexItem::Atom {
-                    has_word_break,
-                    splits_section_scope,
-                    ..
-                } => {
-                    flush_pops!();
-                    if *splits_section_scope {
-                        if let Some(top) = floor_buf.last_mut() {
-                            if top.2 == (true, false, 0) {
-                                top.2 = (true, true, 0);
-                            }
-                        } else {
-                            flush_delim_tail(
-                                &mut cur_entries,
-                                &mut delim_tail,
-                                &mut delim_tail_count,
-                            );
-                            if let Some((true, false, 0)) = peek_last_scope_floor_meta(&cur_entries)
-                            {
-                                if let Some(next_t) =
-                                    set_last_scope_floor_meta(&cur_entries, true, (true, true, 0))
-                                {
-                                    cur_entries = next_t;
-                                    if local_floors == 0 {
-                                        base_untouched_delims = 0;
-                                        mutates_inherited_floor = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if *has_word_break {
-                        had_any_wb = true;
-                        if let Some(top) = floor_buf.last_mut() {
-                            top.3 = true;
-                        } else {
-                            push_buffered_word_break(&cur_entries, &mut delim_tail);
-                            if local_floors == 0 {
-                                scope_wb = true;
-                                if delim_stats(&cur_entries).top_delim_count + delim_tail_count
-                                    == base_untouched_delims
-                                {
-                                    lead_wb = true;
-                                }
-                            }
-                        }
-                    }
-                }
-                RelLexItem::BracketOpen { ord, .. } => {
-                    flush_pops!();
-                    let formed_semi = find_local_open(&p_lex.local_formed, &local_open_slots, *ord)
-                        .map(|fb| {
-                            table
-                                .spec_of(fb.state.rule)
+            }
+            for rh in &info.rel_holes {
+                hole_list_b.push_merged(Bounds::new(
+                    info.bounds.start + rh.start,
+                    info.bounds.start + rh.end,
+                ));
+            }
+
+            let b_ctx = InlineCtx {
+                text,
+                table,
+                host,
+                host_delim,
+                holes: hole_list_b.as_slice(),
+                defs,
+            };
+            let local_open_slots = build_local_open_slots(&p_lex.local_formed, p_lex.next_ord);
+            let has_brackets = !p_lex.bra_open_rel.is_empty();
+            let mut needs_work_expand = false;
+            if has_brackets || has_semi_cand {
+                for item in &p_lex.items {
+                    if has_brackets {
+                        if let RelLexItem::BracketOpen { ord, rel, rule, .. } = item {
+                            let prefix_len = table
+                                .spec_of(*rule)
                                 .and_then(|sp| sp.inline)
-                                .and_then(|ih| ih.splits_scope_on_semi)
-                                .is_some_and(|pred| pred(fb.state))
-                        })
-                        .or_else(|| find_cross_open(c_opens, *ord).map(|co| co.splits_on_semi));
-                    if let Some(splits_semi) = formed_semi {
-                        if floor_buf.is_empty() {
-                            flush_delim_tail(
-                                &mut cur_entries,
-                                &mut delim_tail,
-                                &mut delim_tail_count,
-                            );
-                        }
-                        floor_buf.push((info.owner, *ord, (splits_semi, false, 0), false));
-                        local_floors += 1;
-                    } else if let Some(top) = floor_buf.last_mut() {
-                        top.2 .2 += 1;
-                    } else {
-                        flush_delim_tail(&mut cur_entries, &mut delim_tail, &mut delim_tail_count);
-                        if let Some((sp_s, seen_m, depth)) =
-                            peek_last_scope_floor_meta(&cur_entries)
-                        {
-                            if let Some(next_t) = set_last_scope_floor_meta(
-                                &cur_entries,
-                                false,
-                                (sp_s, seen_m, depth + 1),
-                            ) {
-                                cur_entries = next_t;
-                                if local_floors == 0 {
-                                    mutates_inherited_floor = true;
+                                .map_or(0, |ih| usize::from(ih.unpaired_prefix_len));
+                            if prefix_len > 0 && rel.end > rel.start + prefix_len {
+                                let paired_self =
+                                    find_local_open(&p_lex.local_formed, &local_open_slots, *ord)
+                                        .is_some_and(|fb| fb.state.rule == *rule)
+                                        || find_cross_open(c_opens, *ord)
+                                            .is_some_and(|co| co.state.rule == *rule);
+                                if !paired_self {
+                                    needs_work_expand = true;
+                                    break;
                                 }
                             }
                         }
                     }
-                }
-                RelLexItem::BracketClose { ord, .. } => {
-                    let is_formed = find_local_close(&p_lex.local_formed, *ord).is_some()
-                        || find_cross_close(&p_lex.cross_closes, *ord).is_some();
-                    if is_formed {
-                        if let Some((_, _, _, inner_wb)) = floor_buf.pop() {
-                            local_floors -= 1;
-                            if inner_wb {
-                                had_any_wb = true;
-                                if let Some(parent) = floor_buf.last_mut() {
-                                    parent.3 = true;
-                                } else {
-                                    push_buffered_word_break(&cur_entries, &mut delim_tail);
-                                    if local_floors == 0 {
-                                        scope_wb = true;
-                                        if delim_stats(&cur_entries).top_delim_count
-                                            + delim_tail_count
-                                            == base_untouched_delims
-                                        {
-                                            lead_wb = true;
-                                        }
-                                    }
-                                }
-                            }
-                        } else if local_floors > 0 {
-                            flush_delim_tail(
-                                &mut cur_entries,
-                                &mut delim_tail,
-                                &mut delim_tail_count,
+                    if has_semi_cand {
+                        if let RelLexItem::PlainText { rel, .. } = item {
+                            let abs_b = Bounds::new(
+                                info.bounds.start + rel.start,
+                                info.bounds.start + rel.end,
                             );
-                            if let Some((below, _, _, inner_wb)) =
-                                split_last_scope_floor(&cur_entries)
-                            {
-                                local_floors -= 1;
-                                cur_entries = below;
-                                if inner_wb {
-                                    push_buffered_word_break(&cur_entries, &mut delim_tail);
-                                    had_any_wb = true;
-                                    if local_floors == 0 {
-                                        scope_wb = true;
-                                        if delim_stats(&cur_entries).top_delim_count
-                                            + delim_tail_count
-                                            == base_untouched_delims
-                                        {
-                                            lead_wb = true;
-                                        }
-                                    }
+                            let mut sc = text.cursor_in_with_holes(abs_b, hole_list_b.as_slice());
+                            while let Some(ch_b) = sc.peek() {
+                                if sec_split_mask.has(ch_b) {
+                                    needs_work_expand = true;
+                                    break;
                                 }
+                                sc.step(1);
                             }
-                        } else {
-                            flush_delim_tail(
-                                &mut cur_entries,
-                                &mut delim_tail,
-                                &mut delim_tail_count,
-                            );
-                            let avail_floors = delim_stats(&cur_entries).floor_count;
-                            if deferred_pops < avail_floors {
-                                deferred_pops += 1;
+                            if needs_work_expand {
+                                break;
                             }
                         }
-                    } else {
-                        flush_pops!();
-                        if let Some(top) = floor_buf.last_mut() {
-                            if top.2 .2 > 0 {
-                                top.2 .2 -= 1;
+                    }
+                }
+            }
+            let mut expanded_work: Vec<RelLexItem> = Vec::new();
+            let work_items_slice: &[RelLexItem] = if needs_work_expand {
+                let host_cur_b = text.cursor_in_with_holes(host, hole_list_b.as_slice());
+                let mut work_next_ord = p_lex.next_ord;
+                expanded_work.reserve(p_lex.items.len() + 2);
+                for item in &p_lex.items {
+                    if let RelLexItem::BracketOpen {
+                        ord,
+                        rel,
+                        rule,
+                        token,
+                    } = item
+                    {
+                        let prefix_len = table
+                            .spec_of(*rule)
+                            .and_then(|sp| sp.inline)
+                            .map_or(0, |ih| usize::from(ih.unpaired_prefix_len));
+                        if prefix_len > 0 && rel.end > rel.start + prefix_len {
+                            let paired_self =
+                                find_local_open(&p_lex.local_formed, &local_open_slots, *ord)
+                                    .is_some_and(|fb| fb.state.rule == *rule)
+                                    || find_cross_open(c_opens, *ord)
+                                        .is_some_and(|co| co.state.rule == *rule);
+                            if !paired_self {
+                                let split_rel = rel.start + prefix_len;
+                                expanded_work.push(RelLexItem::BracketOpen {
+                                    ord: *ord,
+                                    rel: Bounds::new(rel.start, split_rel),
+                                    rule: *rule,
+                                    token: *token,
+                                });
+                                let abs_rem = Bounds::new(
+                                    info.bounds.start + split_rel,
+                                    info.bounds.start + rel.end,
+                                );
+                                expanded_work.push(scan_unpaired_suffix_as_delim(
+                                    &b_ctx,
+                                    info.bounds.start,
+                                    abs_rem,
+                                    &mut work_next_ord,
+                                    &mut sink_b,
+                                ));
+                                continue;
                             }
+                        }
+                    }
+                    if has_semi_cand {
+                        if let RelLexItem::PlainText { rel, .. } = item {
+                            let abs_b = Bounds::new(
+                                info.bounds.start + rel.start,
+                                info.bounds.start + rel.end,
+                            );
+                            let mut sc = text.cursor_in_with_holes(abs_b, hole_list_b.as_slice());
+                            let mut has_semi = false;
+                            while let Some(ch_b) = sc.peek() {
+                                if sec_split_mask.has(ch_b) {
+                                    has_semi = true;
+                                    break;
+                                }
+                                sc.step(1);
+                            }
+                            if has_semi {
+                                let prev_slash_at_start = rel_prev_is_plain_or_literal(
+                                    &expanded_work,
+                                    info.bounds.start,
+                                    abs_b.start,
+                                    prev_ended_plain_b,
+                                ) && host_cur_b
+                                    .prev_pos_before(host.start, abs_b.start)
+                                    .is_some_and(|(_, b)| esc_mask.has(b));
+                                let mut part_s = abs_b.start;
+                                let mut pc =
+                                    text.cursor_in_with_holes(abs_b, hole_list_b.as_slice());
+                                while let Some(ch_b) = pc.peek() {
+                                    let p_at = pc.pos();
+                                    if sec_split_mask.has(ch_b) {
+                                        if part_s < p_at {
+                                            let sb = Bounds::new(part_s, p_at);
+                                            let lead_slash =
+                                                part_s == abs_b.start && prev_slash_at_start;
+                                            expanded_work.push(RelLexItem::PlainText {
+                                                rel: Bounds::new(
+                                                    sb.start - info.bounds.start,
+                                                    sb.end - info.bounds.start,
+                                                ),
+                                                has_word_space: plain_range_has_word_space(
+                                                    text,
+                                                    hole_list_b.as_slice(),
+                                                    sb,
+                                                    lead_slash,
+                                                    esc_mask,
+                                                ),
+                                            });
+                                        }
+                                        expanded_work.push(RelLexItem::PlainText {
+                                            rel: Bounds::new(
+                                                p_at - info.bounds.start,
+                                                p_at + 1 - info.bounds.start,
+                                            ),
+                                            has_word_space: false,
+                                        });
+                                        pc.step(1);
+                                        part_s = pc.pos();
+                                    } else {
+                                        pc.step(1);
+                                    }
+                                }
+                                if part_s < abs_b.end {
+                                    let sb = Bounds::new(part_s, abs_b.end);
+                                    let lead_slash = part_s == abs_b.start && prev_slash_at_start;
+                                    expanded_work.push(RelLexItem::PlainText {
+                                        rel: Bounds::new(
+                                            sb.start - info.bounds.start,
+                                            sb.end - info.bounds.start,
+                                        ),
+                                        has_word_space: plain_range_has_word_space(
+                                            text,
+                                            hole_list_b.as_slice(),
+                                            sb,
+                                            lead_slash,
+                                            esc_mask,
+                                        ),
+                                    });
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    expanded_work.push(item.clone());
+                }
+                expanded_work.as_slice()
+            } else {
+                p_lex.items.as_slice()
+            };
+
+            // Run Stage-B stack transition across `work_items_slice`, recording exact `DelimTransfer`
+            // (including `popped_floors` across `ScopeFloor` boundaries!).
+            let entry_stack = delim_state.entries.clone();
+            let mut cur_entries = entry_stack.clone();
+            let mut delim_tail: Vec<std::sync::Arc<super::probe::DelimEntry>> = Vec::new();
+            let mut delim_tail_count = 0u32;
+            let mut floor_buf: Vec<BufferedFloor> = Vec::new();
+            let mut deferred_pops = 0u32;
+            let mut popped_floors = 0u32;
+            let mut local_floors = 0u32;
+            let mut mutates_inherited_floor = false;
+            let mut probes_inherited_floor = false;
+            let piece_has_sec_split = info.piece_mask.first_shared(&sec_split_mask).is_some();
+            let mut base_scope_stack = entry_stack.clone();
+            let mut base_entry_delims = delim_stats(&base_scope_stack).top_delim_count;
+            let mut base_untouched_delims = base_entry_delims;
+            let mut exposed_delim = 0u32;
+            let mut exposed_word = 0u32;
+            let mut past_exposed_delim = 0u32;
+            let mut past_exposed_word = 0u32;
+            let mut scope_wb = false;
+            let mut lead_wb = false;
+            let mut had_any_wb = false;
+
+            let mut local_uses: Vec<PieceDelimUse> = Vec::new();
+            let mut cross_d_closes: Vec<(u32, usize, OwnerId, u32)> = Vec::new();
+            let mut sent_remote: Vec<(usize, PieceDelimUse)> = Vec::new();
+            let mut pair_seq = 0usize;
+
+            macro_rules! flush_pops {
+                () => {
+                    if deferred_pops > 0 {
+                        flush_delim_tail(&mut cur_entries, &mut delim_tail, &mut delim_tail_count);
+                        flush_deferred_pops(
+                            &mut deferred_pops,
+                            (&mut cur_entries, &mut base_scope_stack),
+                            (
+                                &mut popped_floors,
+                                &mut base_entry_delims,
+                                &mut base_untouched_delims,
+                                &mut exposed_delim,
+                                &mut exposed_word,
+                                &mut past_exposed_delim,
+                                &mut past_exposed_word,
+                            ),
+                            (&mut scope_wb, &mut lead_wb, &mut had_any_wb),
+                        );
+                    }
+                };
+            }
+
+            for item in work_items_slice {
+                match item {
+                    RelLexItem::PlainText {
+                        rel,
+                        has_word_space,
+                    } => {
+                        flush_pops!();
+                        if piece_has_sec_split && local_floors == 0 && !probes_inherited_floor {
+                            let abs_b = Bounds::new(
+                                info.bounds.start + rel.start,
+                                info.bounds.start + rel.end,
+                            );
+                            let mut sc = text.cursor_in_with_holes(abs_b, hole_list_b.as_slice());
+                            while let Some(ch_b) = sc.peek() {
+                                if sec_split_mask.has(ch_b) {
+                                    probes_inherited_floor = true;
+                                    break;
+                                }
+                                sc.step(1);
+                            }
+                        }
+                        if has_semi_cand
+                            && rel.end == rel.start + 1
+                            && leaf_cache_b
+                                .byte_at(text, info.bounds.start + rel.start)
+                                .is_some_and(|b| sec_split_mask.has(b))
+                        {
+                            if let Some(top) = floor_buf.last_mut() {
+                                if top.2 .0 && top.2 .2 == 0 {
+                                    top.2 = (true, false, 0);
+                                }
+                            } else {
+                                if local_floors == 0 {
+                                    probes_inherited_floor = true;
+                                }
+                                flush_delim_tail(
+                                    &mut cur_entries,
+                                    &mut delim_tail,
+                                    &mut delim_tail_count,
+                                );
+                                if let Some((true, _, 0)) = peek_last_scope_floor_meta(&cur_entries)
+                                {
+                                    if let Some(next_t) = set_last_scope_floor_meta(
+                                        &cur_entries,
+                                        true,
+                                        (true, false, 0),
+                                    ) {
+                                        cur_entries = next_t;
+                                        if local_floors == 0 {
+                                            base_untouched_delims = 0;
+                                            mutates_inherited_floor = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if *has_word_space {
+                            had_any_wb = true;
+                            if let Some(top) = floor_buf.last_mut() {
+                                top.3 = true;
+                            } else {
+                                push_buffered_word_break(&cur_entries, &mut delim_tail);
+                                if local_floors == 0 {
+                                    scope_wb = true;
+                                    if delim_stats(&cur_entries).top_delim_count + delim_tail_count
+                                        == base_untouched_delims
+                                    {
+                                        lead_wb = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    RelLexItem::MarkerLeaf { has_word_space, .. } => {
+                        flush_pops!();
+                        if *has_word_space {
+                            had_any_wb = true;
+                            if let Some(top) = floor_buf.last_mut() {
+                                top.3 = true;
+                            } else {
+                                push_buffered_word_break(&cur_entries, &mut delim_tail);
+                                if local_floors == 0 {
+                                    scope_wb = true;
+                                    if delim_stats(&cur_entries).top_delim_count + delim_tail_count
+                                        == base_untouched_delims
+                                    {
+                                        lead_wb = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    RelLexItem::LineBreak { .. } => {
+                        flush_pops!();
+                        had_any_wb = true;
+                        if let Some(top) = floor_buf.last_mut() {
+                            top.3 = true;
                         } else {
+                            push_buffered_word_break(&cur_entries, &mut delim_tail);
+                            if local_floors == 0 {
+                                scope_wb = true;
+                                if delim_stats(&cur_entries).top_delim_count + delim_tail_count
+                                    == base_untouched_delims
+                                {
+                                    lead_wb = true;
+                                }
+                            }
+                        }
+                    }
+                    RelLexItem::Atom {
+                        has_word_break,
+                        splits_section_scope,
+                        ..
+                    } => {
+                        flush_pops!();
+                        if *splits_section_scope {
+                            if let Some(top) = floor_buf.last_mut() {
+                                if top.2 == (true, false, 0) {
+                                    top.2 = (true, true, 0);
+                                }
+                            } else {
+                                if local_floors == 0 {
+                                    probes_inherited_floor = true;
+                                }
+                                flush_delim_tail(
+                                    &mut cur_entries,
+                                    &mut delim_tail,
+                                    &mut delim_tail_count,
+                                );
+                                if let Some((true, false, 0)) =
+                                    peek_last_scope_floor_meta(&cur_entries)
+                                {
+                                    if let Some(next_t) = set_last_scope_floor_meta(
+                                        &cur_entries,
+                                        true,
+                                        (true, true, 0),
+                                    ) {
+                                        cur_entries = next_t;
+                                        if local_floors == 0 {
+                                            base_untouched_delims = 0;
+                                            mutates_inherited_floor = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if *has_word_break {
+                            had_any_wb = true;
+                            if let Some(top) = floor_buf.last_mut() {
+                                top.3 = true;
+                            } else {
+                                push_buffered_word_break(&cur_entries, &mut delim_tail);
+                                if local_floors == 0 {
+                                    scope_wb = true;
+                                    if delim_stats(&cur_entries).top_delim_count + delim_tail_count
+                                        == base_untouched_delims
+                                    {
+                                        lead_wb = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    RelLexItem::BracketOpen { ord, .. } => {
+                        flush_pops!();
+                        let formed_semi =
+                            find_local_open(&p_lex.local_formed, &local_open_slots, *ord)
+                                .map(|fb| {
+                                    table
+                                        .spec_of(fb.state.rule)
+                                        .and_then(|sp| sp.inline)
+                                        .and_then(|ih| ih.splits_scope_on_semi)
+                                        .is_some_and(|pred| pred(fb.state))
+                                })
+                                .or_else(|| {
+                                    find_cross_open(c_opens, *ord).map(|co| co.splits_on_semi)
+                                });
+                        if let Some(splits_semi) = formed_semi {
+                            if floor_buf.is_empty() {
+                                flush_delim_tail(
+                                    &mut cur_entries,
+                                    &mut delim_tail,
+                                    &mut delim_tail_count,
+                                );
+                            }
+                            floor_buf.push((info.owner, *ord, (splits_semi, false, 0), false));
+                            local_floors += 1;
+                        } else if let Some(top) = floor_buf.last_mut() {
+                            top.2 .2 += 1;
+                        } else {
+                            if local_floors == 0 {
+                                probes_inherited_floor = true;
+                            }
                             flush_delim_tail(
                                 &mut cur_entries,
                                 &mut delim_tail,
@@ -9837,597 +7518,840 @@ pub fn update_inline_host_pieces(
                             if let Some((sp_s, seen_m, depth)) =
                                 peek_last_scope_floor_meta(&cur_entries)
                             {
-                                if depth > 0 {
-                                    if let Some(next_t) = set_last_scope_floor_meta(
-                                        &cur_entries,
-                                        false,
-                                        (sp_s, seen_m, depth - 1),
-                                    ) {
-                                        cur_entries = next_t;
-                                        if local_floors == 0 {
-                                            mutates_inherited_floor = true;
-                                        }
+                                if let Some(next_t) = set_last_scope_floor_meta(
+                                    &cur_entries,
+                                    false,
+                                    (sp_s, seen_m, depth + 1),
+                                ) {
+                                    cur_entries = next_t;
+                                    if local_floors == 0 {
+                                        mutates_inherited_floor = true;
                                     }
                                 }
                             }
                         }
                     }
-                }
-                RelLexItem::DelimRun { ord, rel, token } => {
-                    flush_pops!();
-                    if !floor_buf.is_empty() {
-                        flush_delim_tail(&mut cur_entries, &mut delim_tail, &mut delim_tail_count);
-                        flush_floor_buf(&mut cur_entries, &mut floor_buf);
-                    }
-                    let mut rem = rel.end.saturating_sub(rel.start);
-                    let min_take = if (token.flag & DELIM_MIN_TWO) != 0 {
-                        2
-                    } else {
-                        1
-                    };
-                    let is_cont = (token.flag & DELIM_CONT_RUN) != 0;
-                    let is_split_tail = (token.flag & DELIM_SPLIT_TAIL) != 0;
-                    let mut close_sub = 0usize;
-                    let mut skip_close = false;
-                    let mut seam_closer: Option<(StackDelim, super::pair::MatchedDelim)> = None;
-
-                    if is_cont {
-                        flush_delim_tail(&mut cur_entries, &mut delim_tail, &mut delim_tail_count);
-                        if let Some((before_prev, prev_slice)) = peek_top_delim(&cur_entries) {
-                            if (prev_slice.token.flag & DELIM_SPLIT_TAIL) != 0
-                                && prev_slice.token.rule == token.rule
-                                && prev_slice.token.group == token.group
-                            {
-                                if token.can_close && local_floors == 0 {
-                                    let (want_o, want_w) = delim_close_compat_masks(*token);
-                                    exposed_delim |= want_o;
-                                    if !scope_wb {
-                                        exposed_word |= want_w;
-                                    }
-                                }
-                                if prev_slice.rem_len == 1
-                                    && min_take == 2
-                                    && token.can_close
-                                    && rem >= 1
-                                {
-                                    if let Some(matched) =
-                                        match_delim_closer(&before_prev, *token, 2)
-                                    {
-                                        seam_closer = Some((prev_slice, matched));
+                    RelLexItem::BracketClose { ord, .. } => {
+                        let is_formed = find_local_close(&p_lex.local_formed, *ord).is_some()
+                            || find_cross_close(&p_lex.cross_closes, *ord).is_some();
+                        if is_formed {
+                            if let Some((_, _, _, inner_wb)) = floor_buf.pop() {
+                                local_floors -= 1;
+                                if inner_wb {
+                                    had_any_wb = true;
+                                    if let Some(parent) = floor_buf.last_mut() {
+                                        parent.3 = true;
                                     } else {
+                                        push_buffered_word_break(&cur_entries, &mut delim_tail);
                                         if local_floors == 0 {
-                                            let (want_o, want_w) = delim_close_compat_masks(*token);
-                                            past_exposed_delim |= want_o;
-                                            if !scope_wb {
-                                                past_exposed_word |= want_w;
+                                            scope_wb = true;
+                                            if delim_stats(&cur_entries).top_delim_count
+                                                + delim_tail_count
+                                                == base_untouched_delims
+                                            {
+                                                lead_wb = true;
                                             }
                                         }
-                                        skip_close = true;
                                     }
-                                } else {
-                                    skip_close = true;
+                                }
+                            } else if local_floors > 0 {
+                                flush_delim_tail(
+                                    &mut cur_entries,
+                                    &mut delim_tail,
+                                    &mut delim_tail_count,
+                                );
+                                if let Some((below, _, _, inner_wb)) =
+                                    split_last_scope_floor(&cur_entries)
+                                {
+                                    local_floors -= 1;
+                                    cur_entries = below;
+                                    if inner_wb {
+                                        push_buffered_word_break(&cur_entries, &mut delim_tail);
+                                        had_any_wb = true;
+                                        if local_floors == 0 {
+                                            scope_wb = true;
+                                            if delim_stats(&cur_entries).top_delim_count
+                                                + delim_tail_count
+                                                == base_untouched_delims
+                                            {
+                                                lead_wb = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                flush_delim_tail(
+                                    &mut cur_entries,
+                                    &mut delim_tail,
+                                    &mut delim_tail_count,
+                                );
+                                let avail_floors = delim_stats(&cur_entries).floor_count;
+                                if deferred_pops < avail_floors {
+                                    deferred_pops += 1;
+                                }
+                            }
+                        } else {
+                            flush_pops!();
+                            if let Some(top) = floor_buf.last_mut() {
+                                if top.2 .2 > 0 {
+                                    top.2 .2 -= 1;
+                                }
+                            } else {
+                                if local_floors == 0 {
+                                    probes_inherited_floor = true;
+                                }
+                                flush_delim_tail(
+                                    &mut cur_entries,
+                                    &mut delim_tail,
+                                    &mut delim_tail_count,
+                                );
+                                if let Some((sp_s, seen_m, depth)) =
+                                    peek_last_scope_floor_meta(&cur_entries)
+                                {
+                                    if depth > 0 {
+                                        if let Some(next_t) = set_last_scope_floor_meta(
+                                            &cur_entries,
+                                            false,
+                                            (sp_s, seen_m, depth - 1),
+                                        ) {
+                                            cur_entries = next_t;
+                                            if local_floors == 0 {
+                                                mutates_inherited_floor = true;
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
-
-                    loop {
-                        enum StepKind {
-                            Seam(StackDelim, super::pair::MatchedDelim),
-                            Tail {
-                                idx: usize,
-                                open: StackDelim,
-                                take: usize,
-                                inner_had_word_break: bool,
-                            },
-                            Tree(super::pair::MatchedDelim),
+                    RelLexItem::DelimRun { ord, rel, token } => {
+                        flush_pops!();
+                        if !floor_buf.is_empty() {
+                            flush_delim_tail(
+                                &mut cur_entries,
+                                &mut delim_tail,
+                                &mut delim_tail_count,
+                            );
+                            flush_floor_buf(&mut cur_entries, &mut floor_buf);
                         }
-                        let step_match = if let Some((prev_s, m)) = seam_closer.take() {
-                            rem -= 1;
-                            Some(StepKind::Seam(prev_s, m))
-                        } else if !skip_close && token.can_close && rem >= min_take {
-                            let mut tail_res = match_tail_delim(&delim_tail, *token, rem);
-                            if matches!(
-                                tail_res,
-                                TailMatch::NeedBase {
-                                    must_flush: false,
-                                    ..
-                                }
-                            ) {
-                                let (want_o, want_w) = delim_close_compat_masks(*token);
-                                let is_w = (token.flag & super::pair::DELIM_WORD_INNER) != 0;
-                                let r_st = delim_stats(&cur_entries);
-                                let has_cand = if is_w {
-                                    (r_st.top_word_open_mask & want_w) != 0
-                                } else {
-                                    (r_st.top_open_mask & want_o) != 0
-                                };
-                                if has_cand
-                                    && pull_base_delim_tail(
-                                        &mut cur_entries,
-                                        &mut delim_tail,
-                                        &mut delim_tail_count,
-                                    )
+                        let mut rem = rel.end.saturating_sub(rel.start);
+                        let min_take = if (token.flag & DELIM_MIN_TWO) != 0 {
+                            2
+                        } else {
+                            1
+                        };
+                        let max_take = if (token.flag & DELIM_MAX_TWO) != 0 {
+                            2
+                        } else {
+                            min_take
+                        };
+                        let is_cont = (token.flag & DELIM_CONT_RUN) != 0;
+                        let is_split_tail = (token.flag & DELIM_SPLIT_TAIL) != 0;
+                        let cont_prev_owner = (is_cont && rel.start == 0 && b_idx > 0)
+                            .then(|| pieces.piece_at(b_idx - 1).owner);
+                        let mut close_sub = 0usize;
+                        let mut skip_close = false;
+                        let mut exhausted_close = !token.can_close;
+                        let mut seam_closer: Option<(StackDelim, super::pair::MatchedDelim)> = None;
+
+                        if let Some(expected_prev_owner) = cont_prev_owner {
+                            flush_delim_tail(
+                                &mut cur_entries,
+                                &mut delim_tail,
+                                &mut delim_tail_count,
+                            );
+                            if let Some((before_prev, prev_slice)) = peek_top_delim(&cur_entries) {
+                                if prev_slice.piece_owner == expected_prev_owner
+                                    && (prev_slice.token.flag & DELIM_SPLIT_TAIL) != 0
+                                    && prev_slice.token.rule == token.rule
+                                    && prev_slice.token.group == token.group
                                 {
-                                    tail_res = match_tail_delim(&delim_tail, *token, rem);
-                                }
-                            }
-                            match tail_res {
-                                TailMatch::Hit {
-                                    idx,
-                                    open,
-                                    take,
-                                    inner_had_word_break,
-                                } => {
-                                    rem -= take;
-                                    Some(StepKind::Tail {
-                                        idx,
-                                        open,
-                                        take,
-                                        inner_had_word_break,
-                                    })
-                                }
-                                TailMatch::Blocked => {
-                                    if local_floors == 0 {
+                                    if token.can_close && local_floors == 0 {
                                         let (want_o, want_w) = delim_close_compat_masks(*token);
                                         exposed_delim |= want_o;
                                         if !scope_wb {
                                             exposed_word |= want_w;
                                         }
-                                        if delim_stats(&cur_entries).top_delim_count
-                                            + delim_tail_count
-                                            <= base_untouched_delims
-                                        {
-                                            past_exposed_delim |= want_o;
-                                            if !scope_wb {
-                                                past_exposed_word |= want_w;
-                                            }
-                                        }
                                     }
-                                    None
-                                }
-                                TailMatch::NeedBase {
-                                    must_flush,
-                                    tail_had_word_break,
-                                } => {
-                                    if must_flush {
-                                        flush_delim_tail(
-                                            &mut cur_entries,
-                                            &mut delim_tail,
-                                            &mut delim_tail_count,
-                                        );
-                                    }
-                                    if let Some(mut m) =
-                                        match_delim_closer(&cur_entries, *token, rem)
+                                    if (prev_slice.token.flag & DELIM_SEAM_CLOSER) != 0
+                                        && prev_slice.rem_len == 1
+                                        && token.can_close
+                                        && rem >= 1
                                     {
-                                        if !must_flush {
-                                            m.inner_had_word_break |= tail_had_word_break;
-                                            delim_tail.clear();
-                                            delim_tail_count = 0;
-                                        }
-                                        rem -= m.take;
-                                        Some(StepKind::Tree(m))
-                                    } else {
-                                        if local_floors == 0 {
-                                            let (want_o, want_w) = delim_close_compat_masks(*token);
-                                            exposed_delim |= want_o;
-                                            past_exposed_delim |= want_o;
-                                            if !scope_wb {
-                                                exposed_word |= want_w;
-                                                past_exposed_word |= want_w;
+                                        if let Some(matched) =
+                                            match_delim_closer(&before_prev, *token, 2)
+                                        {
+                                            seam_closer = Some((prev_slice, matched));
+                                        } else {
+                                            if local_floors == 0 {
+                                                let (want_o, want_w) =
+                                                    delim_close_compat_masks(*token);
+                                                past_exposed_delim |= want_o;
+                                                if !scope_wb {
+                                                    past_exposed_word |= want_w;
+                                                }
                                             }
+                                            if !token.can_open {
+                                                cur_entries = before_prev;
+                                                if local_floors == 0 {
+                                                    let before_c =
+                                                        delim_stats(&cur_entries).top_delim_count;
+                                                    if before_c < base_untouched_delims {
+                                                        base_untouched_delims = before_c;
+                                                    }
+                                                }
+                                            }
+                                            skip_close = true;
+                                            exhausted_close = true;
                                         }
-                                        None
+                                    } else {
+                                        skip_close = true;
+                                        exhausted_close = true;
                                     }
-                                }
-                            }
-                        } else {
-                            None
-                        };
-                        let Some(step_kind) = step_match else {
-                            break;
-                        };
-
-                        let (
-                            seam_prev_opt,
-                            tail_idx_opt,
-                            before_open_opt,
-                            open,
-                            split_head,
-                            take,
-                            inner_had_wb,
-                        ) = match step_kind {
-                            StepKind::Seam(prev_s, m) => (
-                                Some(prev_s),
-                                None,
-                                Some(m.before_open),
-                                m.open,
-                                m.split_head,
-                                m.take,
-                                m.inner_had_word_break,
-                            ),
-                            StepKind::Tail {
-                                idx,
-                                open,
-                                take,
-                                inner_had_word_break,
-                            } => (
-                                None,
-                                Some(idx),
-                                None,
-                                open,
-                                None,
-                                take,
-                                inner_had_word_break,
-                            ),
-                            StepKind::Tree(m) => (
-                                None,
-                                None,
-                                Some(m.before_open),
-                                m.open,
-                                m.split_head,
-                                m.take,
-                                m.inner_had_word_break,
-                            ),
-                        };
-
-                        let tail_removed_d = if let Some(t_idx) = tail_idx_opt {
-                            let mut rd = 0u32;
-                            for elem in &delim_tail[t_idx..] {
-                                if matches!(**elem, super::probe::DelimEntry::Delim(_)) {
-                                    rd += 1;
-                                }
-                            }
-                            rd
-                        } else {
-                            0
-                        };
-
-                        if local_floors == 0 {
-                            let before_c_opt = if let Some(ref bo) = before_open_opt {
-                                Some(delim_stats(bo).top_delim_count)
-                            } else if tail_idx_opt.is_some() {
-                                Some(
-                                    delim_stats(&cur_entries).top_delim_count
-                                        + delim_tail_count.saturating_sub(tail_removed_d),
-                                )
-                            } else {
-                                None
-                            };
-                            if let Some(before_c) = before_c_opt {
-                                if before_c < base_untouched_delims {
-                                    let (want_o, want_w) = delim_close_compat_masks(*token);
-                                    exposed_delim |= want_o;
-                                    if !scope_wb {
-                                        exposed_word |= want_w;
-                                    }
-                                    base_untouched_delims = before_c;
                                 }
                             }
                         }
 
-                        let pair_state = resolve_delim_pair_state(
-                            &b_ctx,
-                            Some(SpanAhead::of(&fresh_ahead)),
-                            &vacant_ahead,
-                            open.token,
-                            *token,
-                            take,
-                            &mut sink_b,
-                        );
-                        let rank = pair_seq;
-                        pair_seq += 1;
-                        let c_sub = close_sub;
-                        close_sub += 1;
-
-                        let (open_head_owner, open_head_ord, op_slices, op_count) =
-                            if let Some(head) = split_head {
-                                (
-                                    head.piece_owner,
-                                    head.local_ord,
-                                    [(head, 1usize, 1u8), (open, 1usize, 2u8)],
-                                    2usize,
-                                )
+                        loop {
+                            enum StepKind {
+                                Seam(StackDelim, super::pair::MatchedDelim),
+                                Tail {
+                                    idx: usize,
+                                    open: StackDelim,
+                                    take: usize,
+                                    inner_had_word_break: bool,
+                                },
+                                Tree(super::pair::MatchedDelim),
+                            }
+                            let hold_for_seam = is_split_tail && max_take == 2;
+                            let can_step_close = !skip_close
+                                && !exhausted_close
+                                && token.can_close
+                                && (rem >= max_take || (!hold_for_seam && rem >= min_take));
+                            let step_match = if let Some((prev_s, m)) = seam_closer.take() {
+                                if m.take == 2 {
+                                    rem -= 1;
+                                }
+                                Some(StepKind::Seam(prev_s, m))
+                            } else if can_step_close {
+                                let mut tail_res = match_tail_delim(&delim_tail, *token, rem);
+                                if matches!(
+                                    tail_res,
+                                    TailMatch::NeedBase {
+                                        must_flush: false,
+                                        ..
+                                    }
+                                ) {
+                                    let (want_o, want_w) = delim_close_compat_masks(*token);
+                                    let is_w = (token.flag & super::pair::DELIM_WORD_INNER) != 0;
+                                    let r_st = delim_stats(&cur_entries);
+                                    let has_cand = if is_w {
+                                        (r_st.top_word_open_mask & want_w) != 0
+                                    } else {
+                                        (r_st.top_open_mask & want_o) != 0
+                                    };
+                                    if has_cand
+                                        && pull_base_delim_tail(
+                                            &mut cur_entries,
+                                            &mut delim_tail,
+                                            &mut delim_tail_count,
+                                        )
+                                    {
+                                        tail_res = match_tail_delim(&delim_tail, *token, rem);
+                                    }
+                                }
+                                match tail_res {
+                                    TailMatch::Hit {
+                                        idx,
+                                        open,
+                                        take,
+                                        inner_had_word_break,
+                                    } => {
+                                        rem -= take;
+                                        Some(StepKind::Tail {
+                                            idx,
+                                            open,
+                                            take,
+                                            inner_had_word_break,
+                                        })
+                                    }
+                                    TailMatch::Blocked => {
+                                        exhausted_close = true;
+                                        if local_floors == 0 {
+                                            let (want_o, want_w) = delim_close_compat_masks(*token);
+                                            exposed_delim |= want_o;
+                                            if !scope_wb {
+                                                exposed_word |= want_w;
+                                            }
+                                            if delim_stats(&cur_entries).top_delim_count
+                                                + delim_tail_count
+                                                <= base_untouched_delims
+                                            {
+                                                past_exposed_delim |= want_o;
+                                                if !scope_wb {
+                                                    past_exposed_word |= want_w;
+                                                }
+                                            }
+                                        }
+                                        None
+                                    }
+                                    TailMatch::NeedBase {
+                                        must_flush,
+                                        tail_had_word_break,
+                                    } => {
+                                        if must_flush {
+                                            flush_delim_tail(
+                                                &mut cur_entries,
+                                                &mut delim_tail,
+                                                &mut delim_tail_count,
+                                            );
+                                        }
+                                        if let Some(mut m) =
+                                            match_delim_closer(&cur_entries, *token, rem)
+                                        {
+                                            if !must_flush {
+                                                m.inner_had_word_break |= tail_had_word_break;
+                                                delim_tail.clear();
+                                                delim_tail_count = 0;
+                                            }
+                                            rem -= m.take;
+                                            Some(StepKind::Tree(m))
+                                        } else {
+                                            exhausted_close = true;
+                                            if local_floors == 0 {
+                                                let (want_o, want_w) =
+                                                    delim_close_compat_masks(*token);
+                                                exposed_delim |= want_o;
+                                                past_exposed_delim |= want_o;
+                                                if !scope_wb {
+                                                    exposed_word |= want_w;
+                                                    past_exposed_word |= want_w;
+                                                }
+                                            }
+                                            None
+                                        }
+                                    }
+                                }
                             } else {
-                                (
-                                    open.piece_owner,
-                                    open.local_ord,
-                                    [(open, take, 0u8), (open, 0, 0)],
-                                    1usize,
-                                )
+                                None
+                            };
+                            let Some(step_kind) = step_match else {
+                                break;
                             };
 
-                        if let Some(prev_s) = seam_prev_opt {
-                            let seam_sub = 10_000 + c_sub;
-                            local_uses.push(PieceDelimUse {
-                                delim_ord: *ord,
-                                sub_rank: rank,
-                                take: 1,
-                                is_open: false,
-                                split_part: 2,
-                                rule: pair_state.rule,
-                                state: pair_state,
-                                far_peer: None,
-                                cause_owner: None,
-                            });
-                            cross_d_closes.push((
-                                *ord,
-                                seam_sub,
-                                prev_s.piece_owner,
-                                prev_s.local_ord,
-                            ));
-                            if let Some(prev_idx) = lookup_owner_idx(prev_s.piece_owner) {
-                                let p_list =
-                                    remote_open_updates.entry(prev_idx).or_insert_with(|| {
-                                        piece_delim_uses
-                                            .get(&prev_idx)
-                                            .cloned()
-                                            .or_else(|| {
-                                                pieces
-                                                    .piece_at(prev_idx)
-                                                    .prior
-                                                    .map(|p| p.delim_uses.clone())
-                                            })
-                                            .unwrap_or_default()
-                                    });
-                                let next_r = p_list.len() + 10_000 + rank;
-                                p_list.push(PieceDelimUse {
-                                    delim_ord: prev_s.local_ord,
-                                    sub_rank: next_r,
-                                    take: 1,
-                                    is_open: false,
-                                    split_part: 1,
-                                    rule: pair_state.rule,
-                                    state: pair_state,
-                                    far_peer: (open_head_owner != prev_s.piece_owner).then_some((
-                                        open_head_owner,
-                                        open_head_ord,
-                                        seam_sub,
-                                    )),
-                                    cause_owner: Some(info.owner),
-                                });
-                            }
-                            for &(op_sd, op_take, op_part) in &op_slices[..op_count] {
-                                cross_d_closes.push((
-                                    *ord,
-                                    seam_sub,
-                                    op_sd.piece_owner,
-                                    op_sd.local_ord,
-                                ));
-                                if let Some(o_idx) = lookup_owner_idx(op_sd.piece_owner) {
-                                    let o_list =
-                                        remote_open_updates.entry(o_idx).or_insert_with(|| {
-                                            piece_delim_uses
-                                                .get(&o_idx)
-                                                .cloned()
-                                                .or_else(|| {
-                                                    pieces
-                                                        .piece_at(o_idx)
-                                                        .prior
-                                                        .map(|p| p.delim_uses.clone())
-                                                })
-                                                .unwrap_or_default()
-                                        });
-                                    let next_r = o_list.len() + 10_000 + rank;
-                                    o_list.push(PieceDelimUse {
-                                        delim_ord: op_sd.local_ord,
-                                        sub_rank: next_r,
-                                        take: op_take,
-                                        is_open: true,
-                                        split_part: op_part,
-                                        rule: pair_state.rule,
-                                        state: pair_state,
-                                        far_peer: (op_sd.piece_owner != prev_s.piece_owner)
-                                            .then_some((
-                                                prev_s.piece_owner,
-                                                prev_s.local_ord,
-                                                seam_sub,
-                                            )),
-                                        cause_owner: Some(info.owner),
-                                    });
+                            let (
+                                seam_prev_opt,
+                                tail_idx_opt,
+                                before_open_opt,
+                                open,
+                                split_head,
+                                take,
+                                inner_had_wb,
+                            ) = match step_kind {
+                                StepKind::Seam(prev_s, m) => (
+                                    Some(prev_s),
+                                    None,
+                                    Some(m.before_open),
+                                    m.open,
+                                    m.split_head,
+                                    m.take,
+                                    m.inner_had_word_break,
+                                ),
+                                StepKind::Tail {
+                                    idx,
+                                    open,
+                                    take,
+                                    inner_had_word_break,
+                                } => (
+                                    None,
+                                    Some(idx),
+                                    None,
+                                    open,
+                                    None,
+                                    take,
+                                    inner_had_word_break,
+                                ),
+                                StepKind::Tree(m) => (
+                                    None,
+                                    None,
+                                    Some(m.before_open),
+                                    m.open,
+                                    m.split_head,
+                                    m.take,
+                                    m.inner_had_word_break,
+                                ),
+                            };
+
+                            let tail_removed_d = if let Some(t_idx) = tail_idx_opt {
+                                let mut rd = 0u32;
+                                for elem in &delim_tail[t_idx..] {
+                                    if matches!(**elem, super::probe::DelimEntry::Delim(_)) {
+                                        rd += 1;
+                                    }
+                                }
+                                rd
+                            } else {
+                                0
+                            };
+
+                            if local_floors == 0 {
+                                let before_c_opt = if let Some(ref bo) = before_open_opt {
+                                    Some(delim_stats(bo).top_delim_count)
+                                } else if tail_idx_opt.is_some() {
+                                    Some(
+                                        delim_stats(&cur_entries).top_delim_count
+                                            + delim_tail_count.saturating_sub(tail_removed_d),
+                                    )
+                                } else {
+                                    None
+                                };
+                                if let Some(before_c) = before_c_opt {
+                                    if before_c < base_untouched_delims {
+                                        let (want_o, want_w) = delim_close_compat_masks(*token);
+                                        exposed_delim |= want_o;
+                                        if !scope_wb {
+                                            exposed_word |= want_w;
+                                        }
+                                        base_untouched_delims = before_c;
+                                    }
                                 }
                             }
-                        } else {
-                            local_uses.push(PieceDelimUse {
-                                delim_ord: *ord,
-                                sub_rank: rank,
+
+                            let pair_state = resolve_delim_pair_state(
+                                &b_ctx,
+                                Some(SpanAhead::of(&fresh_ahead)),
+                                &vacant_ahead,
+                                open.token,
+                                *token,
                                 take,
-                                is_open: false,
-                                split_part: 0,
-                                rule: pair_state.rule,
-                                state: pair_state,
-                                far_peer: (open_head_owner != info.owner).then_some((
-                                    open_head_owner,
-                                    open_head_ord,
-                                    c_sub,
-                                )),
-                                cause_owner: None,
-                            });
-                            for &(op_sd, op_take, op_part) in &op_slices[..op_count] {
-                                if op_sd.piece_owner == info.owner {
+                                &mut sink_b,
+                            );
+                            let rank = pair_seq;
+                            pair_seq += 1;
+                            let c_sub = close_sub;
+                            close_sub += 1;
+
+                            let (open_head_owner, open_head_ord, op_slices, op_count) =
+                                if let Some(head) = split_head {
+                                    (
+                                        head.piece_owner,
+                                        head.local_ord,
+                                        [(head, 1usize, 1u8), (open, 1usize, 2u8)],
+                                        2usize,
+                                    )
+                                } else {
+                                    (
+                                        open.piece_owner,
+                                        open.local_ord,
+                                        [(open, take, 0u8), (open, 0, 0)],
+                                        1usize,
+                                    )
+                                };
+
+                            if let Some(prev_s) = seam_prev_opt {
+                                let seam_sub = 10_000 + c_sub;
+                                let prev_part = if take == 2 {
                                     local_uses.push(PieceDelimUse {
-                                        delim_ord: op_sd.local_ord,
+                                        delim_ord: *ord,
                                         sub_rank: rank,
-                                        take: op_take,
-                                        is_open: true,
-                                        split_part: op_part,
+                                        take: 1,
+                                        is_open: false,
+                                        split_part: 2,
                                         rule: pair_state.rule,
                                         state: pair_state,
                                         far_peer: None,
                                         cause_owner: None,
                                     });
+                                    1u8
                                 } else {
+                                    0u8
+                                };
+                                cross_d_closes.push((
+                                    *ord,
+                                    seam_sub,
+                                    prev_s.piece_owner,
+                                    prev_s.local_ord,
+                                ));
+                                if let Some(prev_idx) = lookup_owner_idx(prev_s.piece_owner) {
+                                    sent_remote.push((
+                                        prev_idx,
+                                        PieceDelimUse {
+                                            delim_ord: prev_s.local_ord,
+                                            sub_rank: 10_000 + rank,
+                                            take: 1,
+                                            is_open: false,
+                                            split_part: prev_part,
+                                            rule: pair_state.rule,
+                                            state: pair_state,
+                                            far_peer: (open_head_owner != prev_s.piece_owner)
+                                                .then_some((
+                                                    open_head_owner,
+                                                    open_head_ord,
+                                                    seam_sub,
+                                                )),
+                                            cause_owner: Some(info.owner),
+                                        },
+                                    ));
+                                }
+                                for &(op_sd, op_take, op_part) in &op_slices[..op_count] {
                                     cross_d_closes.push((
                                         *ord,
-                                        c_sub,
+                                        seam_sub,
                                         op_sd.piece_owner,
                                         op_sd.local_ord,
                                     ));
                                     if let Some(o_idx) = lookup_owner_idx(op_sd.piece_owner) {
-                                        let o_list =
-                                            remote_open_updates.entry(o_idx).or_insert_with(|| {
-                                                piece_delim_uses
-                                                    .get(&o_idx)
-                                                    .cloned()
-                                                    .or_else(|| {
-                                                        pieces
-                                                            .piece_at(o_idx)
-                                                            .prior
-                                                            .map(|p| p.delim_uses.clone())
-                                                    })
-                                                    .unwrap_or_default()
-                                            });
-                                        let next_r = o_list.len() + 10_000 + rank;
-                                        o_list.push(PieceDelimUse {
+                                        sent_remote.push((
+                                            o_idx,
+                                            PieceDelimUse {
+                                                delim_ord: op_sd.local_ord,
+                                                sub_rank: 10_000 + rank,
+                                                take: op_take,
+                                                is_open: true,
+                                                split_part: op_part,
+                                                rule: pair_state.rule,
+                                                state: pair_state,
+                                                far_peer: (op_sd.piece_owner != prev_s.piece_owner)
+                                                    .then_some((
+                                                        prev_s.piece_owner,
+                                                        prev_s.local_ord,
+                                                        seam_sub,
+                                                    )),
+                                                cause_owner: Some(info.owner),
+                                            },
+                                        ));
+                                    }
+                                }
+                            } else {
+                                local_uses.push(PieceDelimUse {
+                                    delim_ord: *ord,
+                                    sub_rank: rank,
+                                    take,
+                                    is_open: false,
+                                    split_part: 0,
+                                    rule: pair_state.rule,
+                                    state: pair_state,
+                                    far_peer: (open_head_owner != info.owner).then_some((
+                                        open_head_owner,
+                                        open_head_ord,
+                                        c_sub,
+                                    )),
+                                    cause_owner: None,
+                                });
+                                for &(op_sd, op_take, op_part) in &op_slices[..op_count] {
+                                    if op_sd.piece_owner == info.owner {
+                                        local_uses.push(PieceDelimUse {
                                             delim_ord: op_sd.local_ord,
-                                            sub_rank: next_r,
+                                            sub_rank: rank,
                                             take: op_take,
                                             is_open: true,
                                             split_part: op_part,
                                             rule: pair_state.rule,
                                             state: pair_state,
-                                            far_peer: Some((info.owner, *ord, c_sub)),
-                                            cause_owner: Some(info.owner),
+                                            far_peer: None,
+                                            cause_owner: None,
                                         });
+                                    } else {
+                                        cross_d_closes.push((
+                                            *ord,
+                                            c_sub,
+                                            op_sd.piece_owner,
+                                            op_sd.local_ord,
+                                        ));
+                                        if let Some(o_idx) = lookup_owner_idx(op_sd.piece_owner) {
+                                            sent_remote.push((
+                                                o_idx,
+                                                PieceDelimUse {
+                                                    delim_ord: op_sd.local_ord,
+                                                    sub_rank: 10_000 + rank,
+                                                    take: op_take,
+                                                    is_open: true,
+                                                    split_part: op_part,
+                                                    rule: pair_state.rule,
+                                                    state: pair_state,
+                                                    far_peer: Some((info.owner, *ord, c_sub)),
+                                                    cause_owner: Some(info.owner),
+                                                },
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+
+                            let touched_entry = if let Some(next_tree) = before_open_opt {
+                                let touched = local_floors == 0
+                                    && delim_stats(&next_tree).top_delim_count < base_entry_delims;
+                                cur_entries = next_tree;
+                                touched
+                            } else if let Some(t_idx) = tail_idx_opt {
+                                delim_tail.truncate(t_idx);
+                                delim_tail_count -= tail_removed_d;
+                                local_floors == 0
+                                    && (delim_stats(&cur_entries).top_delim_count
+                                        + delim_tail_count)
+                                        < base_entry_delims
+                            } else {
+                                false
+                            };
+
+                            if let Some(head) = split_head {
+                                let head_left = head.rem_len.saturating_sub(1);
+                                let keep_head = head.token.can_open
+                                    && (head_left >= min_take
+                                        || (head_left > 0
+                                            && (head.token.flag & DELIM_CONT_RUN) != 0));
+                                if keep_head {
+                                    delim_tail.push(std::sync::Arc::new(
+                                        super::probe::DelimEntry::Delim(StackDelim {
+                                            rem_len: head_left,
+                                            token: PairToken {
+                                                flag: head.token.flag & !DELIM_SPLIT_TAIL,
+                                                ..head.token
+                                            },
+                                            ..head
+                                        }),
+                                    ));
+                                    delim_tail_count += 1;
+                                }
+                            } else {
+                                let open_left = open.rem_len.saturating_sub(take);
+                                let keep_open = open.token.can_open
+                                    && (open_left >= min_take
+                                        || (open_left > 0
+                                            && (open.token.flag & DELIM_CONT_RUN) != 0));
+                                if keep_open {
+                                    delim_tail.push(std::sync::Arc::new(
+                                        super::probe::DelimEntry::Delim(StackDelim {
+                                            rem_len: open_left,
+                                            token: PairToken {
+                                                flag: open.token.flag & !DELIM_SPLIT_TAIL,
+                                                ..open.token
+                                            },
+                                            ..open
+                                        }),
+                                    ));
+                                    delim_tail_count += 1;
+                                }
+                            }
+                            if inner_had_wb {
+                                push_buffered_word_break(&cur_entries, &mut delim_tail);
+                                had_any_wb = true;
+                                if local_floors == 0 && !touched_entry {
+                                    scope_wb = true;
+                                    if delim_stats(&cur_entries).top_delim_count + delim_tail_count
+                                        == base_untouched_delims
+                                    {
+                                        lead_wb = true;
                                     }
                                 }
                             }
                         }
 
-                        let touched_entry = if let Some(next_tree) = before_open_opt {
-                            let touched = local_floors == 0
-                                && delim_stats(&next_tree).top_delim_count < base_entry_delims;
-                            cur_entries = next_tree;
-                            touched
-                        } else if let Some(t_idx) = tail_idx_opt {
-                            delim_tail.truncate(t_idx);
-                            delim_tail_count -= tail_removed_d;
-                            local_floors == 0
-                                && (delim_stats(&cur_entries).top_delim_count + delim_tail_count)
-                                    < base_entry_delims
-                        } else {
-                            false
-                        };
-
-                        if let Some(head) = split_head {
-                            let head_left = head.rem_len.saturating_sub(1);
-                            let keep_head = head.token.can_open
-                                && (head_left >= min_take
-                                    || (head_left > 0 && (head.token.flag & DELIM_CONT_RUN) != 0));
-                            if keep_head {
-                                delim_tail.push(std::sync::Arc::new(
-                                    super::probe::DelimEntry::Delim(StackDelim {
-                                        rem_len: head_left,
-                                        token: PairToken {
-                                            flag: head.token.flag & !DELIM_SPLIT_TAIL,
-                                            ..head.token
-                                        },
-                                        ..head
-                                    }),
-                                ));
-                                delim_tail_count += 1;
+                        let hold_seam_closer =
+                            !exhausted_close && is_split_tail && max_take == 2 && rem == 1;
+                        let push_open = exhausted_close
+                            && token.can_open
+                            && (rem >= min_take || (rem > 0 && (is_split_tail || skip_close)));
+                        if hold_seam_closer || push_open {
+                            let mut pushed_tok = *token;
+                            if hold_seam_closer {
+                                pushed_tok.flag |= DELIM_SEAM_CLOSER;
                             }
-                        } else {
-                            let open_left = open.rem_len.saturating_sub(take);
-                            let keep_open = open.token.can_open
-                                && (open_left >= min_take
-                                    || (open_left > 0 && (open.token.flag & DELIM_CONT_RUN) != 0));
-                            if keep_open {
-                                delim_tail.push(std::sync::Arc::new(
-                                    super::probe::DelimEntry::Delim(StackDelim {
-                                        rem_len: open_left,
-                                        token: PairToken {
-                                            flag: open.token.flag & !DELIM_SPLIT_TAIL,
-                                            ..open.token
-                                        },
-                                        ..open
-                                    }),
-                                ));
-                                delim_tail_count += 1;
+                            delim_tail.push(std::sync::Arc::new(super::probe::DelimEntry::Delim(
+                                StackDelim {
+                                    piece_owner: info.owner,
+                                    local_ord: *ord,
+                                    rem_len: rem,
+                                    token: pushed_tok,
+                                    prev_owner: cont_prev_owner,
+                                },
+                            )));
+                            delim_tail_count += 1;
+                        }
+                    }
+                }
+            }
+            flush_pops!();
+            flush_delim_tail(&mut cur_entries, &mut delim_tail, &mut delim_tail_count);
+            flush_floor_buf(&mut cur_entries, &mut floor_buf);
+
+            if p_lex.tail_veiled_splits_sec {
+                if local_floors == 0 {
+                    probes_inherited_floor = true;
+                }
+                if let Some((true, false, 0)) = peek_last_scope_floor_meta(&cur_entries) {
+                    if let Some(next_t) =
+                        set_last_scope_floor_meta(&cur_entries, true, (true, true, 0))
+                    {
+                        cur_entries = next_t;
+                        if local_floors == 0 {
+                            base_untouched_delims = 0;
+                            mutates_inherited_floor = true;
+                        }
+                    }
+                }
+            }
+            if p_lex.tail_veiled_word_break {
+                cur_entries = push_idempotent_word_break(&cur_entries);
+                had_any_wb = true;
+                if local_floors == 0
+                    && delim_stats(&cur_entries).top_delim_count == base_untouched_delims
+                {
+                    lead_wb = true;
+                }
+            }
+
+            let p_popped_delims = base_entry_delims.saturating_sub(base_untouched_delims);
+            let cut_idx = if p_popped_delims == 0 {
+                base_scope_stack.count()
+            } else {
+                delim_prefix_item_count(&base_scope_stack, base_untouched_delims)
+            };
+            let p_pushed = cur_entries.suffix(cut_idx.min(cur_entries.count()));
+            let d_tr = DelimTransfer {
+                is_non_vacant: true,
+                mutates_floor_meta: mutates_inherited_floor,
+                probes_floor_meta: mutates_inherited_floor || probes_inherited_floor,
+                popped_floors,
+                lead_wb,
+                had_wb: had_any_wb,
+                flow: DelimFlow {
+                    popped_delims: p_popped_delims,
+                    exposed_delim_close_mask: exposed_delim,
+                    exposed_word_close_mask: exposed_word,
+                    past_popped_delim_close_mask: past_exposed_delim,
+                    past_popped_word_close_mask: past_exposed_word,
+                },
+                pushed: p_pushed,
+            };
+            let next_delim_state = DelimState {
+                entries: cur_entries,
+            };
+            (
+                d_tr,
+                local_uses,
+                cross_d_closes,
+                next_delim_state,
+                sent_remote,
+            )
+        };
+
+        let mut touched_open_idxs: Vec<usize> = Vec::new();
+        for old_o_owner in old_open_owners {
+            if let Some(o_idx) = lookup_owner_idx(old_o_owner) {
+                if touched_open_idxs.last() != Some(&o_idx) {
+                    touched_open_idxs.push(o_idx);
+                }
+            } else {
+                push_external_owner(external_owners, old_o_owner);
+            }
+        }
+        for &(pi, _) in &sent_remote {
+            if touched_open_idxs.last() != Some(&pi) {
+                touched_open_idxs.push(pi);
+            }
+        }
+        if touched_open_idxs.len() > 1 {
+            touched_open_idxs.sort_unstable();
+            touched_open_idxs.dedup();
+        }
+        for o_idx in touched_open_idxs {
+            let mut same_remote = false;
+            let mut cached_o_prior: Option<std::sync::Arc<PieceInlineCache>> = None;
+            if o_idx != b_idx
+                && !remote_open_updates.contains_key(&o_idx)
+                && !piece_delim_uses.contains_key(&o_idx)
+            {
+                cached_o_prior = pieces.piece_at(o_idx).prior;
+                if let Some(ref o_pr) = cached_o_prior {
+                    let old_list = &o_pr.delim_uses;
+                    let mut new_cnt = 0usize;
+                    let mut all_canon = true;
+                    for &(pi, ref nu) in &sent_remote {
+                        if pi == o_idx {
+                            new_cnt += 1;
+                            if !nu.is_open || nu.far_peer.is_none() {
+                                all_canon = false;
+                                break;
                             }
                         }
-                        if inner_had_wb {
-                            push_buffered_word_break(&cur_entries, &mut delim_tail);
-                            had_any_wb = true;
-                            if local_floors == 0 && !touched_entry {
-                                scope_wb = true;
-                                if delim_stats(&cur_entries).top_delim_count + delim_tail_count
-                                    == base_untouched_delims
-                                {
-                                    lead_wb = true;
+                    }
+                    if all_canon {
+                        let mut old_cnt = 0usize;
+                        let mut co_live = true;
+                        let mut last_fo: Option<(OwnerId, bool)> = None;
+                        for u in old_list {
+                            if u.cause_owner == Some(info.owner) {
+                                old_cnt += 1;
+                            }
+                            if u.is_open {
+                                if let Some((fo, _, _)) = u.far_peer {
+                                    if fo != info.owner {
+                                        let fo_ok = match last_fo {
+                                            Some((prev_fo, prev_ok)) if prev_fo == fo => prev_ok,
+                                            _ => {
+                                                let ok = lookup_owner_idx(fo).is_some();
+                                                last_fo = Some((fo, ok));
+                                                ok
+                                            }
+                                        };
+                                        if !fo_ok {
+                                            co_live = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if co_live && old_cnt == new_cnt {
+                            same_remote = true;
+                            for &(pi, ref nu) in &sent_remote {
+                                if pi != o_idx {
+                                    continue;
+                                }
+                                let lo = old_list.partition_point(|u| u.delim_ord < nu.delim_ord);
+                                let matched = old_list[lo..]
+                                    .iter()
+                                    .take_while(|u| u.delim_ord == nu.delim_ord)
+                                    .any(|cand| {
+                                        cand.cause_owner == nu.cause_owner
+                                            && cand.is_open == nu.is_open
+                                            && cand.take == nu.take
+                                            && cand.split_part == nu.split_part
+                                            && cand.rule == nu.rule
+                                            && cand.state == nu.state
+                                            && cand.far_peer == nu.far_peer
+                                    });
+                                if !matched {
+                                    same_remote = false;
+                                    break;
                                 }
                             }
                         }
                     }
-
-                    let push_rem = (token.can_open && rem >= min_take)
-                        || (rem > 0 && is_split_tail && (token.can_open || token.can_close))
-                        || (rem > 0 && is_cont && token.can_open);
-                    if push_rem {
-                        delim_tail.push(std::sync::Arc::new(super::probe::DelimEntry::Delim(
-                            StackDelim {
-                                piece_owner: info.owner,
-                                local_ord: *ord,
-                                rem_len: rem,
-                                token: *token,
-                            },
-                        )));
-                        delim_tail_count += 1;
+                }
+            }
+            if !same_remote {
+                let o_list = remote_open_updates.entry(o_idx).or_insert_with(|| {
+                    piece_delim_uses
+                        .get(&o_idx)
+                        .cloned()
+                        .or_else(|| {
+                            cached_o_prior
+                                .or_else(|| pieces.piece_at(o_idx).prior)
+                                .map(|p| p.delim_uses.clone())
+                        })
+                        .unwrap_or_default()
+                });
+                o_list.retain(|u| u.cause_owner != Some(info.owner));
+                for &(pi, mut nu) in &sent_remote {
+                    if pi == o_idx {
+                        nu.sub_rank += o_list.len();
+                        o_list.push(nu);
                     }
                 }
             }
         }
-        flush_pops!();
-        flush_delim_tail(&mut cur_entries, &mut delim_tail, &mut delim_tail_count);
-        flush_floor_buf(&mut cur_entries, &mut floor_buf);
-
-        if p_lex.tail_veiled_splits_sec {
-            if let Some((true, false, 0)) = peek_last_scope_floor_meta(&cur_entries) {
-                if let Some(next_t) = set_last_scope_floor_meta(&cur_entries, true, (true, true, 0))
-                {
-                    cur_entries = next_t;
-                    if local_floors == 0 {
-                        base_untouched_delims = 0;
-                        mutates_inherited_floor = true;
-                    }
-                }
-            }
-        }
-        if p_lex.tail_veiled_word_break {
-            cur_entries = push_idempotent_word_break(&cur_entries);
-            had_any_wb = true;
-            if local_floors == 0
-                && delim_stats(&cur_entries).top_delim_count == base_untouched_delims
-            {
-                lead_wb = true;
-            }
-        }
-
-        let p_popped_delims = base_entry_delims.saturating_sub(base_untouched_delims);
-        let cut_idx = if p_popped_delims == 0 {
-            base_scope_stack.count()
-        } else {
-            delim_prefix_item_count(&base_scope_stack, base_untouched_delims)
-        };
-        let p_pushed = cur_entries.suffix(cut_idx.min(cur_entries.count()));
-        let d_tr = DelimTransfer {
-            is_non_vacant: true,
-            mutates_floor_meta: mutates_inherited_floor,
-            popped_floors,
-            lead_wb,
-            had_wb: had_any_wb,
-            flow: DelimFlow {
-                popped_delims: p_popped_delims,
-                exposed_delim_close_mask: exposed_delim,
-                exposed_word_close_mask: exposed_word,
-                past_popped_delim_close_mask: past_exposed_delim,
-                past_popped_word_close_mask: past_exposed_word,
-            },
-            pushed: p_pushed,
-        };
-        let next_delim_state = DelimState {
-            entries: cur_entries,
-        };
 
         if let Some(updated_remote_for_self) = remote_open_updates.remove(&b_idx) {
             // Merge any cross-piece opener uses recorded onto `b_idx` before `b_idx` ran.
@@ -10480,37 +8404,39 @@ pub fn update_inline_host_pieces(
         b_idx += 1;
     }
 
-    let canonicalize_delim_uses = |uses: &mut [PieceDelimUse]| {
+    let mut cross_order: Vec<((usize, u32, usize), usize)> = Vec::new();
+    let mut canonicalize_delim_uses = |uses: &mut [PieceDelimUse]| {
         let mut cached_owner: Option<(OwnerId, Option<usize>)> = None;
-        let mut cross_order: Vec<(usize, (usize, u32, usize))> = uses
-            .iter()
-            .enumerate()
-            .filter_map(|(ui, u)| {
-                if u.is_open {
-                    u.far_peer.map(|(fo, fo_ord, fo_sub)| {
-                        let fi_opt = match cached_owner {
-                            Some((prev_ow, prev_res)) if prev_ow == fo => prev_res,
-                            _ => {
-                                let res = pieces.piece_index_of_owner(fo);
-                                cached_owner = Some((fo, res));
-                                res
-                            }
-                        };
-                        let fi = fi_opt.unwrap_or(usize::MAX);
-                        (ui, (fi, fo_ord, fo_sub))
-                    })
-                } else {
-                    None
+        cross_order.clear();
+        for (ui, u) in uses.iter().enumerate() {
+            if u.is_open {
+                if let Some((fo, fo_ord, fo_sub)) = u.far_peer {
+                    let fi_opt = match cached_owner {
+                        Some((prev_ow, prev_res)) if prev_ow == fo => prev_res,
+                        _ => {
+                            let res = pieces.piece_index_of_owner(fo);
+                            cached_owner = Some((fo, res));
+                            res
+                        }
+                    };
+                    let fi = fi_opt.unwrap_or(usize::MAX);
+                    cross_order.push(((fi, fo_ord, fo_sub), ui));
                 }
-            })
-            .collect();
-        if !cross_order.is_empty() {
-            cross_order.sort_by_key(|&(_, k)| k);
-            for (rank_pos, (ui, _)) in cross_order.into_iter().enumerate() {
-                uses[ui].sub_rank = 10_000 + rank_pos;
             }
         }
-        uses.sort_by_key(|u| (u.delim_ord, u.is_open, u.split_part, u.sub_rank));
+        if !cross_order.is_empty() {
+            cross_order.sort_unstable();
+            for (rank_pos, &(_, ui)) in cross_order.iter().enumerate() {
+                uses[ui].sub_rank = 20_000 + rank_pos;
+            }
+        }
+        uses.sort_unstable_by(|a, b| {
+            a.delim_ord
+                .cmp(&b.delim_ord)
+                .then(a.is_open.cmp(&b.is_open))
+                .then(a.split_part.cmp(&b.split_part))
+                .then(a.sub_rank.cmp(&b.sub_rank))
+        });
     };
 
     let ran_b_sets: std::collections::BTreeSet<usize> =
@@ -10551,19 +8477,35 @@ pub fn update_inline_host_pieces(
         let ran_owner = ran_info.owner;
         if let Some(ref pr) = ran_info.prior {
             let mut pushed_ords: Option<Vec<(u32, usize)>> = None;
+            let mut cached_cause: Option<(OwnerId, Option<usize>)> = None;
+            let mut cached_far: Option<(usize, Option<std::sync::Arc<PieceInlineCache>>)> = None;
             for old_u in &pr.delim_uses {
                 if let Some(c_owner) = old_u.cause_owner {
-                    if let Some(c_idx) = pieces.piece_index_of_owner(c_owner) {
+                    let c_idx_opt = match cached_cause {
+                        Some((prev_ow, prev_idx)) if prev_ow == c_owner => prev_idx,
+                        _ => {
+                            let res = pieces.piece_index_of_owner(c_owner);
+                            cached_cause = Some((c_owner, res));
+                            res
+                        }
+                    };
+                    if let Some(c_idx) = c_idx_opt {
                         if !ran_b_sets.contains(&c_idx) {
-                            let has_back_link =
-                                pieces.piece_at(c_idx).prior.as_ref().is_some_and(|far_pr| {
-                                    far_pr
-                                        .cross_delim_closes
-                                        .iter()
-                                        .any(|&(_, _, o_ow, o_ord)| {
-                                            o_ow == ran_owner && o_ord == old_u.delim_ord
-                                        })
-                                });
+                            let far_prior_ref = match cached_far {
+                                Some((prev_ci, ref prev_pr)) if prev_ci == c_idx => prev_pr,
+                                _ => {
+                                    let p_pr = pieces.piece_at(c_idx).prior;
+                                    &cached_far.insert((c_idx, p_pr)).1
+                                }
+                            };
+                            let has_back_link = far_prior_ref.as_ref().is_some_and(|far_pr| {
+                                far_pr
+                                    .cross_delim_closes
+                                    .iter()
+                                    .any(|&(_, _, o_ow, o_ord)| {
+                                        o_ow == ran_owner && o_ord == old_u.delim_ord
+                                    })
+                            });
                             let still_pushed = if has_back_link {
                                 let ords = pushed_ords.get_or_insert_with(|| {
                                     let mut list = Vec::new();
@@ -10807,75 +8749,157 @@ pub fn update_inline_host_pieces(
         if idx == 0 || idx >= count || in_init_unveiled(idx) {
             return false;
         }
-        let info = pieces.piece_at(idx);
-        let b_lo = info.bounds.start;
-        let p_lex = lexed
-            .get(&idx)
-            .cloned()
-            .or_else(|| info.prior.as_ref().map(|p| std::sync::Arc::clone(&p.lex)));
-        let Some(p_lex) = p_lex else {
+        let first_info = pieces.piece_at(idx);
+        let Some(first_lex) = lexed.get(&idx).cloned().or_else(|| {
+            first_info
+                .prior
+                .as_ref()
+                .map(|p| std::sync::Arc::clone(&p.lex))
+        }) else {
             return false;
         };
-        let c_opens_ref = cross_opens_map
-            .get(&idx)
-            .or_else(|| info.prior.as_ref().map(|p| &p.cross_bra_opens));
-        for item in &p_lex.items {
-            match item {
-                RelLexItem::PlainText { rel, .. } => {
-                    let mut cur = text.cursor_in(Bounds::new(b_lo + rel.start, b_lo + rel.end));
-                    let mut all_ws = true;
-                    while let Some(b) = cur.peek() {
-                        if !matches!(b, b' ' | b'\t') {
-                            all_ws = false;
-                            break;
-                        }
-                        cur.step(1);
-                    }
-                    if !all_ws {
-                        return false;
-                    }
+        let mut cur_fusable = first_lex.entry_fusable_atom;
+        if cur_fusable == 0 {
+            return false;
+        }
+        let mut cur_k = idx;
+        while cur_k < count && !in_init_unveiled(cur_k) {
+            let info = pieces.piece_at(cur_k);
+            let b_lo = info.bounds.start;
+            let piece_len = info.bounds.end.saturating_sub(b_lo);
+            let Some(p_lex) = lexed
+                .get(&cur_k)
+                .cloned()
+                .or_else(|| info.prior.as_ref().map(|p| std::sync::Arc::clone(&p.lex)))
+            else {
+                return false;
+            };
+            if p_lex.is_veiled_middle {
+                if p_lex.ends_with_fusable_atom > 0 {
+                    cur_k += 1;
+                    continue;
                 }
-                RelLexItem::BracketOpen { ord, rel, .. } => {
-                    let st_opt = p_lex
-                        .local_formed
-                        .iter()
-                        .find(|fb| fb.open_ord == *ord && fb.open_take >= (rel.end - rel.start))
-                        .map(|fb| fb.state)
-                        .or_else(|| {
-                            c_opens_ref.and_then(|co_list| {
-                                find_cross_open(co_list, *ord)
-                                    .filter(|co| {
-                                        co.open_take == 0 || co.open_take >= (rel.end - rel.start)
-                                    })
-                                    .map(|co| co.state)
-                            })
-                        });
-                    return st_opt.is_some_and(|st| {
-                        table
-                            .spec_of(st.rule)
+                return false;
+            }
+            if !p_lex.lead_veiled_events.is_empty() {
+                let lead_ok = matches!(
+                    p_lex.lead_veiled_events.last(),
+                    Some(DraftEvent::Exit { rule, .. })
+                        if table
+                            .spec_of(*rule)
                             .and_then(|sp| sp.inline)
-                            .and_then(|ih| ih.fuses_prior_atom)
-                            .is_some_and(|f| f(st))
-                    });
+                            .is_some_and(|ih| ih.is_tail_space_break)
+                );
+                if !lead_ok {
+                    return false;
                 }
-                _ => return false,
+            }
+            let c_opens_ref = cross_opens_map
+                .get(&cur_k)
+                .or_else(|| info.prior.as_ref().map(|p| &p.cross_bra_opens));
+            for item in &p_lex.items {
+                match item {
+                    RelLexItem::PlainText { rel, .. } => {
+                        let mut cur = text.cursor_in(Bounds::new(b_lo + rel.start, b_lo + rel.end));
+                        let mut all_ws = true;
+                        while let Some(b) = cur.peek() {
+                            if !matches!(b, b' ' | b'\t') {
+                                all_ws = false;
+                                break;
+                            }
+                            cur.step(1);
+                        }
+                        if !all_ws {
+                            return false;
+                        }
+                    }
+                    RelLexItem::LineBreak { .. } => {
+                        if cur_fusable == 1 {
+                            cur_fusable = 2;
+                        } else {
+                            return false;
+                        }
+                    }
+                    RelLexItem::Atom { state, .. } => {
+                        let is_ts = table
+                            .spec_of(state.rule)
+                            .and_then(|sp| sp.inline)
+                            .is_some_and(|ih| ih.is_tail_space_break);
+                        if !is_ts {
+                            return false;
+                        }
+                    }
+                    RelLexItem::BracketOpen {
+                        ord, rel, token, ..
+                    } => {
+                        if (token.flag & PAIR_AFTER_FUSABLE_ATOM) == 0 {
+                            return false;
+                        }
+                        let st_opt = p_lex
+                            .local_formed
+                            .iter()
+                            .find(|fb| fb.open_ord == *ord && fb.open_take >= (rel.end - rel.start))
+                            .map(|fb| fb.state)
+                            .or_else(|| {
+                                c_opens_ref.and_then(|co_list| {
+                                    find_cross_open(co_list, *ord)
+                                        .filter(|co| {
+                                            co.open_take == 0
+                                                || co.open_take >= (rel.end - rel.start)
+                                        })
+                                        .map(|co| co.state)
+                                })
+                            });
+                        return st_opt.is_some_and(|st| {
+                            table
+                                .spec_of(st.rule)
+                                .and_then(|sp| sp.inline)
+                                .and_then(|ih| ih.fuses_prior_atom)
+                                .is_some_and(|f| f(st))
+                        });
+                    }
+                    _ => return false,
+                }
+            }
+            if p_lex.tail_veiled_events.is_empty() {
+                if p_lex.veiled_to_rel == piece_len && cur_fusable > 0 {
+                    cur_k += 1;
+                    continue;
+                }
+                return false;
+            }
+            let tail_ok = matches!(
+                p_lex.tail_veiled_events.first(),
+                Some(DraftEvent::Enter { state, .. })
+                    if table
+                        .spec_of(state.rule)
+                        .and_then(|sp| sp.inline)
+                        .is_some_and(|ih| ih.is_tail_space_break)
+            );
+            if tail_ok && cur_fusable > 0 {
+                cur_k += 1;
+            } else {
+                return false;
             }
         }
         false
     };
 
     let fuse_check_seeds: Vec<usize> = final_indices.iter().copied().collect();
-    for idx in fuse_check_seeds {
-        if idx > 0 && !in_init_unveiled(idx - 1) {
-            let now_fuses = piece_fuses_prior(idx);
+    for seed in fuse_check_seeds {
+        let mut cur = seed;
+        while cur > 0 && !in_init_unveiled(cur - 1) {
+            let now_fuses = piece_fuses_prior(cur);
             let prev_was = pieces
-                .piece_at(idx - 1)
+                .piece_at(cur - 1)
                 .prior
                 .as_ref()
                 .is_some_and(|pr| pr.fused_next);
-            if now_fuses != prev_was {
-                final_indices.insert(idx - 1);
+            if now_fuses == prev_was {
+                break;
             }
+            final_indices.insert(cur - 1);
+            cur -= 1;
         }
     }
 
@@ -10921,64 +8945,72 @@ pub fn update_inline_host_pieces(
         }
     }
 
-    let piece_delim_leftover_sides = |k_idx: usize| -> (bool, bool) {
-        let k_info = pieces.piece_at(k_idx);
-        let k_span = k_info.bounds.end.saturating_sub(k_info.bounds.start);
-        let k_lex_opt = lexed
-            .get(&k_idx)
-            .or_else(|| k_info.prior.as_ref().map(|p| &p.lex));
-        let Some(k_lex) = k_lex_opt else {
-            return (false, false);
+    let piece_delim_leftover_sides =
+        |k_idx: usize, uses_map: &BTreeMap<usize, Vec<PieceDelimUse>>| -> (bool, bool) {
+            let k_info = pieces.piece_at(k_idx);
+            let k_span = k_info.bounds.end.saturating_sub(k_info.bounds.start);
+            let k_lex_opt = lexed
+                .get(&k_idx)
+                .or_else(|| k_info.prior.as_ref().map(|p| &p.lex));
+            let Some(k_lex) = k_lex_opt else {
+                return (false, false);
+            };
+            let no_uses: &[PieceDelimUse] = &[];
+            let k_uses: &[PieceDelimUse] = uses_map
+                .get(&k_idx)
+                .map(Vec::as_slice)
+                .or_else(|| k_info.prior.as_ref().map(|p| p.delim_uses.as_slice()))
+                .unwrap_or(no_uses);
+            let head_leftover = match k_lex.items.first() {
+                Some(RelLexItem::DelimRun { ord, rel, token })
+                    if rel.start == 0 && (token.flag & DELIM_CONT_RUN) != 0 =>
+                {
+                    let close_take: usize = k_uses
+                        .iter()
+                        .filter(|u| u.delim_ord == *ord && !u.is_open)
+                        .map(|u| u.take)
+                        .sum();
+                    let open_take: usize = k_uses
+                        .iter()
+                        .filter(|u| u.delim_ord == *ord && u.is_open)
+                        .map(|u| u.take)
+                        .sum();
+                    close_take == 0 && open_take < rel.end.saturating_sub(rel.start)
+                }
+                _ => false,
+            };
+            let tail_leftover = match k_lex.items.last() {
+                Some(RelLexItem::DelimRun { ord, rel, token })
+                    if rel.end == k_span && (token.flag & DELIM_SPLIT_TAIL) != 0 =>
+                {
+                    let close_take: usize = k_uses
+                        .iter()
+                        .filter(|u| u.delim_ord == *ord && !u.is_open)
+                        .map(|u| u.take)
+                        .sum();
+                    let open_take: usize = k_uses
+                        .iter()
+                        .filter(|u| u.delim_ord == *ord && u.is_open)
+                        .map(|u| u.take)
+                        .sum();
+                    open_take == 0 && close_take < rel.end.saturating_sub(rel.start)
+                }
+                _ => false,
+            };
+            (head_leftover, tail_leftover)
         };
-        let no_uses: &[PieceDelimUse] = &[];
-        let k_uses: &[PieceDelimUse] = piece_delim_uses
-            .get(&k_idx)
-            .map(Vec::as_slice)
-            .or_else(|| k_info.prior.as_ref().map(|p| p.delim_uses.as_slice()))
-            .unwrap_or(no_uses);
-        let head_leftover = match k_lex.items.first() {
-            Some(RelLexItem::DelimRun { ord, rel, token })
-                if rel.start == 0 && (token.flag & DELIM_CONT_RUN) != 0 =>
-            {
-                let close_take: usize = k_uses
-                    .iter()
-                    .filter(|u| u.delim_ord == *ord && !u.is_open)
-                    .map(|u| u.take)
-                    .sum();
-                let open_take: usize = k_uses
-                    .iter()
-                    .filter(|u| u.delim_ord == *ord && u.is_open)
-                    .map(|u| u.take)
-                    .sum();
-                close_take == 0 && open_take < rel.end.saturating_sub(rel.start)
-            }
-            _ => false,
-        };
-        let tail_leftover = match k_lex.items.last() {
-            Some(RelLexItem::DelimRun { ord, rel, token })
-                if rel.end == k_span && (token.flag & DELIM_SPLIT_TAIL) != 0 =>
-            {
-                let close_take: usize = k_uses
-                    .iter()
-                    .filter(|u| u.delim_ord == *ord && !u.is_open)
-                    .map(|u| u.take)
-                    .sum();
-                let open_take: usize = k_uses
-                    .iter()
-                    .filter(|u| u.delim_ord == *ord && u.is_open)
-                    .map(|u| u.take)
-                    .sum();
-                open_take == 0 && close_take < rel.end.saturating_sub(rel.start)
-            }
-            _ => false,
-        };
-        (head_leftover, tail_leftover)
-    };
 
     let mut built_map: BTreeMap<usize, PrePost> = BTreeMap::new();
+    let mut prev_tail_memo: Option<(usize, bool)> = None;
     for &idx in &final_indices {
-        let prev_tail_leftover = idx > 0 && piece_delim_leftover_sides(idx - 1).1;
-        let next_head_leftover = idx + 1 < count && piece_delim_leftover_sides(idx + 1).0;
+        let prev_tail_leftover = match prev_tail_memo {
+            Some((prev_i, prev_lo)) if idx == prev_i + 1 => prev_lo,
+            _ => idx > 0 && piece_delim_leftover_sides(idx - 1, &piece_delim_uses).1,
+        };
+        let cur_tail_lo = piece_delim_leftover_sides(idx, &piece_delim_uses).1;
+        prev_tail_memo = Some((idx, cur_tail_lo));
+        let next_head_leftover =
+            idx + 1 < count && piece_delim_leftover_sides(idx + 1, &piece_delim_uses).0;
         let info = pieces.piece_at(idx);
         let b_lo = info.bounds.start;
         let piece_span = info.bounds.end.saturating_sub(b_lo);
@@ -10995,30 +9027,25 @@ pub fn update_inline_host_pieces(
             .or_else(|| info.prior.as_ref().map(|p| p.cross_bra_opens.clone()))
             .unwrap_or_default();
         let c_unres = cross_unres_map
-            .get(&idx)
-            .cloned()
+            .remove(&idx)
             .or_else(|| info.prior.as_ref().map(|p| p.cross_bra_unres.clone()))
             .unwrap_or_default();
         let c_unclosed = cross_unclosed_map
-            .get(&idx)
-            .cloned()
+            .remove(&idx)
             .or_else(|| info.prior.as_ref().map(|p| p.cross_bra_unclosed.clone()))
             .unwrap_or_default();
         let d_uses = piece_delim_uses
-            .get(&idx)
-            .cloned()
+            .remove(&idx)
             .or_else(|| info.prior.as_ref().map(|p| p.delim_uses.clone()))
             .unwrap_or_default();
         let c_d_closes = piece_cross_d_closes
-            .get(&idx)
-            .cloned()
+            .remove(&idx)
             .or_else(|| info.prior.as_ref().map(|p| p.cross_delim_closes.clone()))
             .unwrap_or_default();
         let has_d_cp = ran_b_sets.contains(&idx)
             || info.prior.as_ref().is_some_and(|p| p.has_delim_checkpoint);
         let (d_tr, d_entry, d_exit) = piece_d_transfers
-            .get(&idx)
-            .cloned()
+            .remove(&idx)
             .or_else(|| {
                 info.prior.as_ref().map(|p| {
                     (
@@ -11149,16 +9176,13 @@ pub fn update_inline_host_pieces(
         let hole_list_e = build_local_hole_list(b_lo, &info.rel_holes);
         let mut expanded_emit: Vec<RelLexItem> = Vec::new();
         let emit_items_slice: &[RelLexItem] = if needs_emit_expand {
-            let mut e_barren = BarrenCache::new();
             let e_ctx = InlineCtx {
                 text,
                 table,
-                piece_owner: info.owner,
                 host,
                 host_delim,
                 holes: hole_list_e.as_slice(),
                 defs,
-                barren: &mut e_barren,
             };
             let mut e_sink = InlineSink::default();
             let mut e_next_ord = p_lex.next_ord;
@@ -11190,31 +9214,13 @@ pub fn update_inline_host_pieces(
                                 token: *token,
                             });
                             let abs_rem = Bounds::new(b_lo + split_rel, b_lo + rel.end);
-                            let scanned = scan_unpaired_suffix_as_delim(
+                            expanded_emit.push(scan_unpaired_suffix_as_delim(
                                 &e_ctx,
+                                b_lo,
                                 abs_rem,
                                 &mut e_next_ord,
                                 &mut e_sink,
-                            );
-                            match scanned {
-                                LexItem::DelimRun {
-                                    ord: d_ord,
-                                    bounds: d_b,
-                                    token: d_tok,
-                                } => expanded_emit.push(RelLexItem::DelimRun {
-                                    ord: d_ord,
-                                    rel: Bounds::new(d_b.start - b_lo, d_b.end - b_lo),
-                                    token: d_tok,
-                                }),
-                                LexItem::PlainText {
-                                    bounds: pt_b,
-                                    has_word_space: ws,
-                                } => expanded_emit.push(RelLexItem::PlainText {
-                                    rel: Bounds::new(pt_b.start - b_lo, pt_b.end - b_lo),
-                                    has_word_space: ws,
-                                }),
-                                _ => {}
-                            }
+                            ));
                             continue;
                         }
                     }
@@ -11226,8 +9232,15 @@ pub fn update_inline_host_pieces(
             p_lex.items.as_slice()
         };
 
-        let mut sorted_uses = d_uses.clone();
-        sorted_uses.sort_by_key(|u| u.delim_ord);
+        let mut sorted_uses_buf: Vec<PieceDelimUse>;
+        let sorted_uses: &[PieceDelimUse] =
+            if d_uses.windows(2).all(|w| w[0].delim_ord <= w[1].delim_ord) {
+                &d_uses
+            } else {
+                sorted_uses_buf = d_uses.clone();
+                sorted_uses_buf.sort_by_key(|u| u.delim_ord);
+                &sorted_uses_buf
+            };
         let mut closers_buf: Vec<PieceDelimUse> = Vec::new();
         let mut openers_buf: Vec<PieceDelimUse> = Vec::new();
 

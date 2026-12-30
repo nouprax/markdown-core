@@ -195,8 +195,7 @@ fn lower(view: &LowerView<'_>, _state: ElemState, _children: Vec<Node>) -> Kind 
         view.content_str()
     } else {
         let name_s = (view.actual_bounds.start + 1).min(view.actual_bounds.end);
-        view.text
-            .slice_str(Bounds::new(name_s, view.actual_bounds.end))
+        view.slice_in(Bounds::new(name_s, view.actual_bounds.end))
     };
     Kind::Topic { name }
 }

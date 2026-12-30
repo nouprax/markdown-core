@@ -2440,4 +2440,15 @@ test("api: snapshot tableColumns, partTableColumns, and cellColumnAt read table 
         (err) => err instanceof MarkdownCoreError && err.code === "sessionClosed"
     );
     session.close();
+
+    const splitSession = new Session(`| ${"a".repeat(1100)} | x |\n|:---|---:|\n`);
+    const splitSnap = splitSession.snapshot();
+    assert.equal(splitSnap.cellColumnAt(0, 0), null);
+    assert.equal(splitSnap.cellColumnAt(0, 2), 0);
+    assert.equal(splitSnap.cellColumnAt(0, 600), 0);
+    assert.equal(splitSnap.cellColumnAt(0, 1102), 0);
+    assert.equal(splitSnap.cellColumnAt(0, 1103), null);
+    assert.equal(splitSnap.cellColumnAt(0, 1105), 1);
+    splitSnap.close();
+    splitSession.close();
 });

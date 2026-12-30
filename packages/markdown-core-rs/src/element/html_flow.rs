@@ -873,15 +873,27 @@ fn lower_block(
     let span = view.leaf_span(lead_start, stop_end);
 
     let closed_on_open = (state.flag & 2) != 0;
-    let (kind, suppress_delims) = match sole_html_comment_body(&literal) {
-        Some(body_b) if view.has_feature(Feature::Comments) => (
+    let is_sole_comment =
+        state.word_a == u32::from(HtmlFlowKind::Comment.code()) && (state.flag & 4) != 0;
+    let (kind, suppress_delims) = if is_sole_comment && view.has_feature(Feature::Comments) {
+        let comment_text = if view.omit_text_data {
+            String::new()
+        } else {
+            sole_html_comment_body(&literal).map_or_else(
+                || literal.clone(),
+                |inner| literal[inner.start..inner.end].to_string(),
+            )
+        };
+        (
             Kind::Comment {
-                literal: literal[body_b.start..body_b.end].to_string(),
+                literal: comment_text,
             },
             false,
-        ),
-        Some(_) => (Kind::HtmlBlock { literal }, !closed_on_open),
-        None => (Kind::HtmlBlock { literal }, true),
+        )
+    } else if is_sole_comment {
+        (Kind::HtmlBlock { literal }, !closed_on_open)
+    } else {
+        (Kind::HtmlBlock { literal }, true)
     };
     let node = Node::new(kind, span);
     let mut built = BuiltChild::block_node(RuleId::HTML_FLOW, state, raw_bounds, node);

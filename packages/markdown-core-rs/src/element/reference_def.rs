@@ -72,21 +72,25 @@ fn skip_ws_max_one_eol_cur(
     (cur.pos(), saw_ws, saw_eol)
 }
 
-fn at_line_end_or_limit(store: &TextStore, pos: usize, limit: usize) -> Option<usize> {
+fn at_line_end_or_limit(store: &TextStore, pos: usize, limit: usize) -> (Option<usize>, usize) {
     let ws_end = skip_spaces_tabs(store, pos, limit);
     if ws_end >= limit {
-        return Some(limit);
+        return (Some(limit), limit);
     }
     match store.byte_at(ws_end) {
-        Some(b'\n') => Some((ws_end + 1).min(limit)),
-        Some(b'\r') => {
-            if ws_end + 1 < limit && store.byte_at(ws_end + 1) == Some(b'\n') {
-                Some(ws_end + 2)
-            } else {
-                Some(ws_end + 1)
-            }
+        Some(b'\n') => {
+            let end = (ws_end + 1).min(limit);
+            (Some(end), end)
         }
-        _ => None,
+        Some(b'\r') => {
+            let end = if ws_end + 1 < limit && store.byte_at(ws_end + 1) == Some(b'\n') {
+                ws_end + 2
+            } else {
+                ws_end + 1
+            };
+            (Some(end), end)
+        }
+        _ => (None, (ws_end + 1).min(limit)),
     }
 }
 
@@ -112,7 +116,7 @@ fn scan_reference_def(
     let mut colon_cur = base_cur.with_bounds(Bounds::new(label_outer.end, limit));
     if colon_cur.peek() != Some(b':') {
         return Err(Miss::Refused {
-            at: colon_cur.pos(),
+            at: (colon_cur.pos() + 1).min(limit),
         });
     }
     let colon_pos = colon_cur.pos();
@@ -126,7 +130,8 @@ fn scan_reference_def(
     let dest_bounds = Bounds::new(dest_pos, after_dest);
     let mut max_read = after_dest;
 
-    let dest_line_next = at_line_end_or_limit(store, after_dest, limit);
+    let (dest_line_next, dest_eol_read) = at_line_end_or_limit(store, after_dest, limit);
+    max_read = max_read.max(dest_eol_read);
     let (after_dest_ws, saw_ws_after_dest, eol_before_title) =
         skip_ws_max_one_eol_cur(&base_cur, after_dest, limit);
     max_read = max_read.max(after_dest_ws);
@@ -153,7 +158,8 @@ fn scan_reference_def(
                 } else {
                     let abs_end = parsed_title.end_pos;
                     title_exhausted = parsed_title.exhausted;
-                    let direct_eol = at_line_end_or_limit(store, abs_end, limit);
+                    let (direct_eol, title_eol_read) = at_line_end_or_limit(store, abs_end, limit);
+                    max_read = max_read.max(title_eol_read);
                     chosen_title = Some((parsed_title.value, Bounds::new(after_dest_ws, abs_end)));
                     pos_after_title = abs_end;
                     line_next_after_title = direct_eol;
@@ -184,8 +190,10 @@ fn scan_reference_def(
             match scan_attributes_cur(&base_cur, attr_ws_pos, limit, false) {
                 Ok(parsed_attr) => {
                     let abs_attr_end = parsed_attr.end_pos;
-                    max_read = max_read.max(abs_attr_end);
-                    if let Some(next_line) = at_line_end_or_limit(store, abs_attr_end, limit) {
+                    let (attr_eol_opt, attr_eol_read) =
+                        at_line_end_or_limit(store, abs_attr_end, limit);
+                    max_read = max_read.max(abs_attr_end).max(attr_eol_read);
+                    if let Some(next_line) = attr_eol_opt {
                         let raw_label = base_cur.slice_str(label_inner);
                         return Ok(ParsedRefDef {
                             label_outer,

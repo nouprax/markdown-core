@@ -454,5 +454,19 @@ class SnapshotTest {
             ErrorCode.SESSION_CLOSED,
             assertFailsWith<MarkdownCoreException> { held.tableColumns(0) }.code,
         )
+
+        val splitSession = Session.open("| ${"a".repeat(1100)} | x |\n|:---|---:|\n")
+        val splitSnap = splitSession.snapshot()
+        try {
+            assertNull(splitSnap.cellColumnAt(0, 0L))
+            assertEquals(0, splitSnap.cellColumnAt(0, 2L))
+            assertEquals(0, splitSnap.cellColumnAt(0, 600L))
+            assertEquals(0, splitSnap.cellColumnAt(0, 1102L))
+            assertNull(splitSnap.cellColumnAt(0, 1103L))
+            assertEquals(1, splitSnap.cellColumnAt(0, 1105L))
+        } finally {
+            splitSnap.close()
+            splitSession.close()
+        }
     }
 }

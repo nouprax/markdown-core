@@ -114,4 +114,18 @@ import Testing
         #expect((try? held.tableColumns(inTile: held.tileCount)) == nil)
         #expect((try? held.tableColumns(inTile: 0, around: Bounds(start: 5, end: 2))) == nil)
     }
+
+    @Test("a table cell split across pieces resolves its column at every interior offset")
+    func splitWideCellResolvesColumnAcrossPieces() throws {
+        let wide = String(repeating: "a", count: 1100)
+        let session = try Session("| \(wide) | x |\n|:---|---:|\n")
+        defer { session.close() }
+        let held = try session.snapshot()
+        #expect(held.cellColumn(inTile: 0, at: 0) == nil)
+        #expect(held.cellColumn(inTile: 0, at: 2) == 0)
+        #expect(held.cellColumn(inTile: 0, at: 600) == 0)
+        #expect(held.cellColumn(inTile: 0, at: 1102) == 0)
+        #expect(held.cellColumn(inTile: 0, at: 1103) == nil)
+        #expect(held.cellColumn(inTile: 0, at: 1105) == 1)
+    }
 }

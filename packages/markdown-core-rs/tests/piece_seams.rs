@@ -1,24 +1,21 @@
-//! Stage 3 verification gate: associative seam-monoid laws, exhaustive 2-cut &
-//! 3-cut UTF-8 char-boundary sweeps across adversarial block/inline seams,
-//! `O(log P)` `step_kept_bra_subtree` & `step_kept_delim_subtree` skips, wide
+//! Associative seam-monoid laws, exhaustive 2-cut & 3-cut UTF-8 char-boundary
+//! sweeps across adversarial block/inline seams, `O(log B)`
+//! `step_kept_bra_subtree` & `step_kept_delim_subtree` skips, wide
 //! `65,536`-marker runs, `3,000`-byte URLs, and seeded `1..=32` B piece cuts
-//! across all `4,343` shared fixtures and `1,328` upstream `CommonMark`/GFM examples.
+//! across all shared fixtures and upstream `CommonMark`/GFM examples on the
+//! unified production [`Session`].
 
 use markdown_core::ast::Bounds;
-use markdown_core::contract::{ElemState, RuleId};
-use markdown_core::element::{commonmark_phase_table, core_phase_table};
-use markdown_core::kernel::inline::build_host_slice_ahead;
-use markdown_core::kernel::probe::{
-    BraSpan, BraState, CiteScan, DefLookup, DelimState, EmailStats, SpanOps,
-};
+use markdown_core::contract::{DefKey, ElemState, RuleId};
+use markdown_core::kernel::probe::{BraSpan, BraState, CiteScan, DelimState, EmailStats};
 use markdown_core::kernel::seam::{
     AutolinkClose, BraTransfer, DelimTransfer, EscCloseStats, PeerTail, RawDestStats,
     RawUnescapedClose, TickRunStats, UrlStats,
 };
-use markdown_core::kernel::walk::{parse_pieces_with_kernel, parse_with_kernel, WalkOutput};
 use markdown_core::session::{Class, DialectProfile, MarkRole, MarkState, Session, Snapshot};
 use markdown_core::sum::TreeStats;
 use markdown_core::text::{CloserStats, TextStore};
+use markdown_core_oracle::baseline_parse;
 use std::{fs, path::Path};
 
 const FENCE: &str = "````````````````````````````````";
@@ -163,38 +160,46 @@ fn assert_monoid_laws<M: TreeStats + Eq>(vacant: &M, samples: &[M], label: &str)
     }
 }
 
+struct BaseCheck {
+    dump: String,
+    defs: Vec<(DefKey, String, Option<String>, Bounds)>,
+    delims: Vec<(Bounds, MarkRole, MarkState)>,
+}
+
+fn open_base_check(markdown: &str, profile: &DialectProfile) -> BaseCheck {
+    let sess = Session::open(markdown, profile.clone()).expect("base session");
+    let snap = sess.snapshot();
+    BaseCheck {
+        dump: markdown_core::dump::dump(&snap.materialize_ast(), markdown),
+        defs: snap.resolved_defs(),
+        delims: session_delims(&snap),
+    }
+}
+
 fn assert_cuts_match(
     markdown: &str,
     cuts: &[usize],
-    table: &markdown_core::kernel::table::PhaseTable,
-    unsplit_dump: &str,
-    unsplit: &WalkOutput,
+    profile: &DialectProfile,
+    unsplit: &BaseCheck,
     context: &str,
 ) {
-    let store = TextStore::from_pieces(markdown, cuts);
-    let pieced = parse_pieces_with_kernel(&store, cuts, table, None);
-    let actual_dump = markdown_core::dump::dump(&pieced.root, markdown);
+    let pieced_sess =
+        Session::open_with_forced_cuts(markdown, profile.clone(), cuts).expect("pieced session");
+    let pieced = pieced_sess.snapshot();
+    let actual_dump = markdown_core::dump::dump(&pieced.materialize_ast(), markdown);
     assert_eq!(
-        actual_dump, unsplit_dump,
+        actual_dump, unsplit.dump,
         "{context}: AST dump mismatch at cuts {cuts:?}\nmarkdown: {markdown:?}"
     );
-    let pieced_defs: Vec<_> = pieced
-        .defs
-        .iter()
-        .map(|(k, v)| (k, &v.destination, &v.title, v.bounds))
-        .collect();
-    let unsplit_defs: Vec<_> = unsplit
-        .defs
-        .iter()
-        .map(|(k, v)| (k, &v.destination, &v.title, v.bounds))
-        .collect();
     assert_eq!(
-        pieced_defs, unsplit_defs,
+        pieced.resolved_defs(),
+        unsplit.defs,
         "{context}: DefRecord mismatch at cuts {cuts:?}\nmarkdown: {markdown:?}"
     );
     assert_eq!(
-        pieced.tokens, unsplit.tokens,
-        "{context}: WalkToken / MarkState mismatch at cuts {cuts:?}\nmarkdown: {markdown:?}"
+        session_delims(&pieced),
+        unsplit.delims,
+        "{context}: Delimiter MarkState mismatch at cuts {cuts:?}\nmarkdown: {markdown:?}"
     );
 }
 
@@ -451,51 +456,56 @@ fn monoid_combine_and_vacant_laws_hold() {
     }
 
     // 11. BraTransfer & DelimTransfer on real multi-piece hosts
-    let table = core_phase_table();
+    let core_profile = DialectProfile::core();
     for (part_a, part_b, part_c) in [
-        ("[", "](u)", "https://a.com"),
-        ("[[a", "](u)", " https://a.com"),
-        ("Z [x", "](u)", "](v)"),
-        ("![a", " [b](c)", "](d)"),
-        ("^[a ", "[b](c)", "]"),
-        ("[^[", "http://a.b", "]]"),
-        ("[", "^[a", "] http://c.d]"),
-        ("^[[a", "](u)", " https://a.com"),
+        ("[x", "](u) ", "https://a.com"),
+        ("[[a", "](u) ", "https://a.com"),
+        ("Z [x", "](u) ", "](v)"),
+        ("![a ", "x [b](c) ", "](d)"),
+        ("^[a ", "x [b](c) ", "]"),
+        ("[^[x", " http://a.b ", "]]"),
+        ("[x ", "^[a", " ] http://c.d]"),
+        ("^[[a", "](u) ", "https://a.com"),
         ("*a ", "*b* ", "c*"),
         ("_a ", "_b_ ", "c_"),
         ("**x ", "*a** ", "b*"),
-        ("~a ", "~b~", " c~"),
-        ("see ", "https://a.com/*x*", " end"),
+        ("~a ", "~b~ ", "c~"),
+        ("see ", "https://a.com/*x* ", "end"),
     ] {
         let mut full_s = String::from(part_a);
         let cut1 = full_s.len();
         full_s.push_str(part_b);
         let cut2 = full_s.len();
         full_s.push_str(part_c);
-        let store = TextStore::from_text(&full_s);
-        let (sa, _) = build_host_slice_ahead(
-            &store,
-            &table,
+        let sess = Session::open_with_forced_cuts(
+            &full_s,
+            core_profile.clone(),
             &[0, cut1, cut2, full_s.len()],
-            DefLookup::none(),
-        );
-        let p0 = sa.tree().item(0).expect("p0");
-        let p1 = sa.tree().item(1).expect("p1");
-        let p2 = sa.tree().item(2).expect("p2");
-
-        assert_eq!(BraTransfer::default().combine(&p0.bra), p0.bra);
-        assert_eq!(p0.bra.combine(&BraTransfer::default()), p0.bra);
+        )
+        .expect("3-piece session");
+        let transfers = sess.snapshot().piece_transfers();
         assert_eq!(
-            p0.bra.combine(&p1.bra).combine(&p2.bra),
-            p0.bra.combine(&p1.bra.combine(&p2.bra)),
+            transfers.len(),
+            3,
+            "expected 3 pieces on ({part_a:?}, {part_b:?}, {part_c:?})"
+        );
+        let (ref b0, ref d0) = transfers[0];
+        let (ref b1, ref d1) = transfers[1];
+        let (ref b2, ref d2) = transfers[2];
+
+        assert_eq!(&BraTransfer::default().combine(b0), b0);
+        assert_eq!(&b0.combine(&BraTransfer::default()), b0);
+        assert_eq!(
+            b0.combine(b1).combine(b2),
+            b0.combine(&b1.combine(b2)),
             "BraTransfer combine law on ({part_a:?}, {part_b:?}, {part_c:?})"
         );
 
-        assert_eq!(DelimTransfer::default().combine(&p0.delim), p0.delim);
-        assert_eq!(p0.delim.combine(&DelimTransfer::default()), p0.delim);
+        assert_eq!(&DelimTransfer::default().combine(d0), d0);
+        assert_eq!(&d0.combine(&DelimTransfer::default()), d0);
         assert_eq!(
-            p0.delim.combine(&p1.delim).combine(&p2.delim),
-            p0.delim.combine(&p1.delim.combine(&p2.delim)),
+            d0.combine(d1).combine(d2),
+            d0.combine(&d1.combine(d2)),
             "DelimTransfer combine law on ({part_a:?}, {part_b:?}, {part_c:?})"
         );
     }
@@ -503,7 +513,7 @@ fn monoid_combine_and_vacant_laws_hold() {
 
 #[test]
 fn exhaustive_two_and_three_cut_adversarial_seams_match() {
-    let table = core_phase_table();
+    let core_profile = DialectProfile::core();
     let cases: &[&str] = &[
         "*ab*",
         "**a *b* c**",
@@ -622,13 +632,12 @@ fn exhaustive_two_and_three_cut_adversarial_seams_match() {
     ];
 
     for &md in cases {
-        let unsplit = parse_with_kernel(md, &table);
-        let unsplit_dump = markdown_core::dump::dump(&unsplit.root, md);
-        let prod_root = markdown_core::parse(md);
+        let unsplit = open_base_check(md, &core_profile);
+        let prod_root = baseline_parse(md);
         let prod_dump = markdown_core::dump::dump(&prod_root, md);
         assert_eq!(
-            unsplit_dump, prod_dump,
-            "baseline mismatch vs prod on {md:?}"
+            unsplit.dump, prod_dump,
+            "baseline mismatch vs oracle on {md:?}"
         );
 
         let char_cuts = char_cuts_of(md);
@@ -637,13 +646,13 @@ fn exhaustive_two_and_three_cut_adversarial_seams_match() {
         // Exhaustive 2-cut sweep (1 interior seam at every UTF-8 char boundary).
         for &c1 in inner_cuts {
             let cuts = [0, c1, md.len()];
-            assert_cuts_match(md, &cuts, &table, &unsplit_dump, &unsplit, "2-cut");
+            assert_cuts_match(md, &cuts, &core_profile, &unsplit, "2-cut");
         }
         // Exhaustive 3-cut sweep (2 interior seams at every pair of UTF-8 char boundaries).
         for (idx, &c1) in inner_cuts.iter().enumerate() {
             for &c2 in &inner_cuts[(idx + 1)..] {
                 let cuts = [0, c1, c2, md.len()];
-                assert_cuts_match(md, &cuts, &table, &unsplit_dump, &unsplit, "3-cut");
+                assert_cuts_match(md, &cuts, &core_profile, &unsplit, "3-cut");
             }
         }
     }
@@ -651,16 +660,15 @@ fn exhaustive_two_and_three_cut_adversarial_seams_match() {
 
 #[test]
 fn wide_runs_urls_and_subtree_skips_hold() {
-    let table = core_phase_table();
+    let core_profile = DialectProfile::core();
 
     // 1. 65,536-asterisk run across 128+ pieces without u16 truncation or saturation.
     let stars = "*".repeat(65_536);
     let wide_stars_md = format!("{stars}x{stars}");
-    let unsplit_stars = parse_with_kernel(&wide_stars_md, &table);
-    let unsplit_stars_dump = markdown_core::dump::dump(&unsplit_stars.root, &wide_stars_md);
+    let unsplit_stars = open_base_check(&wide_stars_md, &core_profile);
     let prod_stars_dump =
-        markdown_core::dump::dump(&markdown_core::parse(&wide_stars_md), &wide_stars_md);
-    assert_eq!(unsplit_stars_dump, prod_stars_dump);
+        markdown_core::dump::dump(&baseline_parse(&wide_stars_md), &wide_stars_md);
+    assert_eq!(unsplit_stars.dump, prod_stars_dump);
     let mut star_cuts = vec![0usize];
     let mut pos = 1024usize;
     while pos < wide_stars_md.len() {
@@ -671,8 +679,7 @@ fn wide_runs_urls_and_subtree_skips_hold() {
     assert_cuts_match(
         &wide_stars_md,
         &star_cuts,
-        &table,
-        &unsplit_stars_dump,
+        &core_profile,
         &unsplit_stars,
         "65536-asterisk",
     );
@@ -680,11 +687,9 @@ fn wide_runs_urls_and_subtree_skips_hold() {
     // 2. 3,000-byte unbroken URL split across 120 pieces of 25 bytes.
     let url_tail = "a".repeat(2975);
     let wide_url_md = format!("see https://example.com/{url_tail}/(x) end");
-    let unsplit_url = parse_with_kernel(&wide_url_md, &table);
-    let unsplit_url_dump = markdown_core::dump::dump(&unsplit_url.root, &wide_url_md);
-    let prod_url_dump =
-        markdown_core::dump::dump(&markdown_core::parse(&wide_url_md), &wide_url_md);
-    assert_eq!(unsplit_url_dump, prod_url_dump);
+    let unsplit_url = open_base_check(&wide_url_md, &core_profile);
+    let prod_url_dump = markdown_core::dump::dump(&baseline_parse(&wide_url_md), &wide_url_md);
+    assert_eq!(unsplit_url.dump, prod_url_dump);
     let mut url_cuts = vec![0usize];
     let mut u_pos = 25usize;
     while u_pos < wide_url_md.len() {
@@ -695,31 +700,31 @@ fn wide_runs_urls_and_subtree_skips_hold() {
     assert_cuts_match(
         &wide_url_md,
         &url_cuts,
-        &table,
-        &unsplit_url_dump,
+        &core_profile,
         &unsplit_url,
         "3000-byte-url",
     );
 
-    // 3. O(log P) step_kept_bra_subtree & step_kept_delim_subtree on 512-piece loose-end-paragraph.
+    // 3. O(log B) step_kept_bra_subtree & step_kept_delim_subtree on 512-piece loose-end-paragraph.
     let mut plain_md = String::new();
     let mut plain_cuts = vec![0usize];
     for _ in 0..512 {
         plain_md.push_str("plain words here ");
         plain_cuts.push(plain_md.len());
     }
-    let plain_store = TextStore::from_text(&plain_md);
-    let (plain_sa, _) =
-        build_host_slice_ahead(&plain_store, &table, &plain_cuts, DefLookup::none());
+    let plain_sess = Session::open_with_forced_cuts(&plain_md, core_profile.clone(), &plain_cuts)
+        .expect("512-piece plain session");
+    let plain_snap = plain_sess.snapshot();
+    assert_eq!(plain_snap.piece_count(), 512);
     let mut bra_state = BraState::default();
     assert_eq!(
-        plain_sa.step_kept_bra_subtree(0, plain_md.len(), &mut bra_state),
+        plain_snap.step_kept_bra_subtree(0, plain_md.len(), &mut bra_state),
         Some(plain_md.len()),
         "vacant-stack step_kept_bra_subtree must skip all 512 plain pieces"
     );
     let mut delim_state = DelimState::default();
     assert_eq!(
-        plain_sa.step_kept_delim_subtree(0, plain_md.len(), &mut delim_state),
+        plain_snap.step_kept_delim_subtree(0, plain_md.len(), &mut delim_state),
         Some(plain_md.len()),
         "vacant-stack step_kept_delim_subtree must skip all 512 plain pieces"
     );
@@ -732,74 +737,71 @@ fn wide_runs_urls_and_subtree_skips_hold() {
     //      whereas inserting `[` at BOF -> `[[[a` (3 -> 2 open brackets: URL stays suppressed!)
     //      soundly skips piece 1!
     let one_bra_url = "[a](u) https://a.com";
-    let one_store = TextStore::from_text(one_bra_url);
-    let (one_sa, _) = build_host_slice_ahead(
-        &one_store,
-        &table,
+    let one_snap = Session::open_with_forced_cuts(
+        one_bra_url,
+        core_profile.clone(),
         &[0, 2, one_bra_url.len()],
-        DefLookup::none(),
-    );
+    )
+    .expect("one_bra_url")
+    .snapshot();
 
     let nested_url = "[[a](u) https://a.com";
-    let nested_store = TextStore::from_text(nested_url);
-    let (nested_sa, _) = build_host_slice_ahead(
-        &nested_store,
-        &table,
-        &[0, 3, nested_url.len()],
-        DefLookup::none(),
-    );
+    let nested_snap =
+        Session::open_with_forced_cuts(nested_url, core_profile.clone(), &[0, 3, nested_url.len()])
+            .expect("nested_url")
+            .snapshot();
 
     let three_bra_url = "[[[a](u) https://a.com";
-    let three_store = TextStore::from_text(three_bra_url);
-    let (three_sa, _) = build_host_slice_ahead(
-        &three_store,
-        &table,
+    let three_snap = Session::open_with_forced_cuts(
+        three_bra_url,
+        core_profile.clone(),
         &[0, 4, three_bra_url.len()],
-        DefLookup::none(),
-    );
+    )
+    .expect("three_bra_url")
+    .snapshot();
 
-    let (_, mut entry_one) = one_sa.load_bra_state(Bounds::new(2, one_bra_url.len()));
-    let (_, mut entry_two) = nested_sa.load_bra_state(Bounds::new(3, nested_url.len()));
-    let (_, mut entry_three) = three_sa.load_bra_state(Bounds::new(4, three_bra_url.len()));
+    let (_, mut entry_one) = one_snap.load_host_bra_state(Bounds::new(2, one_bra_url.len()));
+    let (_, mut entry_two) = nested_snap.load_host_bra_state(Bounds::new(3, nested_url.len()));
+    let (_, mut entry_three) = three_snap.load_host_bra_state(Bounds::new(4, three_bra_url.len()));
 
     assert_eq!(
-        one_sa.step_kept_bra_subtree(2, one_bra_url.len(), &mut entry_one.clone()),
+        one_snap.step_kept_bra_subtree(2, one_bra_url.len(), &mut entry_one.clone()),
         Some(one_bra_url.len()),
         "matching entry bra_count == 1 must skip piece 1"
     );
     assert_eq!(
-        one_sa.step_kept_bra_subtree(2, one_bra_url.len(), &mut entry_two.clone()),
+        one_snap.step_kept_bra_subtree(2, one_bra_url.len(), &mut entry_two.clone()),
         None,
         "BOF `[` insert (1 -> 2 open brackets) must wake piece 1 when URL transitions Link -> suppressed"
     );
     assert_eq!(
-        nested_sa.step_kept_bra_subtree(3, nested_url.len(), &mut entry_two),
+        nested_snap.step_kept_bra_subtree(3, nested_url.len(), &mut entry_two),
         Some(nested_url.len()),
         "matching entry bra_count == 2 must skip piece 1"
     );
     assert_eq!(
-        nested_sa.step_kept_bra_subtree(3, nested_url.len(), &mut entry_one),
+        nested_snap.step_kept_bra_subtree(3, nested_url.len(), &mut entry_one),
         None,
         "BOF `[` delete (2 -> 1 open brackets) must wake piece 1 when URL transitions suppressed -> Link"
     );
     assert_eq!(
-        nested_sa.step_kept_bra_subtree(3, nested_url.len(), &mut entry_three),
+        nested_snap.step_kept_bra_subtree(3, nested_url.len(), &mut entry_three),
         Some(nested_url.len()),
         "BOF `[` insert (2 -> 3 open brackets) keeps URL inside open label and soundly skips piece 1"
     );
 
     let note_plus_link_url = "^[[a](u) https://a.com";
-    let note_plus_link_store = TextStore::from_text(note_plus_link_url);
-    let (note_plus_link_sa, _) = build_host_slice_ahead(
-        &note_plus_link_store,
-        &table,
+    let note_plus_link_snap = Session::open_with_forced_cuts(
+        note_plus_link_url,
+        core_profile.clone(),
         &[0, 4, note_plus_link_url.len()],
-        DefLookup::none(),
-    );
+    )
+    .expect("note_plus_link_url")
+    .snapshot();
     let (_, mut entry_note_link) =
-        note_plus_link_sa.load_bra_state(Bounds::new(4, note_plus_link_url.len()));
+        note_plus_link_snap.load_host_bra_state(Bounds::new(4, note_plus_link_url.len()));
     assert_eq!(
-        nested_sa.step_kept_bra_subtree(3, nested_url.len(), &mut entry_note_link),
+        nested_snap.step_kept_bra_subtree(3, nested_url.len(), &mut entry_note_link),
         None,
         "replacing outer `[` with `^[` at depth 1 (even with bra_count == 2) must wake piece 1 when URL transitions suppressed -> Link"
     );
@@ -861,14 +863,13 @@ fn wide_runs_urls_and_subtree_skips_hold() {
         ("nested-cross-stars", &cross_stars, &cross_stars_cuts),
         ("nested-cross-bras", &cross_bras, &cross_bras_cuts),
     ] {
-        let u = parse_with_kernel(base_md, &table);
-        let u_dump = markdown_core::dump::dump(&u.root, base_md);
+        let u = open_base_check(base_md, &core_profile);
         assert_eq!(
-            u_dump,
-            markdown_core::dump::dump(&markdown_core::parse(base_md), base_md),
-            "{shape_name} baseline vs prod"
+            u.dump,
+            markdown_core::dump::dump(&baseline_parse(base_md), base_md),
+            "{shape_name} baseline vs oracle"
         );
-        assert_cuts_match(base_md, base_cuts, &table, &u_dump, &u, shape_name);
+        assert_cuts_match(base_md, base_cuts, &core_profile, &u, shape_name);
 
         for prefix in ["* ", "[ "] {
             let flipped = format!("{prefix}{base_md}");
@@ -879,14 +880,13 @@ fn wide_runs_urls_and_subtree_skips_hold() {
                     flipped_cuts.push(c + prefix.len());
                 }
             }
-            let fu = parse_with_kernel(&flipped, &table);
-            let fu_dump = markdown_core::dump::dump(&fu.root, &flipped);
+            let fu = open_base_check(&flipped, &core_profile);
             assert_eq!(
-                fu_dump,
-                markdown_core::dump::dump(&markdown_core::parse(&flipped), &flipped),
-                "{shape_name} with BOF {prefix:?} vs prod"
+                fu.dump,
+                markdown_core::dump::dump(&baseline_parse(&flipped), &flipped),
+                "{shape_name} with BOF {prefix:?} vs oracle"
             );
-            assert_cuts_match(&flipped, &flipped_cuts, &table, &fu_dump, &fu, shape_name);
+            assert_cuts_match(&flipped, &flipped_cuts, &core_profile, &fu, shape_name);
         }
     }
 }
@@ -895,7 +895,7 @@ fn wide_runs_urls_and_subtree_skips_hold() {
 fn all_fixtures_and_upstream_match_under_short_piece_cuts() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let fixtures_dir = manifest_dir.join("../../specs/fixtures");
-    let table = core_phase_table();
+    let core_profile = DialectProfile::core();
 
     let mut names: Vec<String> = fs::read_dir(&fixtures_dir)
         .expect("expected fixtures directory")
@@ -911,24 +911,16 @@ fn all_fixtures_and_upstream_match_under_short_piece_cuts() {
         let text = fs::read_to_string(fixtures_dir.join(name)).expect("expected fixture file");
         for case in load_fixtures(&text) {
             fixture_count += 1;
-            let unsplit = parse_with_kernel(&case.markdown, &table);
-            let unsplit_dump = markdown_core::dump::dump(&unsplit.root, &case.markdown);
+            let unsplit = open_base_check(&case.markdown, &core_profile);
             assert_eq!(
-                unsplit_dump, case.expected,
+                unsplit.dump, case.expected,
                 "{name} example {} (line {}) unsplit mismatch",
                 case.number, case.line
             );
             let seed = ((file_idx as u64) << 32) ^ (case.number as u64).wrapping_mul(0x9E37_79B9);
             let cuts = seeded_short_cuts(&case.markdown, seed);
             let label = format!("{name}#{}", case.number);
-            assert_cuts_match(
-                &case.markdown,
-                &cuts,
-                &table,
-                &unsplit_dump,
-                &unsplit,
-                &label,
-            );
+            assert_cuts_match(&case.markdown, &cuts, &core_profile, &unsplit, &label);
         }
     }
     assert!(
@@ -936,7 +928,7 @@ fn all_fixtures_and_upstream_match_under_short_piece_cuts() {
         "expected >= 4199 fixtures, ran {fixture_count}"
     );
 
-    // Upstream CommonMark & GFM suites under core_phase_table + CommonMark profile mode.
+    // Upstream CommonMark & GFM suites under Core + CommonMark profile mode.
     let mut upstream_count = 0usize;
     for (idx, rel) in [
         "../../specs/upstream/commonmark/spec.txt",
@@ -948,20 +940,12 @@ fn all_fixtures_and_upstream_match_under_short_piece_cuts() {
         let text = fs::read_to_string(manifest_dir.join(rel)).expect("expected upstream spec");
         for case in load_upstream(&text) {
             upstream_count += 1;
-            let unsplit = parse_with_kernel(&case.markdown, &table);
-            let unsplit_dump = markdown_core::dump::dump(&unsplit.root, &case.markdown);
+            let unsplit = open_base_check(&case.markdown, &core_profile);
             let seed =
                 (((idx + 100) as u64) << 32) ^ (case.number as u64).wrapping_mul(0x517C_C1B7);
             let cuts = seeded_short_cuts(&case.markdown, seed);
             let label = format!("{rel}#{}", case.number);
-            assert_cuts_match(
-                &case.markdown,
-                &cuts,
-                &table,
-                &unsplit_dump,
-                &unsplit,
-                &label,
-            );
+            assert_cuts_match(&case.markdown, &cuts, &core_profile, &unsplit, &label);
         }
     }
     assert!(
@@ -969,42 +953,23 @@ fn all_fixtures_and_upstream_match_under_short_piece_cuts() {
         "expected >= 676 upstream cases, ran {upstream_count}"
     );
 
-    let cm_table = commonmark_phase_table();
     let cm_text = fs::read_to_string(manifest_dir.join("../../specs/upstream/commonmark/spec.txt"))
         .expect("expected commonmark spec");
     let cm_profile = DialectProfile::commonmark();
     for case in load_upstream(&cm_text) {
-        let base_cm = Session::open(&case.markdown, cm_profile.clone())
-            .expect("cm session")
-            .snapshot()
-            .materialize_ast();
-        let expected_dump = markdown_core::dump::dump(&base_cm, &case.markdown);
-        let unsplit = parse_with_kernel(&case.markdown, &cm_table);
-        let unsplit_dump = markdown_core::dump::dump(&unsplit.root, &case.markdown);
-        assert_eq!(
-            unsplit_dump, expected_dump,
-            "CommonMark unsplit #{}",
-            case.number
-        );
+        let unsplit = open_base_check(&case.markdown, &cm_profile);
         let cuts = seeded_short_cuts(
             &case.markdown,
             (case.number as u64).wrapping_mul(0x94D0_49BB),
         );
         let label = format!("commonmark-profile#{}", case.number);
-        assert_cuts_match(
-            &case.markdown,
-            &cuts,
-            &cm_table,
-            &unsplit_dump,
-            &unsplit,
-            &label,
-        );
+        assert_cuts_match(&case.markdown, &cuts, &cm_profile, &unsplit, &label);
     }
 }
 
 #[test]
 fn unpaired_openers_and_dense_inline_shapes_hold() {
-    let table = core_phase_table();
+    let core_profile = DialectProfile::core();
     let cases = [
         "[{*em*}",
         "![{*em*}",
@@ -1093,10 +1058,9 @@ fn unpaired_openers_and_dense_inline_shapes_hold() {
     ];
 
     for (idx, md) in cases.iter().enumerate() {
-        let unsplit = parse_with_kernel(md, &table);
-        let unsplit_dump = markdown_core::dump::dump(&unsplit.root, md);
-        let ref_dump = markdown_core::dump::dump(&markdown_core::parse(md), md);
-        assert_eq!(unsplit_dump, ref_dump, "unpaired/attr case #{idx}: {md:?}");
+        let unsplit = open_base_check(md, &core_profile);
+        let ref_dump = markdown_core::dump::dump(&baseline_parse(md), md);
+        assert_eq!(unsplit.dump, ref_dump, "unpaired/attr case #{idx}: {md:?}");
 
         let borders: Vec<usize> = md
             .char_indices()
@@ -1105,13 +1069,14 @@ fn unpaired_openers_and_dense_inline_shapes_hold() {
             .collect();
         for &cut in &borders {
             let cuts = [0usize, cut, md.len()];
-            assert_cuts_match(md, &cuts, &table, &unsplit_dump, &unsplit, md);
+            assert_cuts_match(md, &cuts, &core_profile, &unsplit, md);
         }
     }
 
     for md in ["- * a\n\n  * b\n", "- * a\n\n  * b\n- c\n"] {
-        let unsplit = parse_with_kernel(md, &table);
-        let unsplit_dump = markdown_core::dump::dump(&unsplit.root, md);
+        let unsplit = open_base_check(md, &core_profile);
+        let ref_dump = markdown_core::dump::dump(&baseline_parse(md), md);
+        assert_eq!(unsplit.dump, ref_dump, "list seam case: {md:?}");
         let borders: Vec<usize> = md
             .char_indices()
             .map(|(i, _)| i)
@@ -1119,7 +1084,7 @@ fn unpaired_openers_and_dense_inline_shapes_hold() {
             .collect();
         for &cut in &borders {
             let cuts = [0usize, cut, md.len()];
-            assert_cuts_match(md, &cuts, &table, &unsplit_dump, &unsplit, md);
+            assert_cuts_match(md, &cuts, &core_profile, &unsplit, md);
         }
     }
 
@@ -1178,10 +1143,9 @@ fn unpaired_openers_and_dense_inline_shapes_hold() {
     ];
 
     for (shape_name, doc) in &dense_shapes {
-        let out = parse_with_kernel(doc, &table);
-        let out_dump = markdown_core::dump::dump(&out.root, doc);
-        let ref_dump = markdown_core::dump::dump(&markdown_core::parse(doc), doc);
-        assert_eq!(out_dump, ref_dump, "dense shape {shape_name}");
+        let out = open_base_check(doc, &core_profile);
+        let ref_dump = markdown_core::dump::dump(&baseline_parse(doc), doc);
+        assert_eq!(out.dump, ref_dump, "dense shape {shape_name}");
     }
 }
 
@@ -1195,13 +1159,6 @@ fn session_delims(snapshot: &Snapshot) -> Vec<(Bounds, MarkRole, MarkState)> {
         }
     }
     out
-}
-
-fn kernel_delims(out: &WalkOutput) -> Vec<(Bounds, MarkRole, MarkState)> {
-    out.tokens
-        .iter()
-        .map(|tok| (tok.bounds, tok.role, tok.state))
-        .collect()
 }
 
 fn step_cuts_of(markdown: &str, step: usize) -> Vec<usize> {
@@ -1224,7 +1181,6 @@ fn step_cuts_of(markdown: &str, step: usize) -> Vec<usize> {
 
 #[test]
 fn wide_intra_line_block_and_inline_seams_match() {
-    let table = core_phase_table();
     let core_profile = DialectProfile::core();
 
     // 1. `wide-table-body-pipe`: 240-column GFM table (~6 KB lines) split mid-row across 512 B & 127 B seams.
@@ -1276,20 +1232,11 @@ fn wide_intra_line_block_and_inline_seams_match() {
     ];
 
     for (shape_name, doc) in cases {
-        let session = Session::open(doc, core_profile.clone()).expect("core session");
-        let snap = session.snapshot();
-        let session_dump = markdown_core::dump::dump(&snap.materialize_ast(), doc);
-
-        let unsplit = parse_with_kernel(doc, &table);
-        let unsplit_dump = markdown_core::dump::dump(&unsplit.root, doc);
+        let unsplit = open_base_check(doc, &core_profile);
+        let ref_dump = markdown_core::dump::dump(&baseline_parse(doc), doc);
         assert_eq!(
-            unsplit_dump, session_dump,
-            "{shape_name}: unsplit AST vs Session::open"
-        );
-        assert_eq!(
-            kernel_delims(&unsplit),
-            session_delims(&snap),
-            "{shape_name}: unsplit delimiter tokens vs Session::open"
+            unsplit.dump, ref_dump,
+            "{shape_name}: unsplit AST vs baseline_parse"
         );
 
         for step in [512usize, 127usize] {
@@ -1298,14 +1245,13 @@ fn wide_intra_line_block_and_inline_seams_match() {
                 cuts.len() >= 10,
                 "{shape_name}: expected >= 10 pieces at step {step}"
             );
-            assert_cuts_match(doc, &cuts, &table, &unsplit_dump, &unsplit, shape_name);
+            assert_cuts_match(doc, &cuts, &core_profile, &unsplit, shape_name);
         }
     }
 }
 
 #[test]
 fn cross_piece_settled_prose_hosts_visit_local_pieces_alone() {
-    let table = core_phase_table();
     let core_profile = DialectProfile::core();
 
     // Adversarial O(P * S) shapes with piece cuts at every char boundary:
@@ -1321,30 +1267,20 @@ fn cross_piece_settled_prose_hosts_visit_local_pieces_alone() {
         ("cross-piece-mid-host-2k", doc_mid.as_str()),
         ("distant-settlement-blank-4k", doc_wide_blank.as_str()),
     ] {
-        let session = Session::open(doc, core_profile.clone()).expect("core session");
-        let snap = session.snapshot();
-        let session_dump = markdown_core::dump::dump(&snap.materialize_ast(), doc);
-
-        let unsplit = parse_with_kernel(doc, &table);
-        let unsplit_dump = markdown_core::dump::dump(&unsplit.root, doc);
+        let unsplit = open_base_check(doc, &core_profile);
+        let ref_dump = markdown_core::dump::dump(&baseline_parse(doc), doc);
         assert_eq!(
-            unsplit_dump, session_dump,
-            "{case_name}: unsplit AST vs Session::open"
-        );
-        assert_eq!(
-            kernel_delims(&unsplit),
-            session_delims(&snap),
-            "{case_name}: unsplit delimiter tokens vs Session::open"
+            unsplit.dump, ref_dump,
+            "{case_name}: unsplit AST vs baseline_parse"
         );
 
         let cuts = char_cuts_of(doc);
-        assert_cuts_match(doc, &cuts, &table, &unsplit_dump, &unsplit, case_name);
+        assert_cuts_match(doc, &cuts, &core_profile, &unsplit, case_name);
     }
 }
 
 #[test]
 fn quoted_multiline_inline_hosts_scale_with_prefix_holes() {
-    let table = core_phase_table();
     let core_profile = DialectProfile::core();
 
     // Adversarial container-prefix hole shapes (`O(H)` lines in a single `Paragraph` host):
@@ -1357,30 +1293,20 @@ fn quoted_multiline_inline_hosts_scale_with_prefix_holes() {
         ("quoted-multiline-4k", doc_quoted.as_str(), 127usize),
         ("nested-hole-straddle-1k", doc_nested.as_str(), 97usize),
     ] {
-        let session = Session::open(doc, core_profile.clone()).expect("core session");
-        let snap = session.snapshot();
-        let session_dump = markdown_core::dump::dump(&snap.materialize_ast(), doc);
-
-        let unsplit = parse_with_kernel(doc, &table);
-        let unsplit_dump = markdown_core::dump::dump(&unsplit.root, doc);
+        let unsplit = open_base_check(doc, &core_profile);
+        let ref_dump = markdown_core::dump::dump(&baseline_parse(doc), doc);
         assert_eq!(
-            unsplit_dump, session_dump,
-            "{case_name}: unsplit AST vs Session::open"
-        );
-        assert_eq!(
-            kernel_delims(&unsplit),
-            session_delims(&snap),
-            "{case_name}: unsplit delimiter tokens vs Session::open"
+            unsplit.dump, ref_dump,
+            "{case_name}: unsplit AST vs baseline_parse"
         );
 
         let cuts = step_cuts_of(doc, step);
-        assert_cuts_match(doc, &cuts, &table, &unsplit_dump, &unsplit, case_name);
+        assert_cuts_match(doc, &cuts, &core_profile, &unsplit, case_name);
     }
 }
 
 #[test]
 fn consecutive_reference_defs_with_titles_and_attrs_scale() {
-    let table = core_phase_table();
     let core_profile = DialectProfile::core();
 
     // Adversarial consecutive `Phase::ContentDef` runs followed by trailing prose:
@@ -1403,30 +1329,20 @@ fn consecutive_reference_defs_with_titles_and_attrs_scale() {
             197usize,
         ),
     ] {
-        let session = Session::open(doc, core_profile.clone()).expect("core session");
-        let snap = session.snapshot();
-        let session_dump = markdown_core::dump::dump(&snap.materialize_ast(), doc);
-
-        let unsplit = parse_with_kernel(doc, &table);
-        let unsplit_dump = markdown_core::dump::dump(&unsplit.root, doc);
+        let unsplit = open_base_check(doc, &core_profile);
+        let ref_dump = markdown_core::dump::dump(&baseline_parse(doc), doc);
         assert_eq!(
-            unsplit_dump, session_dump,
-            "{case_name}: unsplit AST vs Session::open"
-        );
-        assert_eq!(
-            kernel_delims(&unsplit),
-            session_delims(&snap),
-            "{case_name}: unsplit delimiter tokens vs Session::open"
+            unsplit.dump, ref_dump,
+            "{case_name}: unsplit AST vs baseline_parse"
         );
 
         let cuts = step_cuts_of(doc, step);
-        assert_cuts_match(doc, &cuts, &table, &unsplit_dump, &unsplit, case_name);
+        assert_cuts_match(doc, &cuts, &core_profile, &unsplit, case_name);
     }
 }
 
 #[test]
 fn citation_transparent_delim_brackets_hold_across_seams() {
-    let table = core_phase_table();
     let core_profile = DialectProfile::core();
     let cases = [
         "[see [*]* @doe]",
@@ -1445,20 +1361,11 @@ fn citation_transparent_delim_brackets_hold_across_seams() {
     ];
 
     for md in cases {
-        let session = Session::open(md, core_profile.clone()).expect("core session");
-        let snap = session.snapshot();
-        let session_dump = markdown_core::dump::dump(&snap.materialize_ast(), md);
-
-        let unsplit = parse_with_kernel(md, &table);
-        let unsplit_dump = markdown_core::dump::dump(&unsplit.root, md);
+        let unsplit = open_base_check(md, &core_profile);
+        let ref_dump = markdown_core::dump::dump(&baseline_parse(md), md);
         assert_eq!(
-            unsplit_dump, session_dump,
-            "citation transparent bracket AST vs Session::open: {md:?}"
-        );
-        assert_eq!(
-            kernel_delims(&unsplit),
-            session_delims(&snap),
-            "citation transparent bracket delims vs Session::open: {md:?}"
+            unsplit.dump, ref_dump,
+            "citation transparent bracket AST vs baseline_parse: {md:?}"
         );
 
         let borders: Vec<usize> = md
@@ -1467,16 +1374,9 @@ fn citation_transparent_delim_brackets_hold_across_seams() {
             .filter(|&i| i > 0 && i < md.len())
             .collect();
         for (i, &c1) in borders.iter().enumerate() {
-            assert_cuts_match(md, &[0, c1, md.len()], &table, &unsplit_dump, &unsplit, md);
+            assert_cuts_match(md, &[0, c1, md.len()], &core_profile, &unsplit, md);
             for &c2 in &borders[i + 1..] {
-                assert_cuts_match(
-                    md,
-                    &[0, c1, c2, md.len()],
-                    &table,
-                    &unsplit_dump,
-                    &unsplit,
-                    md,
-                );
+                assert_cuts_match(md, &[0, c1, c2, md.len()], &core_profile, &unsplit, md);
             }
         }
     }
@@ -1484,39 +1384,25 @@ fn citation_transparent_delim_brackets_hold_across_seams() {
 
 #[test]
 fn citations_with_nested_links_scale() {
-    let table = core_phase_table();
     let core_profile = DialectProfile::core();
 
     let doc_16k = "[@a [x](u)] ".repeat(16_000);
-    let session = Session::open(&doc_16k, core_profile.clone()).expect("core session");
-    let snap = session.snapshot();
-    let session_dump = markdown_core::dump::dump(&snap.materialize_ast(), &doc_16k);
-
-    let unsplit = parse_with_kernel(&doc_16k, &table);
-    let unsplit_dump = markdown_core::dump::dump(&unsplit.root, &doc_16k);
+    let unsplit_16k = open_base_check(&doc_16k, &core_profile);
+    let ref_16k = markdown_core::dump::dump(&baseline_parse(&doc_16k), &doc_16k);
     assert_eq!(
-        unsplit_dump, session_dump,
-        "citations-with-links-16k: unsplit AST vs Session::open"
-    );
-    assert_eq!(
-        kernel_delims(&unsplit),
-        session_delims(&snap),
-        "citations-with-links-16k: unsplit delimiter tokens vs Session::open"
+        unsplit_16k.dump, ref_16k,
+        "citations-with-links-16k: unsplit AST vs baseline_parse"
     );
 
     let doc_2k = "[@a [x](u)] ".repeat(2_000);
-    let session_2k = Session::open(&doc_2k, core_profile).expect("core session");
-    let snap_2k = session_2k.snapshot();
-    let session_2k_dump = markdown_core::dump::dump(&snap_2k.materialize_ast(), &doc_2k);
-    let unsplit_2k = parse_with_kernel(&doc_2k, &table);
-    let unsplit_2k_dump = markdown_core::dump::dump(&unsplit_2k.root, &doc_2k);
-    assert_eq!(unsplit_2k_dump, session_2k_dump);
+    let unsplit_2k = open_base_check(&doc_2k, &core_profile);
+    let ref_2k = markdown_core::dump::dump(&baseline_parse(&doc_2k), &doc_2k);
+    assert_eq!(unsplit_2k.dump, ref_2k);
     let cuts = step_cuts_of(&doc_2k, 197);
     assert_cuts_match(
         &doc_2k,
         &cuts,
-        &table,
-        &unsplit_2k_dump,
+        &core_profile,
         &unsplit_2k,
         "citations-with-links-2k",
     );

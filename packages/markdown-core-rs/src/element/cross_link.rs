@@ -264,7 +264,7 @@ fn lower(view: &LowerView<'_>, state: ElemState, _children: Vec<Node>) -> Kind {
     let dest_end = (full.start + state.word_a as usize)
         .max(dest_start)
         .min(full.end);
-    let written = view.text.slice_str(Bounds::new(dest_start, dest_end));
+    let written = view.slice_in(Bounds::new(dest_start, dest_end));
 
     let dest = match written.find('#') {
         Some(hash) => {
@@ -290,7 +290,7 @@ fn lower(view: &LowerView<'_>, state: ElemState, _children: Vec<Node>) -> Kind {
     } else {
         let l_start = (full.start + state.word_b as usize).min(full.end);
         let l_end = full.end.saturating_sub(2).max(l_start);
-        let raw_label = view.text.slice_str(Bounds::new(l_start, l_end));
+        let raw_label = view.slice_in(Bounds::new(l_start, l_end));
         if is_embed {
             Some(raw_label)
         } else {

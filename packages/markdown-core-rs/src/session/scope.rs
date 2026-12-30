@@ -12,15 +12,57 @@
 //! lookaheads and `O(log B)` tile/block/container/token/unresolved queries.
 
 use crate::ast::{Bounds, Kind, Node};
+use crate::contract::{OwnerId, RecTag, RuleId};
+use crate::kernel::probe::SPLIT_CONT_LEAF;
 #[cfg(test)]
 pub use crate::kernel::seam::{
     AutolinkClose, BraTransfer, DelimTransfer, EscCloseStats, PeerTail, RawDestStats,
-    RawUnescapedClose, SliceAhead, TickRunStats, UrlStats, UrlTrans, WideTickIndex,
+    RawUnescapedClose, TickRunStats, UrlStats, UrlTrans, WideTickIndex,
 };
-use crate::kernel::seam::{HasSeamStats, SeamStats};
+use crate::kernel::seam::{HasSeamStats, SeamStats, VEILED_MID_BRA, VEILED_MID_DELIM};
 use crate::session::index::OrderKey;
 use crate::sum::{TreeStats, View};
 use crate::text::CloserMask;
+
+/// Inline veil descriptor projected lazily over interior foldable piece ranges in `TileTree`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VeilSpec {
+    pub veiled_owner: OwnerId,
+    pub source_owner: OwnerId,
+    pub tag: RecTag,
+    pub flag: u8,
+    pub rule_or_depth: u16,
+    pub mid_rule: Option<RuleId>,
+}
+
+/// Lazy range tag stored on [`crate::sum::TreeNode`]s in `TileTree`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum VeilTag {
+    #[default]
+    Keep,
+    Set(VeilSpec),
+    Clear,
+}
+
+impl VeilTag {
+    #[inline]
+    #[must_use]
+    pub const fn as_spec(self) -> Option<VeilSpec> {
+        match self {
+            Self::Set(spec) => Some(spec),
+            Self::Keep | Self::Clear => None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn compose(outer: Self, inner: Self) -> Self {
+        match outer {
+            Self::Keep => inner,
+            Self::Set(_) | Self::Clear => outer,
+        }
+    }
+}
 
 /// The start of a container, in the tile or part that holds its opening bytes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -714,6 +756,16 @@ const fn seal_times(one: u64, other: u64) -> u64 {
     seal_sum(low, top)
 }
 
+#[inline]
+const fn mix_veil_word(mut h: u64) -> u64 {
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^= h >> 31;
+    (h % (SEAL_PRIME - 1)) + 1
+}
+
 impl Default for Seal {
     fn default() -> Self {
         Self {
@@ -740,6 +792,34 @@ impl Seal {
         }
     }
 
+    /// Homomorphic veiled seal `m_veil = (alpha(spec) * m_text + beta(spec) * cuts) mod (2^61 - 1)`
+    /// shared by both individual veiled-middle pieces and lazy `VeilTag::Set(spec)` subtrees.
+    #[must_use]
+    pub const fn veiled(text_seal: Self, tag: RecTag, flag: u8, rule_or_depth: u16) -> Self {
+        let (eff_flag, eff_rule) = if tag.0 == RecTag::SPACE.0 {
+            let split_bit = flag & SPLIT_CONT_LEAF;
+            let raw_f = flag & !SPLIT_CONT_LEAF;
+            let norm_f = (if raw_f == 2 { 0 } else { raw_f }) | split_bit;
+            let norm_r = if split_bit != 0 { rule_or_depth } else { 0 };
+            (norm_f, norm_r)
+        } else if tag.0 == RecTag::CONTENT.0 {
+            (flag, 0)
+        } else {
+            (flag, rule_or_depth)
+        };
+        let packed = (tag.0 as u64) | ((eff_flag as u64) << 8) | ((eff_rule as u64) << 16);
+        let alpha = mix_veil_word(packed ^ 0x517C_C1B7_2722_0A95);
+        let beta = mix_veil_word(packed ^ 0x9E37_79B9_7F4A_7C15);
+        Self {
+            cuts: text_seal.cuts,
+            marks: seal_sum(
+                seal_times(alpha, text_seal.marks),
+                seal_times(beta, text_seal.cuts),
+            ),
+            power: text_seal.power,
+        }
+    }
+
     #[must_use]
     #[inline]
     pub const fn combine(self, right: Self) -> Self {
@@ -763,6 +843,33 @@ impl Seal {
 pub enum Side {
     /// Contiguous leaf run with `(tag_code, effective_rule_or_depth)`.
     Leaf(u8, u16),
+}
+
+pub(crate) const fn token_side_of(tag: RecTag, rule_or_depth: u16) -> Option<Side> {
+    if tag.0 == RecTag::CONTENT.0
+        || tag.0 == RecTag::SPACE.0
+        || tag.0 == RecTag::LITERAL.0
+        || tag.as_delimiter().is_some()
+    {
+        Some(Side::Leaf(tag.0, rule_or_depth))
+    } else {
+        None
+    }
+}
+
+/// Shared token-leaf fusion predicate and normalized `rule_or_depth` key across `scope`, `tree`, and `part`.
+pub(crate) const fn token_leaf_fusion(tag: RecTag, flag: u8, rule_or_depth: u16) -> (bool, u16) {
+    let can_fuse = tag.0 == RecTag::CONTENT.0
+        || ((tag.0 == RecTag::SPACE.0
+            || tag.0 == RecTag::LITERAL.0
+            || tag.as_delimiter().is_some())
+            && (flag & SPLIT_CONT_LEAF) != 0);
+    let norm_rule = if tag.0 == RecTag::CONTENT.0 {
+        0
+    } else {
+        rule_or_depth
+    };
+    (can_fuse, norm_rule)
 }
 
 /// Exact fused token count across pieces (`O(1)` associative monoid).
@@ -926,14 +1033,19 @@ pub struct TileStats {
     pub all_mid_chain: bool,
     pub has_line_end: bool,
     pub has_aux_states: bool,
+    pub has_host_sidecar: bool,
     pub all_space_tape: bool,
     pub all_soft_raw_blank: bool,
     pub all_plain_prose: bool,
-    pub has_folded_veil: bool,
+    pub has_veiled_tag: bool,
+    pub all_veiled_tag: bool,
     pub all_veiled_mid: bool,
     pub all_veil_foldable: bool,
     pub has_named_defs: bool,
     pub has_cross_bra_opens: bool,
+    pub has_cross_inline_frame: bool,
+    pub has_live_cell: bool,
+    pub has_pruned_cell: bool,
     pub seam: SeamStats,
     pub tiles: TileSpanStats,
     pub inline_frames: Balance,
@@ -944,12 +1056,83 @@ pub struct TileStats {
     pub first_anchor_end: Option<usize>,
     pub scope: ScopeStats,
     pub seal: Seal,
+    pub text_seal: Seal,
     pub tokens: TokenRun,
     pub row: RowCells,
     pub bares: Bares,
     pub reach: ReachSpan,
     pub eof_closers: CloserMask,
     pub last_order: Option<OrderKey>,
+}
+
+impl TileStats {
+    /// Projects an untagged foldable summary `self` under lazy [`VeilSpec`] (`O(1)` monoid homomorphism).
+    #[must_use]
+    pub fn as_veiled(&self, spec: VeilSpec) -> Self {
+        if !self.live {
+            return self.clone();
+        }
+        let mut seam = self.seam.clone();
+        seam.has_exhausted_inline = false;
+        seam.has_veiled_lead = true;
+        seam.has_veiled_tail = false;
+        seam.bra = VEILED_MID_BRA;
+        seam.delim = VEILED_MID_DELIM;
+
+        let (can_fuse, norm_rule) = token_leaf_fusion(spec.tag, spec.flag, spec.rule_or_depth);
+        let side = token_side_of(spec.tag, norm_rule);
+        let tokens = if self.seam.bytes == 0 {
+            TokenRun::default()
+        } else if can_fuse && side.is_some() {
+            TokenRun::of(1, side, side)
+        } else {
+            TokenRun::of(self.seam.pieces, None, None)
+        };
+
+        Self {
+            live: true,
+            all_mid_chain: true,
+            has_line_end: false,
+            has_aux_states: false,
+            has_host_sidecar: false,
+            all_space_tape: false,
+            all_soft_raw_blank: self.all_soft_raw_blank,
+            all_plain_prose: false,
+            has_veiled_tag: true,
+            all_veiled_tag: true,
+            all_veiled_mid: true,
+            all_veil_foldable: self.all_veil_foldable,
+            has_named_defs: false,
+            has_cross_bra_opens: false,
+            has_cross_inline_frame: true,
+            has_live_cell: self.has_live_cell,
+            has_pruned_cell: self.has_pruned_cell,
+            seam,
+            tiles: self.tiles,
+            inline_frames: Balance::default(),
+            non_delim_frames: Balance::default(),
+            balance: self.balance,
+            held: self.held,
+            last_tail_quotes: self.last_tail_quotes,
+            first_anchor_end: self.first_anchor_end,
+            scope: self.scope,
+            seal: Seal::veiled(self.text_seal, spec.tag, spec.flag, spec.rule_or_depth),
+            text_seal: self.text_seal,
+            tokens,
+            row: self.row,
+            bares: Bares {
+                live: self.seam.bytes > 0,
+                ..Bares::default()
+            },
+            reach: ReachSpan {
+                bytes: self.reach.bytes,
+                max_block_over: self.reach.max_block_over,
+                max_over: 0,
+            },
+            eof_closers: self.eof_closers,
+            last_order: self.last_order,
+        }
+    }
 }
 
 impl HasSeamStats for TileStats {
@@ -975,14 +1158,19 @@ impl TreeStats for TileStats {
             all_mid_chain: self.all_mid_chain && right.all_mid_chain,
             has_line_end: self.has_line_end || right.has_line_end,
             has_aux_states: self.has_aux_states || right.has_aux_states,
+            has_host_sidecar: self.has_host_sidecar || right.has_host_sidecar,
             all_space_tape: self.all_space_tape && right.all_space_tape,
             all_soft_raw_blank: self.all_soft_raw_blank && right.all_soft_raw_blank,
             all_plain_prose: self.all_plain_prose && right.all_plain_prose,
-            has_folded_veil: self.has_folded_veil || right.has_folded_veil,
+            has_veiled_tag: self.has_veiled_tag || right.has_veiled_tag,
+            all_veiled_tag: self.all_veiled_tag && right.all_veiled_tag,
             all_veiled_mid: self.all_veiled_mid && right.all_veiled_mid,
             all_veil_foldable: self.all_veil_foldable && right.all_veil_foldable,
             has_named_defs: self.has_named_defs || right.has_named_defs,
             has_cross_bra_opens: self.has_cross_bra_opens || right.has_cross_bra_opens,
+            has_cross_inline_frame: self.has_cross_inline_frame || right.has_cross_inline_frame,
+            has_live_cell: self.has_live_cell || right.has_live_cell,
+            has_pruned_cell: self.has_pruned_cell || right.has_pruned_cell,
             seam: self.seam.combine(&right.seam),
             tiles: self.tiles.combine(right.tiles),
             inline_frames: self.inline_frames.combine(right.inline_frames),
@@ -993,6 +1181,7 @@ impl TreeStats for TileStats {
             first_anchor_end: peers.first_anchor_end,
             scope: peers.scope,
             seal: self.seal.combine(right.seal),
+            text_seal: self.text_seal.combine(right.text_seal),
             tokens: self.tokens.combine(right.tokens),
             row: self.row.then(&right.row),
             bares: self.bares.combine(right.bares),
@@ -1104,6 +1293,20 @@ pub struct Seals(pub Seal);
 impl View<TileStats> for Seals {
     fn of(stats: &TileStats, (): ()) -> Self {
         Self(stats.seal)
+    }
+
+    fn then(&self, right: &Self) -> Self {
+        Self(self.0.combine(right.0))
+    }
+}
+
+/// Rolling piece text-only seal view over [`TileStats`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TextSeals(pub Seal);
+
+impl View<TileStats> for TextSeals {
+    fn of(stats: &TileStats, (): ()) -> Self {
+        Self(stats.text_seal)
     }
 
     fn then(&self, right: &Self) -> Self {

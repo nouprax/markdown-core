@@ -1,176 +1,22 @@
 //! Iterative `O(N)` `TapeWalker` lowering `(Box<[TapeRec]>, TapeAux)` across `1..=P`
-//! pieces into canonical [`Node`]s, definitions, and delimiter tokens (`L2`).
+//! pieces into canonical [`Node`]s (`L2`).
 //!
 //! Zero construct-specific `RuleId` or construct `Kind` branches; zero recursion
 //! on AST or document depth (`check-rust-recursion.mjs`).
 
 use super::probe::{
-    attach_attrs_to_node, leaf_bra_delta, leaf_span_around_holes, unescape_host_delim,
-    BlockGroupEnv, BlockSeqOut, BlockSeqState, BlockSidecar, BraDelta, BuiltChild, DefLookup,
-    ElemRole, ElemState, InlineNodeAction, LowerView, SpanAhead, TextDraft, WalkLeaf,
+    attach_attrs_to_node, leaf_bra_delta, leaf_span_around_holes, slice_without_lead_line_ws,
+    unescape_host_delim, BlockGroupEnv, BlockSeqOut, BlockSeqState, BlockSidecar, BraDelta,
+    BuiltChild, ElemRole, ElemState, InlineNodeAction, LowerView, SpanAhead, TextDraft, WalkLeaf,
     WindowTapeAccess, EXIT_BEFORE_PIECE, SPLIT_CONT_LEAF,
-};
-use super::run::{
-    run_mid_host, run_settled_prose_host, BlockExitState, Kernel, KernelPieceOut, MidHost,
-    SettledProse,
 };
 use super::seam::PeerTail;
 use super::table::PhaseTable;
 use crate::ast::{Attributes, Bounds, Kind, Node};
-use crate::contract::{
-    DefKey, DefRecord, MarkRole, MarkState, OwnerId, Phase, RecTag, RuleId, TapeAux, TapeRec,
-    EXIT_FOLDED, NONE_LINK,
-};
+use crate::contract::{MarkState, Phase, RecTag, RuleId, TapeAux, TapeRec, EXIT_FOLDED, NONE_LINK};
 use crate::sum::TreeStats;
 use crate::text::{HoleList, HoleSlice, TextStore};
 use crate::util::parts::strip_line_end;
-use std::collections::BTreeMap;
-
-/// Delimiter / syntax marker token projected from the tape.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct WalkToken {
-    pub bounds: Bounds,
-    pub rule: RuleId,
-    pub role: MarkRole,
-    pub state: MarkState,
-}
-
-/// Complete output of [`parse_with_kernel`] / [`parse_pieces_with_kernel`].
-#[derive(Debug)]
-pub struct WalkOutput {
-    pub root: Node,
-    pub defs: BTreeMap<DefKey, DefRecord>,
-    pub tokens: Vec<WalkToken>,
-}
-
-/// Parses `source` in a single piece through `Kernel` (`L2`) + `PhaseTable` (`L2`/`L3`)
-/// and lowers the resulting tape via [`TapeWalker`].
-pub fn parse_with_kernel(source: &str, table: &PhaseTable) -> WalkOutput {
-    let store = TextStore::from_text(source);
-    let len = store.len_bytes();
-    parse_pieces_with_kernel(&store, &[0, len], table, None)
-}
-
-/// Parses `store` across arbitrary forced piece boundaries `cuts` (`cuts[0] == 0`,
-/// `cuts.last() == Some(&store.len_bytes())`, monotonic UTF-8 char boundaries — including
-/// arbitrary intra-line cuts) through the two-pass block + inline `Kernel` protocol and [`TapeWalker`].
-pub fn parse_pieces_with_kernel(
-    store: &TextStore,
-    cuts: &[usize],
-    table: &PhaseTable,
-    ahead: Option<SpanAhead<'_>>,
-) -> WalkOutput {
-    let doc_len = store.len_bytes();
-    let default_cuts = [0usize, doc_len];
-    let raw_cuts = if cuts.len() < 2 { &default_cuts } else { cuts };
-    let mut clean_cuts: Vec<usize> = Vec::with_capacity(raw_cuts.len().max(2));
-    clean_cuts.push(0);
-    for &c in raw_cuts {
-        let clamped = c.min(doc_len);
-        if clamped > 0 && clamped < doc_len && clean_cuts.last().copied() != Some(clamped) {
-            clean_cuts.push(clamped);
-        }
-    }
-    if clean_cuts.last().copied() != Some(doc_len) || clean_cuts.len() < 2 {
-        clean_cuts.push(doc_len);
-    }
-
-    let piece_count = clean_cuts.len() - 1;
-    let mut kernels: Vec<(OwnerId, Bounds, Kernel<'_>)> = Vec::with_capacity(piece_count);
-    let mut defs: BTreeMap<DefKey, DefRecord> = BTreeMap::new();
-    let mut settled_items: Vec<(usize, OwnerId, SettledProse)> = Vec::new();
-    let mut mid_hosts: Vec<(usize, OwnerId, MidHost)> = Vec::new();
-    let mut prev_exit = BlockExitState::default();
-
-    for idx in 0..piece_count {
-        let piece_bounds = Bounds::new(clean_cuts[idx], clean_cuts[idx + 1]);
-        let owner = OwnerId((idx + 1) as u64);
-        let mut kernel = Kernel::new(store, table, owner, piece_bounds, DefLookup::none());
-        if idx > 0 {
-            kernel.resume_from_exit(&prev_exit);
-        }
-        kernel.step_piece_lines();
-        let is_last = idx + 1 == piece_count;
-        kernel.finish_blocks(is_last);
-        for rec in kernel.emitted_defs() {
-            defs.entry(rec.key.clone()).or_insert_with(|| rec.clone());
-        }
-        for sp in kernel.take_settled_cross_prose() {
-            settled_items.push((idx, owner, sp));
-        }
-        for mh in kernel.take_settled_mid_hosts() {
-            mid_hosts.push((idx, owner, mh));
-        }
-        prev_exit = kernel.block_exit_state();
-        kernels.push((owner, piece_bounds, kernel));
-    }
-
-    let lookup_fn = |key: &DefKey| defs.contains_key(key);
-    let def_lookup = DefLookup::of(&lookup_fn);
-
-    for (end_idx, end_owner, sp) in &settled_items {
-        let inline_out = run_settled_prose_host(
-            (store, table, *end_owner),
-            sp,
-            def_lookup,
-            (ahead, Some(&clean_cuts)),
-        );
-        let first_idx = clean_cuts[1..]
-            .partition_point(|&hi| hi <= sp.enter_at)
-            .min(piece_count);
-        let mut saw_end = false;
-        for (rel_idx, (_, p_bounds, kernel)) in kernels[first_idx..].iter_mut().enumerate() {
-            let piece_idx = first_idx + rel_idx;
-            if p_bounds.start > sp.exit_at {
-                break;
-            }
-            if piece_idx == *end_idx {
-                saw_end = true;
-            }
-            kernel.emit_settled_prose_slice(sp, inline_out.as_ref(), piece_idx.cmp(end_idx));
-        }
-        if !saw_end {
-            kernels[*end_idx].2.emit_settled_prose_slice(
-                sp,
-                inline_out.as_ref(),
-                core::cmp::Ordering::Equal,
-            );
-        }
-    }
-
-    for (start_idx, start_owner, mh) in &mid_hosts {
-        let inline_out = run_mid_host(
-            (store, table, *start_owner),
-            mh,
-            def_lookup,
-            (ahead, Some(&clean_cuts)),
-        );
-        for (rel_idx, (_, p_bounds, kernel)) in kernels[*start_idx..].iter_mut().enumerate() {
-            let abs_idx = *start_idx + rel_idx;
-            if let Some(slot) = kernel.mid_host_slot(mh.id) {
-                kernel.emit_mid_host_slice(mh, &inline_out, slot, abs_idx == *start_idx);
-            }
-            if (mh.span.bounds.end > mh.span.bounds.start && p_bounds.end >= mh.span.bounds.end)
-                || p_bounds.end > mh.span.bounds.end
-            {
-                break;
-            }
-        }
-    }
-
-    let mut piece_outs: Vec<(OwnerId, Bounds, KernelPieceOut)> = Vec::with_capacity(piece_count);
-    for (owner, bounds, kernel) in kernels {
-        let out = kernel.finish_inlines_with_cuts(def_lookup, ahead, Some(&clean_cuts));
-        piece_outs.push((owner, bounds, out));
-    }
-
-    let slice_refs: Vec<(Bounds, &[TapeRec], &TapeAux)> = piece_outs
-        .iter()
-        .map(|(_, b, out)| (*b, &*out.tape, &out.aux))
-        .collect();
-    let (root, tokens) = TapeWalker::lower_document(store, table, &slice_refs);
-    WalkOutput { root, defs, tokens }
-}
 
 /// Iterative tape walker (`L2`).
 pub struct TapeWalker;
@@ -200,23 +46,24 @@ pub(crate) struct WindowPathFrame<'a> {
 }
 
 /// Lowered output of [`TapeWalker::lower_window`] over a contiguous stretch of pieces (`L2`).
-#[derive(Debug)]
 pub(crate) struct WindowLowerOut<'a> {
     pub path_frames: Vec<WindowPathFrame<'a>>,
     pub root_children: Vec<BuiltChild>,
     pub root_leaves: Vec<WalkLeaf>,
     pub holes: HoleList,
+    pub read_buf: InlineReadBuf<'a>,
 }
 
 #[derive(Clone, Copy)]
-struct WalkEnv<'a> {
+struct WalkEnv<'a, 'h> {
     store: &'a TextStore,
     table: &'a PhaseTable,
     ahead: Option<SpanAhead<'a>>,
     window_tapes: Option<&'a dyn WindowTapeAccess>,
-    holes: HoleSlice<'a>,
+    holes: HoleSlice<'h>,
     doc_len: usize,
     omit_text_data: bool,
+    clip_window: Option<Bounds>,
 }
 
 #[derive(Debug)]
@@ -232,23 +79,19 @@ struct OpenFrame<'a> {
     leaves: Vec<WalkLeaf>,
     children: Vec<BuiltChild>,
     reopened_prior: Option<BuiltChild>,
-    saw_own_open_tok: bool,
-    unclosed_open_tok: Option<usize>,
-    direct_toks: Vec<usize>,
 }
 
 impl TapeWalker {
-    /// Lowers `1..=P` piece tapes into a `Kind::Document` root [`Node`] and flat [`WalkToken`] list.
+    /// Lowers `1..=P` piece tapes into a `Kind::Document` root [`Node`].
     #[allow(clippy::too_many_lines)]
     pub fn lower_document(
         store: &TextStore,
         table: &PhaseTable,
         pieces: &[(Bounds, &[TapeRec], &TapeAux)],
-    ) -> (Node, Vec<WalkToken>) {
+    ) -> Node {
         let doc_len = store.len_bytes();
         let mut holes = HoleList::new();
 
-        // Pass 1 over tape records: collect container prefix holes across all pieces.
         for &(piece_bounds, records, _aux) in pieces {
             let base = piece_bounds.start;
             for rec in records {
@@ -261,7 +104,6 @@ impl TapeWalker {
             }
         }
 
-        // Pass 2: iterative explicit-stack frame evaluation and token projection across all pieces.
         let env = WalkEnv {
             store,
             table,
@@ -270,13 +112,12 @@ impl TapeWalker {
             holes: holes.as_slice(),
             doc_len,
             omit_text_data: false,
+            clip_window: None,
         };
-        let mut tokens: Vec<WalkToken> = Vec::new();
-        let mut dead_toks: Vec<bool> = Vec::new();
         let mut stack: Vec<OpenFrame<'_>> = Vec::new();
-        let mut cell_meta: Vec<(Option<usize>, usize, Option<usize>)> = Vec::new();
         let mut root_children: Vec<BuiltChild> = Vec::new();
         let mut root_leaves: Vec<WalkLeaf> = Vec::new();
+        let mut read_buf = InlineReadBuf::default();
 
         for &(piece_bounds, records, aux) in pieces {
             let base = piece_bounds.start;
@@ -305,30 +146,6 @@ impl TapeWalker {
                     } else {
                         None
                     };
-                    let eff_st = reopened_prior.as_ref().map_or(state, |pb| pb.state);
-                    let pk_opt = table
-                        .spec_of(eff_st.rule)
-                        .and_then(|s| s.block)
-                        .map(|b| (b.peer_kind)(eff_st));
-                    let inherited_cols = cell_meta.last().and_then(|m| m.0);
-                    let this_cols = match pk_opt {
-                        Some(super::probe::BlockPeerKind::Table { cols }) => Some(cols as usize),
-                        _ => None,
-                    };
-                    let active_cols = this_cols.or(inherited_cols);
-                    let prune_from = if pk_opt == Some(super::probe::BlockPeerKind::TableCell) {
-                        let cur_ord = cell_meta.last_mut().map_or(0, |pm| {
-                            let ord = pm.1;
-                            pm.1 += 1;
-                            ord
-                        });
-                        active_cols
-                            .filter(|&cols| cur_ord >= cols)
-                            .map(|_| tokens.len())
-                    } else {
-                        None
-                    };
-                    cell_meta.push((active_cols, 0, prune_from));
                     let parent_delim = stack.last().and_then(|f| f.host_delim);
                     let this_delim = table
                         .spec_of(state.rule)
@@ -347,9 +164,6 @@ impl TapeWalker {
                         leaves: Vec::new(),
                         children: Vec::new(),
                         reopened_prior,
-                        saw_own_open_tok: false,
-                        unclosed_open_tok: None,
-                        direct_toks: Vec::new(),
                     });
                     idx += 1;
                     continue;
@@ -358,11 +172,6 @@ impl TapeWalker {
                 if tag == RecTag::EXIT {
                     let is_folded = (rec.flag & EXIT_FOLDED) != 0;
                     let before_piece = (rec.flag & EXIT_BEFORE_PIECE) != 0;
-                    if let Some((_, _, Some(from_tok))) = cell_meta.pop() {
-                        for d in &mut dead_toks[from_tok..] {
-                            *d = true;
-                        }
-                    }
                     if let Some(mut frame) = stack.pop() {
                         let end = if before_piece {
                             strip_line_end(store, Bounds::new(frame.start, base))
@@ -411,15 +220,7 @@ impl TapeWalker {
                                     }
                                 }
                             }
-                            let frame_toks = core::mem::take(&mut frame.direct_toks);
-                            let built = finish_frame(&env, frame, end);
-                            if built.suppress_delimiters {
-                                for tok_idx in frame_toks {
-                                    if tok_idx < dead_toks.len() {
-                                        dead_toks[tok_idx] = true;
-                                    }
-                                }
-                            }
+                            let built = finish_frame(&env, frame, end, &mut read_buf);
                             if let Some(parent) = stack.last_mut() {
                                 parent.children.push(built);
                             } else {
@@ -434,47 +235,6 @@ impl TapeWalker {
                 let bounds =
                     Bounds::new(base + rec.rel_start as usize, base + rec.rel_end as usize);
                 let is_split_cont = (rec.flag & SPLIT_CONT_LEAF) != 0;
-
-                if let Some((role, mstate)) = tag.as_delimiter() {
-                    let tok_rule = RuleId(rec.rule_or_depth);
-                    let mut fused = false;
-                    if is_split_cont {
-                        if let Some(prev_tok) = tokens
-                            .iter_mut()
-                            .rev()
-                            .find(|t| t.rule == tok_rule && t.bounds.end == bounds.start)
-                        {
-                            prev_tok.bounds.end = bounds.end;
-                            fused = true;
-                        }
-                    }
-                    if !fused {
-                        let tok_idx = tokens.len();
-                        tokens.push(WalkToken {
-                            bounds,
-                            rule: tok_rule,
-                            role,
-                            state: mstate,
-                        });
-                        dead_toks.push(false);
-                        if let Some(top) = stack.last_mut() {
-                            top.direct_toks.push(tok_idx);
-                            if tok_rule == top.rule {
-                                if !top.saw_own_open_tok {
-                                    top.saw_own_open_tok = true;
-                                    if role == MarkRole::Open && mstate == MarkState::Unclosed {
-                                        top.unclosed_open_tok = Some(tok_idx);
-                                    }
-                                } else if role == MarkRole::Close && mstate == MarkState::Paired {
-                                    if let Some(open_idx) = top.unclosed_open_tok.take() {
-                                        tokens[open_idx].state = MarkState::Paired;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
                 let text = if rec.link == NONE_LINK || tag.as_delimiter().is_some() {
                     None
                 } else {
@@ -514,22 +274,8 @@ impl TapeWalker {
             }
         }
 
-        // Close any frames left open at document end.
-        while let Some(mut frame) = stack.pop() {
-            if let Some((_, _, Some(from_tok))) = cell_meta.pop() {
-                for d in &mut dead_toks[from_tok..] {
-                    *d = true;
-                }
-            }
-            let frame_toks = core::mem::take(&mut frame.direct_toks);
-            let built = finish_frame(&env, frame, doc_len);
-            if built.suppress_delimiters {
-                for tok_idx in frame_toks {
-                    if tok_idx < dead_toks.len() {
-                        dead_toks[tok_idx] = true;
-                    }
-                }
-            }
+        while let Some(frame) = stack.pop() {
+            let built = finish_frame(&env, frame, doc_len, &mut read_buf);
             if let Some(parent) = stack.last_mut() {
                 parent.children.push(built);
             } else {
@@ -548,60 +294,13 @@ impl TapeWalker {
             None,
         );
         let doc_span_end = strip_line_end(store, Bounds::new(0, doc_len));
-        let root = Node::new(
+        Node::new(
             Kind::Document {
                 metadata: seq.metadata,
                 content: seq.content,
             },
             Bounds::new(0, doc_span_end),
-        );
-
-        // Any paired block-phase delimiter whose bytes end up inside a `Kind::Text` node formed
-        // nothing and was refused into literal content (`session/read.rs:608-610`).
-        let mut text_spans: Vec<Bounds> = Vec::new();
-        let mut visit_stack: Vec<&Node> = vec![&root];
-        while let Some(cur_node) = visit_stack.pop() {
-            if matches!(cur_node.kind, Kind::Text { .. }) {
-                text_spans.push(cur_node.span);
-            } else {
-                let kids = cur_node.owned();
-                for ch in kids.into_iter().rev() {
-                    visit_stack.push(ch);
-                }
-            }
-        }
-        if !text_spans.is_empty() {
-            text_spans.sort_by_key(|a| a.start);
-            for (tok_i, tok) in tokens.iter().enumerate() {
-                let is_block_delim = tok.state == MarkState::Paired
-                    && table.spec_of(tok.rule).is_some_and(|s| {
-                        matches!(
-                            s.phase,
-                            crate::contract::Phase::Container | crate::contract::Phase::FlowLeaf
-                        )
-                    });
-                if is_block_delim && !dead_toks[tok_i] {
-                    let at = text_spans.partition_point(|ts| ts.end <= tok.bounds.start);
-                    let in_text = text_spans
-                        .get(at)
-                        .is_some_and(|ts| ts.start <= tok.bounds.start && tok.bounds.end <= ts.end);
-                    if in_text {
-                        dead_toks[tok_i] = true;
-                    }
-                }
-            }
-        }
-
-        if dead_toks.iter().any(|&d| d) {
-            let mut keep_idx = 0usize;
-            tokens.retain(|_| {
-                let keep = !dead_toks[keep_idx];
-                keep_idx += 1;
-                keep
-            });
-        }
-
-        (root, tokens)
+        )
     }
 
     /// Lowers a contiguous window of `1..=k` piece tapes `[win_bounds.start .. win_bounds.end)`
@@ -627,7 +326,6 @@ impl TapeWalker {
         )
     }
 
-    #[allow(clippy::too_many_lines)]
     pub(crate) fn lower_window_mode<'a>(
         (store, table): (&'a TextStore, &'a PhaseTable),
         window_tapes: Option<&'a dyn WindowTapeAccess>,
@@ -636,19 +334,71 @@ impl TapeWalker {
         (win_bounds, omit_text_data): (Bounds, bool),
         unwound_inline_ends: &[usize],
     ) -> WindowLowerOut<'a> {
+        Self::lower_window_clipped(
+            (store, table),
+            window_tapes,
+            seeds,
+            pieces,
+            (win_bounds, omit_text_data, None, false),
+            unwound_inline_ends,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn lower_window_clipped<'a>(
+        (store, table): (&'a TextStore, &'a PhaseTable),
+        window_tapes: Option<&'a dyn WindowTapeAccess>,
+        seeds: &[SeedFrame<'a>],
+        pieces: &[(Bounds, &[TapeRec], &'a TapeAux)],
+        (win_bounds, omit_text_data, clip_window, omit_delim_frames): (
+            Bounds,
+            bool,
+            Option<Bounds>,
+            bool,
+        ),
+        unwound_inline_ends: &[usize],
+        pre_holes: Option<HoleList>,
+    ) -> WindowLowerOut<'a> {
         let doc_len = store.len_bytes();
-        let mut holes = HoleList::new();
-        for &(piece_bounds, records, _aux) in pieces {
-            let base = piece_bounds.start;
-            for rec in records {
-                if super::probe::is_hole_rec(*rec) {
-                    holes.push_merged(Bounds::new(
-                        base + rec.rel_start as usize,
-                        base + rec.rel_end as usize,
-                    ));
+        let holes = if let Some(h_list) = pre_holes {
+            h_list
+        } else {
+            let mut h_list = HoleList::new();
+            for &(piece_bounds, records, _aux) in pieces {
+                let base = piece_bounds.start;
+                for rec in records {
+                    if super::probe::is_hole_rec(*rec) {
+                        h_list.push_merged(Bounds::new(
+                            base + rec.rel_start as usize,
+                            base + rec.rel_end as usize,
+                        ));
+                    }
+                }
+            }
+            h_list
+        };
+        let mut delim_mask = 0u64;
+        let mut delim_mask_all = true;
+        if omit_delim_frames {
+            for sp in table.rules_in(Phase::Delimiter) {
+                if u32::from(sp.id.0) < 64 {
+                    delim_mask |= 1u64 << sp.id.0;
+                } else {
+                    delim_mask_all = false;
                 }
             }
         }
+        let is_delim_rule = |raw_id: u16| -> bool {
+            if u32::from(raw_id) < 64 && delim_mask_all {
+                (delim_mask & (1u64 << raw_id)) != 0
+            } else {
+                raw_id != 0
+                    && table
+                        .spec_of(RuleId(raw_id))
+                        .is_some_and(|s| s.phase == Phase::Delimiter)
+            }
+        };
 
         let env = WalkEnv {
             store,
@@ -658,6 +408,7 @@ impl TapeWalker {
             holes: holes.as_slice(),
             doc_len,
             omit_text_data,
+            clip_window,
         };
         let mut stack: Vec<OpenFrame<'a>> = Vec::with_capacity(seeds.len() + 8);
         for seed in seeds {
@@ -678,15 +429,13 @@ impl TapeWalker {
                 leaves: Vec::new(),
                 children: Vec::new(),
                 reopened_prior: None,
-                saw_own_open_tok: false,
-                unclosed_open_tok: None,
-                direct_toks: Vec::new(),
             });
         }
 
         let mut path_frames: Vec<WindowPathFrame<'a>> = Vec::new();
         let mut root_children: Vec<BuiltChild> = Vec::new();
         let mut root_leaves: Vec<WalkLeaf> = Vec::new();
+        let mut read_buf = InlineReadBuf::default();
         let mut saw_real_piece = false;
         let mut promoted_len = 0usize;
 
@@ -717,12 +466,20 @@ impl TapeWalker {
                 let rec = records[idx];
                 let tag = rec.tag;
                 if tag == RecTag::ENTER {
+                    let enter_rule = RuleId(rec.rule_or_depth);
+                    if omit_delim_frames
+                        && (rec.flag & EXIT_FOLDED) == 0
+                        && is_delim_rule(rec.rule_or_depth)
+                    {
+                        idx += 1;
+                        continue;
+                    }
                     let state = aux
                         .states
                         .get(rec.link as usize)
                         .copied()
                         .unwrap_or(ElemState {
-                            rule: RuleId(rec.rule_or_depth),
+                            rule: enter_rule,
                             ..ElemState::default()
                         });
                     let reopened_prior = if (rec.flag & EXIT_FOLDED) != 0 {
@@ -754,9 +511,6 @@ impl TapeWalker {
                         leaves: Vec::new(),
                         children: Vec::new(),
                         reopened_prior,
-                        saw_own_open_tok: false,
-                        unclosed_open_tok: None,
-                        direct_toks: Vec::new(),
                     });
                     idx += 1;
                     continue;
@@ -765,6 +519,36 @@ impl TapeWalker {
                 if tag == RecTag::EXIT {
                     let is_folded = (rec.flag & EXIT_FOLDED) != 0;
                     let before_piece = (rec.flag & EXIT_BEFORE_PIECE) != 0;
+                    let exit_rule = RuleId(rec.rule_or_depth);
+                    if omit_delim_frames && !is_folded && is_delim_rule(rec.rule_or_depth) {
+                        idx += 1;
+                        continue;
+                    }
+                    let unseeded_inline_exit = !is_folded
+                        && table.spec_of(exit_rule).is_some_and(|s| {
+                            matches!(
+                                s.phase,
+                                Phase::InlineLexical
+                                    | Phase::Bracket
+                                    | Phase::Delimiter
+                                    | Phase::PostText
+                            )
+                        })
+                        && stack.last().is_none_or(|top| {
+                            table.spec_of(top.rule).is_none_or(|s| {
+                                !matches!(
+                                    s.phase,
+                                    Phase::InlineLexical
+                                        | Phase::Bracket
+                                        | Phase::Delimiter
+                                        | Phase::PostText
+                                )
+                            })
+                        });
+                    if unseeded_inline_exit {
+                        idx += 1;
+                        continue;
+                    }
                     if let Some(mut frame) = stack.pop() {
                         promoted_len = promoted_len.min(stack.len());
                         let end = if before_piece {
@@ -795,6 +579,11 @@ impl TapeWalker {
                             prior_built.untrimmed_content_end =
                                 prior_built.node.as_ref().map(Node::end);
                             if let Some(parent) = stack.last_mut() {
+                                if parent.children.is_empty() {
+                                    if let Some(buf) = read_buf.child_pool.pop() {
+                                        parent.children = buf;
+                                    }
+                                }
                                 parent.children.push(prior_built);
                             } else {
                                 root_children.push(prior_built);
@@ -832,9 +621,20 @@ impl TapeWalker {
                                 }
                             } else {
                                 let win_clamp = (!frame.opened_in_win).then_some(win_bounds);
-                                let built =
-                                    finish_frame_windowed(&env, frame, end, win_clamp, true);
+                                let built = finish_frame_windowed(
+                                    &env,
+                                    frame,
+                                    end,
+                                    win_clamp,
+                                    true,
+                                    &mut read_buf,
+                                );
                                 if let Some(parent) = stack.last_mut() {
+                                    if parent.children.is_empty() {
+                                        if let Some(buf) = read_buf.child_pool.pop() {
+                                            parent.children = buf;
+                                        }
+                                    }
                                     parent.children.push(built);
                                 } else {
                                     root_children.push(built);
@@ -846,6 +646,17 @@ impl TapeWalker {
                     continue;
                 }
 
+                if omit_delim_frames
+                    && omit_text_data
+                    && rec.rule_or_depth != 0
+                    && tag
+                        .as_delimiter()
+                        .is_some_and(|(_, ms)| ms == MarkState::Paired)
+                    && is_delim_rule(rec.rule_or_depth)
+                {
+                    idx += 1;
+                    continue;
+                }
                 let bounds =
                     Bounds::new(base + rec.rel_start as usize, base + rec.rel_end as usize);
                 let is_split_cont = (rec.flag & SPLIT_CONT_LEAF) != 0;
@@ -854,9 +665,13 @@ impl TapeWalker {
                 } else {
                     aux.texts.get(rec.link as usize).cloned()
                 };
-                let dst_leaves = stack
-                    .last_mut()
-                    .map_or(&mut root_leaves, |top| &mut top.leaves);
+                let (dst_leaves, last_child_end) = if let Some(top) = stack.last_mut() {
+                    let end_b = top.children.last().map_or(0, |c| c.raw_bounds.end);
+                    (&mut top.leaves, end_b)
+                } else {
+                    let end_b = root_children.last().map_or(0, |c| c.raw_bounds.end);
+                    (&mut root_leaves, end_b)
+                };
                 let clean_flag = rec.flag & !SPLIT_CONT_LEAF;
                 let mut fused_leaf = false;
                 if is_split_cont
@@ -875,7 +690,39 @@ impl TapeWalker {
                         }
                     }
                 }
+                if !fused_leaf
+                    && omit_delim_frames
+                    && omit_text_data
+                    && holes.is_empty()
+                    && tag == RecTag::CONTENT
+                    && text.is_none()
+                    && clean_flag == 0
+                    && rec.rule_or_depth == 0
+                    && bounds.start < bounds.end
+                    && dst_leaves
+                        .split_first()
+                        .is_some_and(|(_, tail)| !tail.is_empty())
+                {
+                    if let Some(prev_leaf) = dst_leaves.last_mut() {
+                        if prev_leaf.tag == RecTag::CONTENT
+                            && prev_leaf.text.is_none()
+                            && prev_leaf.flag == 0
+                            && prev_leaf.rule_or_depth == 0
+                            && prev_leaf.bounds.start < prev_leaf.bounds.end
+                            && prev_leaf.bounds.end <= bounds.start
+                            && last_child_end <= prev_leaf.bounds.start
+                        {
+                            prev_leaf.bounds.end = bounds.end;
+                            fused_leaf = true;
+                        }
+                    }
+                }
                 if !fused_leaf {
+                    if dst_leaves.is_empty() {
+                        if let Some(buf) = read_buf.leaf_pool.pop() {
+                            *dst_leaves = buf;
+                        }
+                    }
                     dst_leaves.push(WalkLeaf {
                         bounds,
                         tag,
@@ -911,8 +758,14 @@ impl TapeWalker {
                     inline_end_idx += 1;
                 }
                 let end = frame.actual_end.unwrap_or(win_bounds.end);
-                let built = finish_frame_windowed(&env, frame, end, Some(win_bounds), false);
+                let built =
+                    finish_frame_windowed(&env, frame, end, Some(win_bounds), false, &mut read_buf);
                 if let Some(parent) = stack.last_mut() {
+                    if parent.children.is_empty() {
+                        if let Some(buf) = read_buf.child_pool.pop() {
+                            parent.children = buf;
+                        }
+                    }
                     parent.children.push(built);
                 } else {
                     root_children.push(built);
@@ -941,9 +794,332 @@ impl TapeWalker {
             root_children,
             root_leaves,
             holes,
+            read_buf,
         }
     }
+
+    /// Evaluates an `ElemRole::InlineSidecar` (`st.flag != 0`) frame starting at `enter_at` on `(p_start, tape, aux)`.
+    pub(crate) fn lower_inline_sidecar_at(
+        store: &TextStore,
+        table: &PhaseTable,
+        (p_start, tape, aux): (usize, &[TapeRec], &TapeAux),
+        enter_at: usize,
+    ) -> Option<(BuiltChild, usize)> {
+        let sr = *tape.get(enter_at)?;
+        if sr.tag != RecTag::ENTER {
+            return None;
+        }
+        let isc_st = aux
+            .states
+            .get(sr.link as usize)
+            .copied()
+            .unwrap_or(ElemState {
+                rule: RuleId(sr.rule_or_depth),
+                ..ElemState::default()
+            });
+        let isc_spec = table.spec_of(isc_st.rule)?;
+        if isc_spec.semantic.role != ElemRole::InlineSidecar || isc_st.flag == 0 {
+            return None;
+        }
+        let mut isc_leaves = Vec::new();
+        let mut isc_d = 0usize;
+        let mut isc_idx = enter_at + 1;
+        let mut isc_end = sr.rel_end as usize;
+        while let Some(ir) = tape.get(isc_idx) {
+            if ir.tag == RecTag::ENTER {
+                isc_d += 1;
+            } else if ir.tag == RecTag::EXIT {
+                if isc_d == 0 {
+                    isc_end = isc_end.max(ir.rel_end as usize);
+                    break;
+                }
+                isc_d -= 1;
+            } else if isc_d == 0 && ir.tag != RecTag::HOST {
+                let l_txt = (ir.link != NONE_LINK && ir.tag.as_delimiter().is_none())
+                    .then(|| aux.texts.get(ir.link as usize).cloned())
+                    .flatten();
+                isc_leaves.push(WalkLeaf {
+                    bounds: Bounds::new(
+                        p_start + ir.rel_start as usize,
+                        p_start + ir.rel_end as usize,
+                    ),
+                    tag: ir.tag,
+                    flag: ir.flag,
+                    rule_or_depth: ir.rule_or_depth,
+                    text: l_txt,
+                });
+            }
+            isc_idx += 1;
+        }
+        let isc_s = p_start + sr.rel_start as usize;
+        let isc_e = (p_start + isc_end).max(isc_s);
+        let isc_v = shell_lower_view(
+            store,
+            table,
+            aux,
+            (Bounds::new(isc_s, isc_e), Bounds::new(isc_s, isc_e)),
+            &isc_leaves,
+            HoleSlice::NONE,
+        );
+        let li = isc_spec.semantic.lower_inline?;
+        let isc_act = li(&isc_v, isc_st, Vec::new(), None, Attributes::default());
+        let mut built_isc = BuiltChild::inline_action(
+            isc_st.rule,
+            ElemRole::InlineSidecar,
+            isc_st,
+            Bounds::new(isc_s, isc_e),
+            isc_act,
+        );
+        if let Some(InlineNodeAction::InlineAttrs {
+            anchor: ref ia,
+            attrs: ref iat,
+            ..
+        }) = built_isc.inline_action
+        {
+            built_isc.sidecar = Some(BlockSidecar::Attrs {
+                anchor: ia.clone(),
+                attrs: iat.clone(),
+            });
+        }
+        Some((built_isc, isc_idx + 1))
+    }
+
+    /// Evaluates a block, anchor-line, or block-promoted inline sidecar frame at `enter_idx` on `(p_start, tape, aux)`.
+    pub(crate) fn eval_tape_sidecar_at(
+        store: &TextStore,
+        table: &PhaseTable,
+        (p_start, tape, aux): (usize, &[TapeRec], &TapeAux),
+        enter_idx: usize,
+        allow_anchor_line: bool,
+        extra_line_tail: impl FnOnce() -> Vec<BuiltChild>,
+    ) -> Option<BlockSidecar> {
+        let trec = *tape.get(enter_idx)?;
+        if trec.tag != RecTag::ENTER {
+            return None;
+        }
+        let st = aux
+            .states
+            .get(trec.link as usize)
+            .copied()
+            .unwrap_or(ElemState {
+                rule: RuleId(trec.rule_or_depth),
+                ..ElemState::default()
+            });
+        let spec = table.spec_of(st.rule)?;
+        let role = spec.semantic.role;
+        let is_anchor_sidecar = allow_anchor_line
+            && role == ElemRole::Block
+            && spec.block.is_some_and(|b| {
+                matches!(
+                    (b.peer_kind)(st),
+                    super::probe::BlockPeerKind::AnchorLine { .. }
+                )
+            });
+        if role != ElemRole::BlockSidecar
+            && !is_anchor_sidecar
+            && !(role == ElemRole::InlineSidecar && st.flag != 0)
+        {
+            return None;
+        }
+        let mut inner_leaves = Vec::new();
+        let mut nested_sidecars = Vec::new();
+        let mut sub_d = 0usize;
+        let mut scan_idx = enter_idx + 1;
+        let mut end_rel = trec.rel_end as usize;
+        while let Some(sr) = tape.get(scan_idx) {
+            if sr.tag == RecTag::ENTER {
+                if sub_d == 0 && role == ElemRole::BlockSidecar {
+                    if let Some((built_isc, next_scan)) =
+                        Self::lower_inline_sidecar_at(store, table, (p_start, tape, aux), scan_idx)
+                    {
+                        nested_sidecars.push(built_isc);
+                        scan_idx = next_scan;
+                        continue;
+                    }
+                }
+                sub_d += 1;
+            } else if sr.tag == RecTag::EXIT {
+                if sub_d == 0 {
+                    end_rel = end_rel.max(sr.rel_end as usize);
+                    break;
+                }
+                sub_d -= 1;
+            } else if sub_d == 0 && sr.tag != RecTag::HOST {
+                let l_txt = (sr.link != NONE_LINK && sr.tag.as_delimiter().is_none())
+                    .then(|| aux.texts.get(sr.link as usize).cloned())
+                    .flatten();
+                inner_leaves.push(WalkLeaf {
+                    bounds: Bounds::new(
+                        p_start + sr.rel_start as usize,
+                        p_start + sr.rel_end as usize,
+                    ),
+                    tag: sr.tag,
+                    flag: sr.flag,
+                    rule_or_depth: sr.rule_or_depth,
+                    text: l_txt,
+                });
+            }
+            scan_idx += 1;
+        }
+        if role == ElemRole::BlockSidecar {
+            nested_sidecars.extend(extra_line_tail());
+        }
+        let cs = p_start + trec.rel_start as usize;
+        let ce = (p_start + end_rel).max(cs);
+        let cv = shell_lower_view(
+            store,
+            table,
+            aux,
+            (Bounds::new(cs, ce), Bounds::new(cs, ce)),
+            &inner_leaves,
+            HoleSlice::NONE,
+        );
+        if role == ElemRole::BlockSidecar || is_anchor_sidecar {
+            let mut sub_anc: Option<String> = None;
+            let mut sub_attrs = Attributes::default();
+            for ns in &mut nested_sidecars {
+                if let Some(BlockSidecar::Attrs {
+                    anchor: na,
+                    attrs: nat,
+                }) = ns.sidecar.take()
+                {
+                    if na.is_some() && sub_anc.is_none() {
+                        sub_anc = na;
+                    }
+                    sub_attrs.classes.extend(nat.classes);
+                    sub_attrs.records.extend(nat.records);
+                }
+            }
+            let lb = spec.semantic.lower_block?;
+            return lb(&cv, st, nested_sidecars, sub_anc, sub_attrs).sidecar;
+        }
+        let li = spec.semantic.lower_inline?;
+        match li(&cv, st, Vec::new(), None, Attributes::default()) {
+            InlineNodeAction::InlineAttrs { anchor, attrs, .. } => {
+                Some(BlockSidecar::Attrs { anchor, attrs })
+            }
+            _ => None,
+        }
+    }
+
+    /// Projects section-splitting tokens (`InlineHooks::splits_section_scope`) and intervening
+    /// ink markers across a span of pieces for incremental citation/section diffing (`L2`).
+    pub(crate) fn collect_section_tokens<'a, I>(
+        store: &TextStore,
+        table: &PhaseTable,
+        pieces: I,
+    ) -> Vec<SectionToken>
+    where
+        I: IntoIterator<Item = (Bounds, &'a [TapeRec], &'a TapeAux, &'a [Bounds])>,
+    {
+        use super::probe::{PostTextMode, LONE_DELIM_LEAF};
+        let sec_post_mode = |r_id: RuleId, st: ElemState| -> Option<PostTextMode> {
+            let ih = table.spec_of(r_id)?.inline?;
+            ih.splits_section_scope.then(|| (ih.post_text_mode)(st))
+        };
+        let is_sec_rule = |r_id: RuleId| {
+            table
+                .spec_of(r_id)
+                .and_then(|s| s.inline)
+                .is_some_and(|ih| ih.splits_section_scope)
+        };
+        let split_mask = table.section_split_mask();
+        let mut out = Vec::new();
+        let mut has_ink = false;
+        let mut in_sec_atom_depth: Option<usize> = None;
+        let mut inline_depth = 0usize;
+        let mut scratch = Vec::new();
+        for (p_bounds, tape, aux, rel_holes) in pieces {
+            let p_start = p_bounds.start;
+            let p_len = p_bounds.end.saturating_sub(p_start);
+            let mut hole_buf = HoleList::new();
+            for h in rel_holes {
+                hole_buf.push_merged(Bounds::new(p_start + h.start, p_start + h.end));
+            }
+            let hole_slice = hole_buf.as_slice();
+            for trec in tape {
+                if trec.tag == RecTag::ENTER {
+                    let r_id = RuleId(trec.rule_or_depth);
+                    let is_inline = table
+                        .spec_of(r_id)
+                        .is_some_and(|s| s.semantic.role == ElemRole::Inline);
+                    let st = aux
+                        .states
+                        .get(trec.link as usize)
+                        .copied()
+                        .unwrap_or(ElemState {
+                            rule: r_id,
+                            ..ElemState::default()
+                        });
+                    if let Some(mode) = sec_post_mode(r_id, st) {
+                        let txt = aux
+                            .texts
+                            .get(st.aux as usize)
+                            .cloned()
+                            .unwrap_or_else(|| Box::from(""));
+                        out.push((Some((st.rule, st.flag, txt)), has_ink));
+                        if mode == PostTextMode::Opaque && in_sec_atom_depth.is_none() {
+                            in_sec_atom_depth = Some(inline_depth + 1);
+                        }
+                    }
+                    if is_inline {
+                        inline_depth += 1;
+                    }
+                } else if trec.tag == RecTag::EXIT {
+                    let r_id = RuleId(trec.rule_or_depth);
+                    if table
+                        .spec_of(r_id)
+                        .is_some_and(|s| s.semantic.role == ElemRole::Inline)
+                    {
+                        inline_depth = inline_depth.saturating_sub(1);
+                        if in_sec_atom_depth == Some(inline_depth + 1) {
+                            in_sec_atom_depth = None;
+                        }
+                    }
+                } else if in_sec_atom_depth.is_none()
+                    && trec.tag != RecTag::HOST
+                    && trec.tag != RecTag::PREFIX
+                    && trec.tag != RecTag::SPACE
+                {
+                    if trec.tag.as_delimiter().is_some() {
+                        if !is_sec_rule(RuleId(trec.rule_or_depth)) {
+                            has_ink = true;
+                        }
+                    } else if trec.link != NONE_LINK {
+                        has_ink = true;
+                    } else if trec.rel_start < trec.rel_end {
+                        let clean_fl = trec.flag & !SPLIT_CONT_LEAF;
+                        let is_unpaired_delim = (clean_fl & LONE_DELIM_LEAF) != 0;
+                        let need_txt = matches!(trec.tag, RecTag::CONTENT | RecTag::LITERAL)
+                            || is_unpaired_delim;
+                        if need_txt {
+                            let rel_s = (trec.rel_start as usize).min(p_len);
+                            let rel_e = (trec.rel_end as usize).min(p_len);
+                            if rel_s < rel_e {
+                                let abs_b = Bounds::new(p_start + rel_s, p_start + rel_e);
+                                scratch.clear();
+                                let cur = store.cursor_in_with_holes(abs_b, hole_slice);
+                                cur.read_into(abs_b, &mut scratch);
+                                for &ch_b in &scratch {
+                                    if split_mask.has(ch_b) {
+                                        out.push((None, has_ink));
+                                        has_ink = false;
+                                    } else if !matches!(ch_b, b' ' | b'\t' | b'\r' | b'\n') {
+                                        has_ink = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.push((None, has_ink));
+        out
+    }
 }
+
+pub(crate) type SectionToken = (Option<(RuleId, u16, Box<str>)>, bool);
 
 fn skip_spaces_tabs_in(store: &TextStore, mut at: usize, end: usize) -> usize {
     while at < end && matches!(store.byte_at(at), Some(b' ' | b'\t')) {
@@ -975,23 +1151,23 @@ pub(crate) fn shell_lower_view<'a>(
     leaves: &'a [WalkLeaf],
     holes: HoleSlice<'a>,
 ) -> LowerView<'a> {
-    shell_lower_view_mode(
+    shell_lower_view_clipped(
         (store, table),
         aux,
         (bounds, raw_bounds),
         leaves,
         holes,
-        false,
+        (false, None),
     )
 }
 
-pub(crate) fn shell_lower_view_mode<'a>(
+pub(crate) fn shell_lower_view_clipped<'a>(
     (store, table): (&'a TextStore, &'a PhaseTable),
     aux: &'a TapeAux,
     (bounds, raw_bounds): (Bounds, Bounds),
     leaves: &'a [WalkLeaf],
     holes: HoleSlice<'a>,
-    omit_text_data: bool,
+    (omit_text_data, clip_window): (bool, Option<Bounds>),
 ) -> LowerView<'a> {
     let lead_start = skip_spaces_tabs_in(store, raw_bounds.start, raw_bounds.end);
     LowerView {
@@ -1016,11 +1192,12 @@ pub(crate) fn shell_lower_view_mode<'a>(
         at_frame_start: bounds.start <= raw_bounds.start,
         at_frame_end: bounds.end >= raw_bounds.end,
         omit_text_data,
+        clip_window,
     }
 }
 
 fn make_lower_view<'a>(
-    env: &WalkEnv<'a>,
+    env: &WalkEnv<'a, 'a>,
     aux: &'a TapeAux,
     (bounds, raw_bounds, actual_bounds, lead_start): (Bounds, Bounds, Bounds, usize),
     leaves: &'a [WalkLeaf],
@@ -1054,6 +1231,7 @@ fn make_lower_view<'a>(
         at_frame_start,
         at_frame_end,
         omit_text_data: env.omit_text_data,
+        clip_window: env.clip_window,
     }
 }
 
@@ -1100,16 +1278,46 @@ fn transparent_bra_delta(
     delta
 }
 
-fn finish_frame(env: &WalkEnv<'_>, frame: OpenFrame<'_>, end: usize) -> BuiltChild {
-    finish_frame_windowed(env, frame, end, None, true)
+#[derive(Default)]
+pub(crate) struct InlineReadBuf<'a> {
+    cur: Option<crate::text::RopeCursor<'a>>,
+    raw_buf: Vec<u8>,
+    leaf_pool: Vec<Vec<WalkLeaf>>,
+    child_pool: Vec<Vec<BuiltChild>>,
 }
 
-fn finish_frame_windowed(
-    env: &WalkEnv<'_>,
+impl InlineReadBuf<'_> {
+    fn stash_leaves(&mut self, mut buf: Vec<WalkLeaf>) {
+        if !buf.is_empty() {
+            buf.clear();
+            self.leaf_pool.push(buf);
+        }
+    }
+
+    fn stash_children(&mut self, mut buf: Vec<BuiltChild>) {
+        if !buf.is_empty() {
+            buf.clear();
+            self.child_pool.push(buf);
+        }
+    }
+}
+
+fn finish_frame<'a>(
+    env: &WalkEnv<'a, '_>,
+    frame: OpenFrame<'_>,
+    end: usize,
+    read_buf: &mut InlineReadBuf<'a>,
+) -> BuiltChild {
+    finish_frame_windowed(env, frame, end, None, true, read_buf)
+}
+
+fn finish_frame_windowed<'a>(
+    env: &WalkEnv<'a, '_>,
     mut frame: OpenFrame<'_>,
     end: usize,
     win_clamp: Option<Bounds>,
     closed_in_win: bool,
+    read_buf: &mut InlineReadBuf<'a>,
 ) -> BuiltChild {
     let full_end = frame.actual_end.unwrap_or(end).max(frame.start);
     let raw_bounds = Bounds::new(frame.start, full_end);
@@ -1133,6 +1341,8 @@ fn finish_frame_windowed(
     let elem_role = spec_opt.map_or(ElemRole::Block, |s| s.semantic.role);
 
     if elem_role == ElemRole::BlankLine {
+        read_buf.stash_leaves(frame.leaves);
+        read_buf.stash_children(frame.children);
         return BuiltChild::blank_line(rule, state, clamped_bounds);
     }
 
@@ -1154,11 +1364,10 @@ fn finish_frame_windowed(
         let mut attached_attrs = Attributes::default();
         if absorbs_tail_attrs {
             frame.children.retain(|c| {
-                if c.raw_bounds.end == raw_bounds.end {
+                if c.untrimmed_content_end.unwrap_or(c.raw_bounds.end) == raw_bounds.end {
                     if let Some(InlineNodeAction::InlineAttrs {
                         ref anchor,
                         ref attrs,
-                        ..
                     }) = c.inline_action
                     {
                         if let Some(a) = anchor.clone() {
@@ -1195,14 +1404,15 @@ fn finish_frame_windowed(
         );
         if let Some(lower_inline) = spec_opt.and_then(|s| s.semantic.lower_inline) {
             let action = lower_inline(&view, state, frame.children, attached_anc, attached_attrs);
+            read_buf.stash_leaves(frame.leaves);
             let mut built =
                 BuiltChild::inline_action(rule, elem_role, state, clamped_bounds, action);
+            built.untrimmed_content_end = Some(raw_bounds.end);
             built.bra_delta = bra_delta;
             if state.flag != 0 {
                 if let Some(InlineNodeAction::InlineAttrs {
                     ref anchor,
                     ref attrs,
-                    ..
                 }) = built.inline_action
                 {
                     built.sidecar = Some(BlockSidecar::Attrs {
@@ -1214,21 +1424,25 @@ fn finish_frame_windowed(
             return built;
         }
 
-        let inner_nodes = assemble_inline_content(
-            env.store,
-            Some(env.table),
+        let inner_nodes = assemble_inline_slice_with_buf(
+            (env.store, Some(env.table)),
             env.holes,
             &frame.leaves,
             frame.children,
-            frame.host_delim,
-            false,
+            (frame.host_delim, false, false, env.omit_text_data),
+            read_buf,
         );
         let kind = spec_opt.map_or_else(
             || Kind::Text {
-                literal: env.store.slice_str(span),
+                literal: if env.omit_text_data {
+                    String::new()
+                } else {
+                    env.store.slice_str(span)
+                },
             },
             |s| (s.semantic.lower)(&view, state, inner_nodes),
         );
+        read_buf.stash_leaves(frame.leaves);
         let mut node = Node::new(kind, span);
         attach_attrs_to_node(&mut node, attached_anc, attached_attrs);
         let mut built = BuiltChild::inline_action(
@@ -1267,6 +1481,7 @@ fn finish_frame_windowed(
     if whole_in_window || is_header {
         if let Some(lower_block) = spec_opt.and_then(|s| s.semantic.lower_block) {
             let mut built = lower_block(&view, state, frame.children, block_anc, block_attrs);
+            read_buf.stash_leaves(frame.leaves);
             built.role = elem_role;
             if excludes_tail_blanks {
                 if let Some(ref mut holder) = built.node {
@@ -1284,20 +1499,25 @@ fn finish_frame_windowed(
         let at_start = at_frame_start;
         let at_end = at_frame_end;
         let cell_span = leaf_span_around_holes(clamped_bounds.start, clamped_bounds.end, env.holes);
-        let inner = assemble_inline_slice(
-            env.store,
-            Some(env.table),
+        let inner = assemble_inline_slice_with_buf(
+            (env.store, Some(env.table)),
             env.holes,
             &frame.leaves,
             frame.children,
-            (frame.host_delim, at_start, at_end),
+            (frame.host_delim, at_start, at_end, env.omit_text_data),
+            read_buf,
         );
         let kind = spec_opt.map_or_else(
             || Kind::Text {
-                literal: env.store.slice_str(cell_span),
+                literal: if env.omit_text_data {
+                    String::new()
+                } else {
+                    env.store.slice_str(cell_span)
+                },
             },
             |s| (s.semantic.lower)(&view, state, inner),
         );
+        read_buf.stash_leaves(frame.leaves);
         let mut node = Node::new(kind, cell_span);
         attach_attrs_to_node(&mut node, block_anc, block_attrs);
         let mut built = BuiltChild::block_node(rule, state, clamped_bounds, node);
@@ -1305,13 +1525,20 @@ fn finish_frame_windowed(
         return built;
     }
 
-    let child_nodes: Vec<Node> = frame.children.into_iter().filter_map(|c| c.node).collect();
+    let mut frame_children = frame.children;
+    let child_nodes: Vec<Node> = frame_children.drain(..).filter_map(|c| c.node).collect();
+    read_buf.stash_children(frame_children);
     let kind = spec_opt.map_or_else(
         || Kind::Text {
-            literal: env.store.slice_str(span),
+            literal: if env.omit_text_data {
+                String::new()
+            } else {
+                env.store.slice_str(span)
+            },
         },
         |s| (s.semantic.lower)(&view, state, child_nodes),
     );
+    read_buf.stash_leaves(frame.leaves);
     let mut node = Node::new(kind, span);
     attach_attrs_to_node(&mut node, block_anc, block_attrs);
     let mut built = BuiltChild::block_node(rule, state, clamped_bounds, node);
@@ -1361,8 +1588,7 @@ pub(crate) fn assemble_inline_content(
     holes: HoleSlice<'_>,
     leaves: &[WalkLeaf],
     children: Vec<BuiltChild>,
-    host_delim: Option<u8>,
-    trim_end: bool,
+    (host_delim, trim_end, omit_text_data): (Option<u8>, bool, bool),
 ) -> Vec<Node> {
     assemble_inline_slice(
         store,
@@ -1370,268 +1596,496 @@ pub(crate) fn assemble_inline_content(
         holes,
         leaves,
         children,
-        (host_delim, trim_end, trim_end),
+        (host_delim, trim_end, trim_end, omit_text_data),
     )
 }
 
 /// Assembles sorted `leaves` and `children` of a (possibly mid-line cut) inline slice into [`Node`]s.
-#[allow(clippy::too_many_lines)]
 pub(crate) fn assemble_inline_slice(
     store: &TextStore,
     table_opt: Option<&PhaseTable>,
     holes: HoleSlice<'_>,
     leaves: &[WalkLeaf],
     children: Vec<BuiltChild>,
-    (host_delim, at_line_start, trim_end): (Option<u8>, bool, bool),
+    (host_delim, at_line_start, trim_end, omit_text_data): (Option<u8>, bool, bool, bool),
 ) -> Vec<Node> {
-    enum Step {
-        Leaf(WalkLeaf),
-        Child(Box<BuiltChild>),
-    }
+    let mut read_buf = InlineReadBuf::default();
+    assemble_inline_slice_with_buf(
+        (store, table_opt),
+        holes,
+        leaves,
+        children,
+        (host_delim, at_line_start, trim_end, omit_text_data),
+        &mut read_buf,
+    )
+}
 
-    let mut steps: Vec<Step> = Vec::with_capacity(leaves.len() + children.len());
-    let mut l_iter = leaves.iter().cloned().peekable();
-    let mut c_iter = children.into_iter().peekable();
-    loop {
-        let take_l = match (l_iter.peek(), c_iter.peek()) {
-            (Some(l), Some(c)) => l.bounds.start <= c.raw_bounds.start,
-            (Some(_), None) => true,
-            (None, Some(_)) => false,
-            (None, None) => break,
-        };
-        if take_l {
-            steps.push(Step::Leaf(l_iter.next().expect("peeked")));
-        } else {
-            steps.push(Step::Child(Box::new(c_iter.next().expect("peeked"))));
-        }
-    }
-
+#[allow(clippy::too_many_lines)]
+pub(crate) fn assemble_inline_slice_with_buf<'a>(
+    (store, table_opt): (&'a TextStore, Option<&PhaseTable>),
+    holes: HoleSlice<'_>,
+    leaves: &[WalkLeaf],
+    mut children: Vec<BuiltChild>,
+    (host_delim, at_line_start, trim_end, omit_text_data): (Option<u8>, bool, bool, bool),
+    read_buf: &mut InlineReadBuf<'a>,
+) -> Vec<Node> {
     let doc_len = store.len_bytes();
     let esc_code = table_opt.and_then(PhaseTable::escape_code);
-    let mut read_cur: Option<crate::text::RopeCursor<'_>> = None;
-    let mut raw_buf: Vec<u8> = Vec::new();
-    let mut nodes: Vec<Node> = Vec::new();
+    let InlineReadBuf {
+        cur: read_cur,
+        raw_buf,
+        child_pool,
+        ..
+    } = read_buf;
+    let cap = children.len() + usize::from(!leaves.is_empty());
+    let mut nodes: Vec<Node> = Vec::with_capacity(cap);
     let mut last_node_rule: Option<RuleId> = None;
     let mut last_node_state: Option<ElemState> = None;
     let mut draft: Option<TextDraft> = None;
     let mut line_start = at_line_start;
     let mut hard_due: Option<Kind> = None;
     let mut skip_next_eol = false;
+    let need_ws_scan = !omit_text_data
+        || trim_end
+        || leaves.iter().any(|l| l.tag == RecTag::SPACE && l.flag == 1)
+        || children.iter().any(|c| {
+            table_opt
+                .and_then(|t| t.spec_of(c.rule))
+                .is_some_and(|s| s.semantic.coalesce_inline.is_some())
+        });
 
-    let mut step_idx = 0usize;
-    while step_idx < steps.len() {
-        let next_eol_end = match steps.get(step_idx + 1) {
-            Some(Step::Leaf(next_l)) if next_l.tag == RecTag::SPACE && next_l.flag == 1 => {
-                Some(next_l.bounds.end)
+    let mut delim_mask = 0u64;
+    let mut delim_mask_all = true;
+    if let Some(tbl) = table_opt {
+        for sp in tbl.rules_in(Phase::Delimiter) {
+            if u32::from(sp.id.0) < 64 {
+                delim_mask |= 1u64 << sp.id.0;
+            } else {
+                delim_mask_all = false;
             }
-            _ => None,
+        }
+    }
+    let mut settled_mark: Option<(usize, usize)> = None;
+    let had_children = !children.is_empty();
+    let mut l_iter = leaves.iter().peekable();
+    let mut c_iter = children.drain(..).peekable();
+    loop {
+        let take_leaf = match (l_iter.peek(), c_iter.peek()) {
+            (Some(l), Some(c)) => l.bounds.start <= c.raw_bounds.start,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => break,
         };
-        let step = &mut steps[step_idx];
-        step_idx += 1;
-        match step {
-            Step::Leaf(leaf) => {
-                if leaf.tag == RecTag::PREFIX {
+        if take_leaf {
+            let leaf = l_iter.next().expect("peeked");
+            if leaf.tag == RecTag::PREFIX {
+                continue;
+            }
+            if let Some((_, mstate)) = leaf.tag.as_delimiter() {
+                if mstate == MarkState::Paired {
+                    let is_d = if u32::from(leaf.rule_or_depth) < 64 && delim_mask_all {
+                        (delim_mask & (1u64 << leaf.rule_or_depth)) != 0
+                    } else {
+                        leaf.rule_or_depth != 0
+                            && table_opt
+                                .and_then(|t| t.spec_of(RuleId(leaf.rule_or_depth)))
+                                .is_some_and(|s| s.phase == Phase::Delimiter)
+                    };
+                    if is_d {
+                        line_start = false;
+                        last_node_rule = None;
+                        last_node_state = None;
+                        if let Some(ref mut d) = draft {
+                            d.tail_spaces = 0;
+                            d.all_ws = false;
+                            settled_mark = Some((d.len, d.end));
+                        }
+                    }
                     continue;
                 }
-                if let Some((_, mstate)) = leaf.tag.as_delimiter() {
-                    if mstate == MarkState::Paired {
+            }
+
+            // Line break (`RecTag::SPACE` with `flag == 1`); line-suffix whitespace (`LINE_TAIL_SPACE_LEAF`)
+            // extends the active text span before a break, while structural padding is skipped.
+            if leaf.tag == RecTag::SPACE {
+                if leaf.flag == super::probe::LINE_TAIL_SPACE_LEAF {
+                    if line_start {
                         continue;
                     }
-                }
-
-                // Line break (`RecTag::SPACE` with `flag == 1`); line-suffix whitespace (`LINE_TAIL_SPACE_LEAF`)
-                // extends the active text span before a break, while structural padding is skipped.
-                if leaf.tag == RecTag::SPACE {
-                    if leaf.flag == super::probe::LINE_TAIL_SPACE_LEAF {
-                        if line_start {
-                            continue;
-                        }
-                    } else if leaf.flag != 1 {
+                } else if leaf.flag != 1 {
+                    continue;
+                } else {
+                    line_start = true;
+                    if skip_next_eol {
+                        skip_next_eol = false;
                         continue;
-                    } else {
-                        line_start = true;
-                        if skip_next_eol {
-                            skip_next_eol = false;
-                            continue;
-                        }
-                        if let Some(d) = &mut draft {
-                            let keep = d.literal.len().saturating_sub(d.tail_spaces);
+                    }
+                    if let Some(d) = &mut draft {
+                        let cut = d.tail_spaces;
+                        d.len = d.len.saturating_sub(cut);
+                        if !omit_text_data {
+                            let keep = d.literal.len().saturating_sub(cut);
                             d.literal.truncate(keep);
                         }
-                        flush_text_draft(&mut nodes, &mut last_node_rule, &mut draft, holes);
-                        last_node_state = None;
-                        let kind = hard_due.take().unwrap_or(Kind::SoftBreak);
-                        nodes.push(Node::new(
-                            kind,
-                            leaf_span_around_holes(leaf.bounds.start, leaf.bounds.end, holes),
-                        ));
-                        last_node_rule = None;
-                        continue;
+                        if let Some((sl, se)) = settled_mark {
+                            if d.len == sl {
+                                d.end = se;
+                            }
+                        }
+                        d.tail_spaces = 0;
                     }
-                }
-
-                let mut part_start = leaf.bounds.start;
-                let part_end = leaf.bounds.end;
-                if part_start >= part_end && leaf.text.is_none() {
+                    flush_text_draft(&mut nodes, &mut last_node_rule, &mut draft, holes);
+                    settled_mark = None;
+                    last_node_state = None;
+                    let kind = hard_due.take().unwrap_or(Kind::SoftBreak);
+                    nodes.push(Node::new(
+                        kind,
+                        leaf_span_around_holes(leaf.bounds.start, leaf.bounds.end, holes),
+                    ));
+                    last_node_rule = None;
                     continue;
-                }
-                if line_start && leaf.text.is_none() {
-                    let skipped = skip_spaces_tabs_in(store, part_start, part_end);
-                    if skipped >= part_end {
-                        continue;
-                    }
-                    part_start = skipped;
-                }
-                line_start = false;
-
-                let raw_str: &str = if let Some(ref t) = leaf.text {
-                    t
-                } else {
-                    raw_buf.clear();
-                    let cur = match read_cur {
-                        Some(ref mut c) if part_start >= c.pos() => c,
-                        _ => read_cur.insert(store.cursor_in(Bounds::new(part_start, doc_len))),
-                    };
-                    cur.advance_to(part_start);
-                    cur.read_into(Bounds::new(part_start, part_end), &mut raw_buf);
-                    core::str::from_utf8(&raw_buf).unwrap_or("")
-                };
-                if let (Some(esc), Some(_)) = (esc_code, host_delim) {
-                    if raw_str.as_bytes().contains(&esc) {
-                        let piece = unescape_host_delim(raw_str, esc_code, host_delim);
-                        push_to_draft(&mut draft, part_start, part_end, &piece, true);
-                    } else {
-                        push_to_draft(&mut draft, part_start, part_end, raw_str, true);
-                    }
-                } else {
-                    push_to_draft(&mut draft, part_start, part_end, raw_str, true);
                 }
             }
-            Step::Child(child) => {
-                let action = child
-                    .inline_action
-                    .take()
-                    .or_else(|| child.node.take().map(InlineNodeAction::Node));
-                let Some(act) = action else {
+
+            let mut part_start = leaf.bounds.start;
+            let part_end = leaf.bounds.end;
+            if part_start >= part_end && leaf.text.is_none() {
+                continue;
+            }
+            if line_start && leaf.text.is_none() {
+                let skipped = skip_spaces_tabs_in(store, part_start, part_end);
+                if skipped >= part_end {
                     continue;
+                }
+                part_start = skipped;
+            }
+            line_start = false;
+
+            if omit_text_data && leaf.text.is_none() && host_delim.is_none() {
+                if !need_ws_scan {
+                    push_span_to_draft(&mut draft, part_start, part_end, part_end - part_start, 0);
+                    continue;
+                }
+                let cur = match read_cur {
+                    Some(ref mut c) if part_start >= c.pos() => c,
+                    _ => read_cur.insert(store.cursor_in(Bounds::new(part_start, doc_len))),
                 };
-                match act {
-                    InlineNodeAction::AppendText { literal, written } => {
-                        line_start = false;
-                        push_to_draft(
-                            &mut draft,
-                            child.raw_bounds.start,
-                            child.raw_bounds.end,
-                            &literal,
-                            written,
-                        );
-                    }
-                    InlineNodeAction::SpaceHardBreak(break_kind) => {
-                        line_start = false;
-                        push_to_draft(
-                            &mut draft,
-                            child.raw_bounds.start,
-                            child.raw_bounds.end,
-                            "",
-                            true,
-                        );
-                        hard_due = Some(break_kind);
-                    }
-                    InlineNodeAction::EscapeHardBreak(break_kind) => {
-                        line_start = true;
-                        flush_text_draft(&mut nodes, &mut last_node_rule, &mut draft, holes);
-                        let mut break_end = child.raw_bounds.end;
-                        if let Some(eol_end) = next_eol_end {
-                            break_end = eol_end;
-                            skip_next_eol = true;
+                cur.advance_to(part_start);
+                let span_bounds = Bounds::new(part_start, part_end);
+                let (piece_len, tail_blank) = if let Some(fast_slice) = cur.chunk_slice(span_bounds)
+                {
+                    let tb = fast_slice
+                        .iter()
+                        .rev()
+                        .take_while(|&&ch_b| matches!(ch_b, b' ' | b'\t'))
+                        .count();
+                    (fast_slice.len(), tb)
+                } else {
+                    raw_buf.clear();
+                    cur.read_into(span_bounds, raw_buf);
+                    let tb = raw_buf
+                        .iter()
+                        .rev()
+                        .take_while(|&&ch_b| matches!(ch_b, b' ' | b'\t'))
+                        .count();
+                    (raw_buf.len(), tb)
+                };
+                push_span_to_draft(&mut draft, part_start, part_end, piece_len, tail_blank);
+                continue;
+            }
+
+            let raw_str: &str = if let Some(ref t) = leaf.text {
+                t
+            } else {
+                let cur = match read_cur {
+                    Some(ref mut c) if part_start >= c.pos() => c,
+                    _ => read_cur.insert(store.cursor_in(Bounds::new(part_start, doc_len))),
+                };
+                cur.advance_to(part_start);
+                let span_bounds = Bounds::new(part_start, part_end);
+                if let Some(fast_str) = cur.chunk_str(span_bounds) {
+                    fast_str
+                } else if let Some(fast_slice) = cur.chunk_slice(span_bounds) {
+                    core::str::from_utf8(fast_slice).unwrap_or("")
+                } else {
+                    raw_buf.clear();
+                    cur.read_into(span_bounds, raw_buf);
+                    core::str::from_utf8(raw_buf).unwrap_or("")
+                }
+            };
+            if let (Some(esc), Some(_)) = (esc_code, host_delim) {
+                if raw_str.as_bytes().contains(&esc) {
+                    let piece = unescape_host_delim(raw_str, esc_code, host_delim);
+                    push_to_draft(
+                        &mut draft,
+                        part_start,
+                        part_end,
+                        &piece,
+                        (true, omit_text_data),
+                    );
+                } else {
+                    push_to_draft(
+                        &mut draft,
+                        part_start,
+                        part_end,
+                        raw_str,
+                        (true, omit_text_data),
+                    );
+                }
+            } else {
+                push_to_draft(
+                    &mut draft,
+                    part_start,
+                    part_end,
+                    raw_str,
+                    (true, omit_text_data),
+                );
+            }
+        } else {
+            let mut child = c_iter.next().expect("peeked");
+            let action = child
+                .inline_action
+                .take()
+                .or_else(|| child.node.take().map(InlineNodeAction::Node));
+            let Some(act) = action else {
+                continue;
+            };
+            match act {
+                InlineNodeAction::AppendText { literal, written } => {
+                    line_start = false;
+                    push_to_draft(
+                        &mut draft,
+                        child.raw_bounds.start,
+                        child.raw_bounds.end,
+                        &literal,
+                        (written, omit_text_data),
+                    );
+                }
+                InlineNodeAction::SpaceHardBreak(break_kind) => {
+                    line_start = false;
+                    push_to_draft(
+                        &mut draft,
+                        child.raw_bounds.start,
+                        child.raw_bounds.end,
+                        "",
+                        (true, omit_text_data),
+                    );
+                    hard_due = Some(break_kind);
+                }
+                InlineNodeAction::EscapeHardBreak(break_kind) => {
+                    let next_eol_end = l_iter
+                        .peek()
+                        .filter(|next_l| {
+                            next_l.tag == RecTag::SPACE
+                                && next_l.flag == 1
+                                && c_iter
+                                    .peek()
+                                    .is_none_or(|nc| next_l.bounds.start <= nc.raw_bounds.start)
+                        })
+                        .map(|next_l| next_l.bounds.end);
+                    line_start = true;
+                    if let Some(ref mut d) = draft {
+                        if let Some((sl, se)) = settled_mark {
+                            if d.len == sl {
+                                d.end = se;
+                            }
                         }
-                        nodes.push(Node::new(
-                            break_kind,
-                            leaf_span_around_holes(child.raw_bounds.start, break_end, holes),
-                        ));
+                    }
+                    flush_text_draft(&mut nodes, &mut last_node_rule, &mut draft, holes);
+                    settled_mark = None;
+                    let mut break_end = child.raw_bounds.end;
+                    if let Some(eol_end) = next_eol_end {
+                        break_end = eol_end;
+                        skip_next_eol = true;
+                    }
+                    nodes.push(Node::new(
+                        break_kind,
+                        leaf_span_around_holes(child.raw_bounds.start, break_end, holes),
+                    ));
+                    last_node_rule = None;
+                    last_node_state = None;
+                }
+                InlineNodeAction::InlineAttrs { anchor, attrs } => {
+                    let prev_attaches = last_node_state
+                        .filter(|st| Some(st.rule) == last_node_rule)
+                        .and_then(|st| {
+                            table_opt
+                                .and_then(|t| t.spec_of(st.rule))
+                                .and_then(|s| s.inline)
+                                .map(|ih| (ih.attaches_inline_attrs)(st))
+                        })
+                        .unwrap_or(false);
+                    let can_attach = draft.is_none()
+                        && prev_attaches
+                        && nodes
+                            .last()
+                            .is_some_and(|n| n.span.end == child.raw_bounds.start);
+                    if can_attach {
+                        if let Some(prev) = nodes.last_mut() {
+                            attach_attrs_to_node(prev, anchor, attrs);
+                            prev.span.end = child.raw_bounds.end.max(prev.span.end);
+                        }
                         last_node_rule = None;
                         last_node_state = None;
-                    }
-                    InlineNodeAction::InlineAttrs {
-                        anchor,
-                        attrs,
-                        fallback_literal,
-                    } => {
-                        let prev_attaches = last_node_state
-                            .filter(|st| Some(st.rule) == last_node_rule)
-                            .and_then(|st| {
-                                table_opt
-                                    .and_then(|t| t.spec_of(st.rule))
-                                    .and_then(|s| s.inline)
-                                    .map(|ih| (ih.attaches_inline_attrs)(st))
-                            })
-                            .unwrap_or(false);
-                        let can_attach = draft.is_none()
-                            && prev_attaches
-                            && nodes
-                                .last()
-                                .is_some_and(|n| n.span.end == child.raw_bounds.start);
-                        if can_attach {
-                            if let Some(prev) = nodes.last_mut() {
-                                attach_attrs_to_node(prev, anchor, attrs);
-                                prev.span.end = child.raw_bounds.end.max(prev.span.end);
+                    } else {
+                        line_start = false;
+                        let span = leaf_span_around_holes(
+                            child.raw_bounds.start,
+                            child.raw_bounds.end,
+                            holes,
+                        );
+                        if omit_text_data {
+                            if span.start >= span.end {
+                                push_span_to_draft(
+                                    &mut draft,
+                                    child.raw_bounds.start,
+                                    child.raw_bounds.end,
+                                    0,
+                                    0,
+                                );
+                            } else if !need_ws_scan {
+                                push_span_to_draft(
+                                    &mut draft,
+                                    child.raw_bounds.start,
+                                    child.raw_bounds.end,
+                                    span.end - span.start,
+                                    0,
+                                );
+                            } else {
+                                raw_buf.clear();
+                                let cur = match read_cur {
+                                    Some(ref mut c) if span.start >= c.pos() => c,
+                                    _ => read_cur
+                                        .insert(store.cursor_in(Bounds::new(span.start, doc_len))),
+                                };
+                                cur.advance_to(span.start);
+                                cur.read_into(span, raw_buf);
+                                let piece_len = raw_buf.len();
+                                let tail_blank = raw_buf
+                                    .iter()
+                                    .rev()
+                                    .take_while(|&&ch_b| matches!(ch_b, b' ' | b'\t'))
+                                    .count();
+                                push_span_to_draft(
+                                    &mut draft,
+                                    child.raw_bounds.start,
+                                    child.raw_bounds.end,
+                                    piece_len,
+                                    tail_blank,
+                                );
                             }
-                            last_node_rule = None;
-                            last_node_state = None;
                         } else {
-                            line_start = false;
-                            let piece =
-                                unescape_host_delim(&fallback_literal, esc_code, host_delim);
+                            let mut after_break = false;
+                            let mut prev_cr_end = None;
+                            let raw = slice_without_lead_line_ws(
+                                store,
+                                span,
+                                holes,
+                                false,
+                                &mut after_break,
+                                &mut prev_cr_end,
+                            );
+                            let piece = unescape_host_delim(&raw, esc_code, host_delim);
                             push_to_draft(
                                 &mut draft,
                                 child.raw_bounds.start,
                                 child.raw_bounds.end,
                                 &piece,
-                                true,
+                                (true, false),
                             );
                         }
                     }
-                    InlineNodeAction::Node(node) => {
-                        let next_node = if let Some(coalesce_fn) = table_opt
-                            .and_then(|t| t.spec_of(child.rule))
-                            .and_then(|s| s.semantic.coalesce_inline)
-                        {
-                            coalesce_fn(
-                                child.state,
-                                node,
-                                &mut nodes,
-                                &mut last_node_rule,
-                                &mut draft,
-                                holes,
-                            )
-                        } else {
-                            Some(node)
-                        };
-                        let Some(final_node) = next_node else {
-                            line_start = false;
-                            last_node_state = None;
-                            continue;
-                        };
+                }
+                InlineNodeAction::Node(node) => {
+                    let next_node = if let Some(coalesce_fn) = table_opt
+                        .and_then(|t| t.spec_of(child.rule))
+                        .and_then(|s| s.semantic.coalesce_inline)
+                    {
+                        coalesce_fn(
+                            child.state,
+                            node,
+                            &mut nodes,
+                            &mut last_node_rule,
+                            &mut draft,
+                            holes,
+                        )
+                    } else {
+                        Some(node)
+                    };
+                    let Some(final_node) = next_node else {
                         line_start = false;
-                        flush_text_draft(&mut nodes, &mut last_node_rule, &mut draft, holes);
-                        nodes.push(final_node);
-                        last_node_rule = Some(child.rule);
-                        last_node_state = Some(child.state);
+                        last_node_state = None;
+                        continue;
+                    };
+                    line_start = false;
+                    if let Some(ref mut d) = draft {
+                        if let Some((sl, se)) = settled_mark {
+                            if d.len == sl {
+                                d.end = se;
+                            }
+                        }
                     }
+                    flush_text_draft(&mut nodes, &mut last_node_rule, &mut draft, holes);
+                    settled_mark = None;
+                    nodes.push(final_node);
+                    last_node_rule = Some(child.rule);
+                    last_node_state = Some(child.state);
                 }
             }
         }
+    }
+    drop(c_iter);
+    if had_children {
+        child_pool.push(children);
     }
 
     if trim_end {
         if let Some(d) = &mut draft {
             let cut = d.tail_spaces;
-            d.literal.truncate(d.literal.len().saturating_sub(cut));
-            d.end = d.end.saturating_sub(cut.min(d.end.saturating_sub(d.start)));
+            d.len = d.len.saturating_sub(cut);
+            if !omit_text_data {
+                d.literal.truncate(d.literal.len().saturating_sub(cut));
+            }
+            if let Some((sl, se)) = settled_mark {
+                if d.len == sl {
+                    d.end = se;
+                } else {
+                    d.end = d.end.saturating_sub(cut.min(d.end.saturating_sub(d.start)));
+                }
+            } else {
+                d.end = d.end.saturating_sub(cut.min(d.end.saturating_sub(d.start)));
+            }
+            d.tail_spaces = 0;
         }
     }
     flush_text_draft(&mut nodes, &mut last_node_rule, &mut draft, holes);
     nodes
+}
+
+fn push_span_to_draft(
+    draft: &mut Option<TextDraft>,
+    start: usize,
+    end: usize,
+    piece_len: usize,
+    tail_blank: usize,
+) {
+    let piece_ws = tail_blank == piece_len;
+    let d = draft.get_or_insert_with(|| TextDraft {
+        start,
+        end,
+        literal: String::new(),
+        len: 0,
+        tail_spaces: 0,
+        all_ws: true,
+    });
+    d.end = end;
+    d.len += piece_len;
+    d.all_ws = d.all_ws && piece_ws;
+    d.tail_spaces = if piece_ws {
+        d.tail_spaces + tail_blank
+    } else {
+        tail_blank
+    };
 }
 
 pub(crate) fn push_to_draft(
@@ -1639,20 +2093,28 @@ pub(crate) fn push_to_draft(
     start: usize,
     end: usize,
     literal: &str,
-    written: bool,
+    (written, omit_text_data): (bool, bool),
 ) {
-    let tail_blank = literal.len() - literal.trim_end_matches([' ', '\t']).len();
+    let piece_len = literal.len();
+    let tail_blank = piece_len - literal.trim_end_matches([' ', '\t']).len();
+    let piece_ws = tail_blank == piece_len;
     let d = draft.get_or_insert_with(|| TextDraft {
         start,
         end,
         literal: String::new(),
+        len: 0,
         tail_spaces: 0,
+        all_ws: true,
     });
     d.end = end;
-    d.literal.push_str(literal);
+    d.len += piece_len;
+    if !omit_text_data {
+        d.literal.push_str(literal);
+    }
+    d.all_ws = d.all_ws && piece_ws;
     d.tail_spaces = if !written {
         0
-    } else if tail_blank == literal.len() {
+    } else if piece_ws {
         d.tail_spaces + tail_blank
     } else {
         tail_blank
@@ -1666,7 +2128,7 @@ pub(crate) fn flush_text_draft(
     holes: HoleSlice<'_>,
 ) {
     if let Some(d) = draft.take() {
-        if !d.literal.is_empty() {
+        if d.len > 0 {
             nodes.push(Node::new(
                 Kind::Text { literal: d.literal },
                 leaf_span_around_holes(d.start, d.end, holes),

@@ -231,6 +231,7 @@ impl View<CandStats> for CandOrder {
 
 impl TreeItem for DefCandidate {
     type Stats = CandStats;
+    type Tag = ();
 
     fn stats(&self) -> CandStats {
         CandStats {
@@ -276,6 +277,7 @@ impl View<HostDepStats> for LastHost {
 
 impl TreeItem for HostDep {
     type Stats = HostDepStats;
+    type Tag = ();
 
     fn stats(&self) -> HostDepStats {
         HostDepStats {
@@ -888,6 +890,51 @@ impl RelationIndex {
     pub fn winner(&self, key: &DefKey) -> Option<(&str, Option<&str>)> {
         let found = self.def_slot(key)?.winner_cand()?;
         Some((found.destination.as_str(), found.title.as_deref()))
+    }
+
+    /// All winning definitions `(DefKey, OwnerId, destination, title, rel_bounds)` sorted by key.
+    #[must_use]
+    pub fn resolved_defs(&self) -> Vec<(DefKey, OwnerId, String, Option<String>, Bounds)> {
+        let mut out = Vec::new();
+        let mut vacant_bank_ptr: Option<usize> = None;
+        for b_idx in 0..SHARD_WIDTH {
+            let bank = &self.defs.banks[b_idx];
+            let bank_ptr = Arc::as_ptr(bank) as usize;
+            if vacant_bank_ptr == Some(bank_ptr) {
+                continue;
+            }
+            let before = out.len();
+            let mut vacant_leaf_ptr: Option<usize> = None;
+            for l_idx in 0..SHARD_WIDTH {
+                let leaf = &bank.leaves[l_idx];
+                let leaf_ptr = Arc::as_ptr(leaf) as usize;
+                if vacant_leaf_ptr == Some(leaf_ptr) {
+                    continue;
+                }
+                if leaf.slots.is_empty() {
+                    if vacant_leaf_ptr.is_none() {
+                        vacant_leaf_ptr = Some(leaf_ptr);
+                    }
+                    continue;
+                }
+                for slot in &leaf.slots {
+                    if let Some(cand) = slot.winner_cand() {
+                        out.push((
+                            slot.key.clone(),
+                            cand.owner,
+                            cand.destination.clone(),
+                            cand.title.clone(),
+                            cand.bounds,
+                        ));
+                    }
+                }
+            }
+            if out.len() == before && vacant_bank_ptr.is_none() {
+                vacant_bank_ptr = Some(bank_ptr);
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
     }
 
     /// Withdraw all reverse dependency edges owned by `host` when `host` is deleted or reparsed.

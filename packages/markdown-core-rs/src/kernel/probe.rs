@@ -392,6 +392,7 @@ pub struct StackDelim {
     pub local_ord: u32,
     pub rem_len: usize,
     pub token: PairToken,
+    pub prev_owner: Option<OwnerId>,
 }
 
 /// Attention stack item stored in `SumTree<DelimEntry>`.
@@ -531,8 +532,7 @@ impl<'a> DefLookup<'a> {
     }
 }
 
-/// Pure `L2` multi-piece closer and checkpoint seeker implemented by `TileTree` (`L4`)
-/// and by `SliceAhead` in forced-cut tests.
+/// Pure `L2` multi-piece closer and checkpoint seeker implemented over `TextStore` and `TileTree` (`L4`).
 pub trait SpanOps {
     fn find_tick_run(&self, from: usize, open_ticks: usize, host_end: usize) -> Option<Bounds>;
     fn find_raw_close(&self, from: usize, kind: u8, host_end: usize) -> Option<Bounds>;
@@ -567,7 +567,11 @@ pub trait SpanOps {
         host_end: usize,
         state: &mut DelimState,
     ) -> Option<usize>;
-    fn find_attr_close(&self, from: usize, host_end: usize) -> Option<Result<(usize, bool), Miss>> {
+    fn find_attr_close(
+        &self,
+        from: usize,
+        host_end: usize,
+    ) -> Option<Result<(usize, bool, bool), Miss>> {
         let _ = (from, host_end);
         None
     }
@@ -586,7 +590,7 @@ pub trait SpanOps {
     }
 }
 
-type AttrCloseVfn = fn(*const (), usize, usize) -> Option<Result<(usize, bool), Miss>>;
+type AttrCloseVfn = fn(*const (), usize, usize) -> Option<Result<(usize, bool, bool), Miss>>;
 
 struct SpanVtable {
     find_tick_run: fn(*const (), usize, usize, usize) -> Option<Bounds>,
@@ -704,7 +708,7 @@ impl<'a> SpanAhead<'a> {
             ptr: *const (),
             from: usize,
             host_end: usize,
-        ) -> Option<Result<(usize, bool), Miss>> {
+        ) -> Option<Result<(usize, bool, bool), Miss>> {
             unsafe { &*(ptr.cast::<S>()) }.find_attr_close(from, host_end)
         }
         fn collect_str_delims<S: SpanOps>(
@@ -826,7 +830,7 @@ impl<'a> SpanAhead<'a> {
         &self,
         from: usize,
         host_end: usize,
-    ) -> Option<Result<(usize, bool), Miss>> {
+    ) -> Option<Result<(usize, bool, bool), Miss>> {
         (self.vtable.find_attr_close)(self.data, from, host_end)
     }
 
@@ -2011,15 +2015,48 @@ pub fn pick_prose_slice_cut(
     check_tail_finders: bool,
     rule: RuleId,
 ) -> Option<(usize, usize)> {
-    let max_len = SliceLimits::most_span(span).max(1);
-    if line_no_eol.saturating_sub(from) <= max_len {
-        return None;
-    }
-
     let rule_veto = table
         .spec_of(rule)
         .and_then(|s| s.block)
         .and_then(|b| b.veto_cut_at);
+
+    if span == 0 {
+        let prior_fn = prior_cut?;
+        if line_no_eol.saturating_sub(from) <= 1 {
+            return None;
+        }
+        let mut tail_limit: Option<usize> = None;
+        if check_tail_finders {
+            if let Some(open_pos) = table.find_tail_open(store, from, line_no_eol, rule) {
+                if open_pos <= from {
+                    return None;
+                }
+                tail_limit = Some(open_pos);
+            }
+        }
+        let hi_bound = tail_limit.map_or(line_no_eol, |tl| line_no_eol.min(tl));
+        let mut cur_lo = from + 1;
+        while cur_lo < hi_bound {
+            let Some(cand) = prior_fn(cur_lo, hi_bound) else {
+                break;
+            };
+            if cand < cur_lo || cand >= hi_bound {
+                break;
+            }
+            if is_safe_slice_cut_at(store, table, (from, line_no_eol, cand), rule_veto) {
+                return Some((cand, (cand + 9).min(line_no_eol)));
+            }
+            cur_lo = cand + 1;
+        }
+        return tail_limit
+            .filter(|&tl| tl > from && tl < line_no_eol)
+            .map(|tl| (tl, line_no_eol));
+    }
+
+    let max_len = SliceLimits::most_span(span).max(1);
+    if line_no_eol.saturating_sub(from) <= max_len {
+        return None;
+    }
 
     let min_piece = span.saturating_add(1);
     let lo_win = from + min_piece;
@@ -2268,10 +2305,6 @@ pub const fn default_accepts_block_attrs(_: ElemState) -> bool {
     true
 }
 
-pub const fn default_canonical_tile_state(state: ElemState) -> ElemState {
-    state
-}
-
 /// Callback invoked when a prose fallback block closes to peel any trailing sidecar
 /// (e.g. `#id#` block identifier at the end of a paragraph).
 pub type PeelProseTailFn =
@@ -2340,7 +2373,6 @@ pub struct BlockHooks {
     pub cont_prefix_bytes: ByteMask,
     pub tail_end_bytes: ByteMask,
     pub peer_kind: fn(ElemState) -> BlockPeerKind,
-    pub canonical_tile_state: fn(ElemState) -> ElemState,
     pub accepts_block_attrs: fn(ElemState) -> bool,
     pub wrap_shell: Option<WrapShellFn>,
     pub shell_of: Option<ShellOfFn>,
@@ -2376,7 +2408,6 @@ impl BlockHooks {
             cont_prefix_bytes: ByteMask::of(b" \t"),
             tail_end_bytes: ByteMask::NONE,
             peer_kind: default_block_peer_kind,
-            canonical_tile_state: default_canonical_tile_state,
             accepts_block_attrs: default_accepts_block_attrs,
             wrap_shell: None,
             shell_of: None,
@@ -3060,7 +3091,6 @@ pub enum InlineNodeAction {
     InlineAttrs {
         anchor: Option<String>,
         attrs: Attributes,
-        fallback_literal: String,
     },
 }
 
@@ -3325,7 +3355,9 @@ pub struct TextDraft {
     pub start: usize,
     pub end: usize,
     pub literal: String,
+    pub len: usize,
     pub tail_spaces: usize,
+    pub all_ws: bool,
 }
 
 /// Block sequence grouping callback (e.g. `list_item` -> `List`, `def_term` -> `DefinitionList`,
@@ -3377,7 +3409,12 @@ pub fn leaf_span_around_holes(start: usize, end: usize, holes: HoleSlice<'_>) ->
 /// context outside the clamped sub-window without construct-specific logic in `L2`/`L5`.
 pub trait WindowTapeAccess {
     fn piece_index_at(&self, byte_offset: usize) -> Option<usize>;
-    fn piece_tape_at(&self, piece_idx: usize) -> Option<(Bounds, &[TapeRec], &TapeAux)>;
+    fn piece_tape_at<'s>(
+        &'s self,
+        piece_idx: usize,
+        scratch: &'s mut [TapeRec; 1],
+        vacant_aux: &'s TapeAux,
+    ) -> Option<(Bounds, &'s [TapeRec], &'s TapeAux)>;
     fn next_active_piece(
         &self,
         from_piece: usize,
@@ -3413,6 +3450,7 @@ pub struct LowerView<'a> {
     pub at_frame_start: bool,
     pub at_frame_end: bool,
     pub omit_text_data: bool,
+    pub clip_window: Option<Bounds>,
 }
 
 impl<'a> LowerView<'a> {
@@ -3435,12 +3473,22 @@ impl<'a> LowerView<'a> {
         if self.omit_text_data || bounds.start >= bounds.end {
             return String::new();
         }
+        let eff = if let Some(win) = self.clip_window {
+            let s = bounds.start.max(win.start);
+            let e = bounds.end.min(win.end);
+            if s >= e {
+                return String::new();
+            }
+            Bounds::new(s, e)
+        } else {
+            bounds
+        };
         if self.holes.is_empty() {
-            self.text.slice_str(bounds)
+            self.text.slice_str(eff)
         } else {
             self.text
-                .cursor_in_with_holes(bounds, self.holes)
-                .slice_str(bounds)
+                .cursor_in_with_holes(eff, self.holes)
+                .slice_str(eff)
         }
     }
 
@@ -3448,14 +3496,41 @@ impl<'a> LowerView<'a> {
         if self.omit_text_data {
             return String::new();
         }
-        self.text.slice_str(self.bounds)
+        self.slice_in(self.bounds)
     }
 
     pub fn content_str(&self) -> String {
         if self.omit_text_data {
             return String::new();
         }
-        self.text.slice_str(self.content_bounds)
+        self.slice_in(self.content_bounds)
+    }
+
+    pub fn trim_clipped_outer_pad(&self, out: &mut String, delim_len: usize, allow_tab: bool) {
+        if self.whole_in_window || self.clip_window.is_none() || out.is_empty() {
+            return;
+        }
+        let has_open = self.bounds.start == self.actual_bounds.start;
+        let has_close = self.bounds.end == self.actual_bounds.end;
+        if !has_open && !has_close {
+            return;
+        }
+        let inner_s = self.actual_bounds.start.saturating_add(delim_len);
+        let inner_e = self.actual_bounds.end.saturating_sub(delim_len);
+        if inner_s + 1 >= inner_e {
+            return;
+        }
+        let is_pad = |b: u8| matches!(b, b' ' | b'\r' | b'\n') || (allow_tab && b == b'\t');
+        let start_pad = self.text.byte_at(inner_s).is_some_and(is_pad);
+        let end_pad = self.text.byte_at(inner_e - 1).is_some_and(is_pad);
+        if start_pad && end_pad && out.bytes().any(|b| !is_pad(b)) {
+            if has_open && out.as_bytes().first().copied().is_some_and(is_pad) {
+                out.remove(0);
+            }
+            if has_close && out.as_bytes().last().copied().is_some_and(is_pad) {
+                out.pop();
+            }
+        }
     }
 
     pub fn aux_text(&self, slot: u32) -> Option<&'a str> {
@@ -3473,9 +3548,6 @@ impl<'a> LowerView<'a> {
     }
 
     pub fn aux_attrs(&self, slot: u32) -> Option<&'a Attributes> {
-        if self.omit_text_data {
-            return None;
-        }
         self.aux.attrs.get(slot as usize)
     }
 
@@ -3639,6 +3711,9 @@ impl<'a> LowerView<'a> {
         strip_delims: bool,
         unescape_delim: bool,
     ) -> String {
+        if self.omit_text_data {
+            return String::new();
+        }
         let mut raw = String::new();
         let mut after_break = false;
         let mut prev_cr_end: Option<usize> = None;
@@ -3653,9 +3728,19 @@ impl<'a> LowerView<'a> {
                 leaf.tag != RecTag::PREFIX && leaf.tag != RecTag::SPACE
             };
             if include {
+                let eff = if let Some(win) = self.clip_window {
+                    let s = leaf.bounds.start.max(win.start);
+                    let e = leaf.bounds.end.min(win.end);
+                    if s >= e {
+                        continue;
+                    }
+                    Bounds::new(s, e)
+                } else {
+                    leaf.bounds
+                };
                 let piece = slice_without_lead_line_ws(
                     self.text,
-                    leaf.bounds,
+                    eff,
                     self.holes,
                     as_code_space,
                     &mut after_break,
@@ -3674,8 +3759,7 @@ impl<'a> LowerView<'a> {
             self.holes,
             self.leaves,
             children,
-            self.host_delim,
-            trim_end,
+            (self.host_delim, trim_end, self.omit_text_data),
         )
     }
 
@@ -3691,8 +3775,7 @@ impl<'a> LowerView<'a> {
             self.holes,
             leaves,
             children,
-            self.host_delim,
-            trim_end,
+            (self.host_delim, trim_end, self.omit_text_data),
         )
     }
 
@@ -3707,7 +3790,12 @@ impl<'a> LowerView<'a> {
             self.holes,
             leaves,
             children,
-            (self.host_delim, self.at_frame_start, self.at_frame_end),
+            (
+                self.host_delim,
+                self.at_frame_start,
+                self.at_frame_end,
+                self.omit_text_data,
+            ),
         )
     }
 
@@ -3736,7 +3824,7 @@ impl<'a> LowerView<'a> {
     }
 }
 
-fn slice_without_lead_line_ws(
+pub(super) fn slice_without_lead_line_ws(
     store: &TextStore,
     bounds: Bounds,
     holes: HoleSlice<'_>,
@@ -3744,14 +3832,15 @@ fn slice_without_lead_line_ws(
     after_break: &mut bool,
     prev_cr_end: &mut Option<usize>,
 ) -> String {
-    if bounds.start >= bounds.end {
+    let limit = bounds.end.min(store.len_bytes());
+    if bounds.start >= limit {
         return String::new();
     }
-    let mut out = String::with_capacity(bounds.end - bounds.start);
+    let mut out = String::with_capacity(limit - bounds.start);
     let mut pos = bounds.start;
     let mut hole_idx = holes.partition_end_le(pos);
 
-    while pos < bounds.end {
+    while pos < limit {
         while let Some(h) = holes.get(hole_idx) {
             if h.end <= pos {
                 hole_idx += 1;
@@ -3761,58 +3850,82 @@ fn slice_without_lead_line_ws(
         }
         if let Some(h) = holes.get(hole_idx) {
             if h.start <= pos && pos < h.end {
-                pos = h.end.min(bounds.end);
+                pos = h.end.min(limit);
                 continue;
             }
         }
-        let Some(b) = store.byte_at(pos) else {
+        let span_e = holes.get(hole_idx).map_or(limit, |h| h.start.min(limit));
+        if span_e <= pos {
             break;
-        };
-        if b == b'\n' && *prev_cr_end == Some(pos) {
-            *prev_cr_end = None;
-            pos += 1;
-            continue;
         }
-        *prev_cr_end = None;
-        if *after_break && matches!(b, b' ' | b'\t') {
-            pos += 1;
-            continue;
-        }
-        *after_break = false;
-        if b == b'\r' {
-            if pos + 1 < bounds.end && store.byte_at(pos + 1) == Some(b'\n') {
-                pos += 2;
-            } else {
-                pos += 1;
-                *prev_cr_end = Some(pos);
+        if let Ok(chunks) = store.chunks(Bounds::new(pos, span_e)) {
+            let mut chunk_pos = pos;
+            for chunk in chunks {
+                let raw = chunk.as_bytes();
+                let mut idx = 0usize;
+                let mut flush_from = 0usize;
+                while idx < raw.len() {
+                    let b = raw[idx];
+                    if b == b'\n' && *prev_cr_end == Some(chunk_pos + idx) {
+                        if flush_from < idx {
+                            out.push_str(&chunk[flush_from..idx]);
+                        }
+                        *prev_cr_end = None;
+                        idx += 1;
+                        flush_from = idx;
+                        continue;
+                    }
+                    *prev_cr_end = None;
+                    if *after_break && matches!(b, b' ' | b'\t') {
+                        if flush_from < idx {
+                            out.push_str(&chunk[flush_from..idx]);
+                        }
+                        idx += 1;
+                        flush_from = idx;
+                        continue;
+                    }
+                    *after_break = false;
+                    if b == b'\r' {
+                        if flush_from < idx {
+                            out.push_str(&chunk[flush_from..idx]);
+                        }
+                        if idx + 1 < raw.len() && raw[idx + 1] == b'\n' {
+                            idx += 2;
+                        } else {
+                            idx += 1;
+                            *prev_cr_end = Some(chunk_pos + idx);
+                        }
+                        out.push(if as_code_space { ' ' } else { '\n' });
+                        *after_break = true;
+                        flush_from = idx;
+                        continue;
+                    }
+                    if b == b'\n' {
+                        if flush_from < idx {
+                            out.push_str(&chunk[flush_from..idx]);
+                        }
+                        idx += 1;
+                        out.push(if as_code_space { ' ' } else { '\n' });
+                        *after_break = true;
+                        flush_from = idx;
+                        continue;
+                    }
+                    idx += 1;
+                }
+                if flush_from < raw.len() {
+                    out.push_str(&chunk[flush_from..]);
+                }
+                chunk_pos += raw.len();
             }
-            out.push(if as_code_space { ' ' } else { '\n' });
-            *after_break = true;
-            continue;
         }
-        if b == b'\n' {
-            pos += 1;
-            out.push(if as_code_space { ' ' } else { '\n' });
-            *after_break = true;
-            continue;
-        }
-        let ch = store
-            .cursor_in(Bounds::new(pos, bounds.end))
-            .peek_char()
-            .unwrap_or(b as char);
-        out.push(ch);
-        pos += ch.len_utf8();
+        pos = span_e;
     }
     out
 }
 
 pub fn attach_attrs_to_node(node: &mut Node, anchor: Option<String>, attrs: Attributes) {
     if let Some(anc) = anchor {
-        if anc.is_empty() {
-            node.anchor = None;
-        } else {
-            node.anchor = Some(anc);
-        }
+        node.anchor = Some(anc);
     }
     node.attributes.classes.extend(attrs.classes);
     node.attributes.records.extend(attrs.records);
@@ -4112,8 +4225,7 @@ pub struct TapeBuilder {
     doc_len: usize,
     recs: Vec<TapeRec>,
     order: Vec<TapeOrderSlot>,
-    host_orders: Vec<Vec<u32>>,
-    active_host: Option<u32>,
+    host_count: u32,
     states: Vec<ElemState>,
     mates: Vec<u32>,
     texts: Vec<Box<str>>,
@@ -4128,8 +4240,7 @@ impl TapeBuilder {
             doc_len: piece_bounds.end,
             recs: Vec::new(),
             order: Vec::new(),
-            host_orders: Vec::new(),
-            active_host: None,
+            host_count: 0,
             states: Vec::new(),
             mates: Vec::new(),
             texts: Vec::new(),
@@ -4143,8 +4254,7 @@ impl TapeBuilder {
         self.doc_len = doc_len;
         self.recs.clear();
         self.order.clear();
-        self.host_orders.clear();
-        self.active_host = None;
+        self.host_count = 0;
         self.states.clear();
         self.mates.clear();
         self.texts.clear();
@@ -4152,16 +4262,8 @@ impl TapeBuilder {
         self.max_read_to = piece_bounds.start;
     }
 
-    pub fn set_doc_len(&mut self, doc_len: usize) {
-        self.doc_len = doc_len;
-    }
-
     pub fn set_piece_end(&mut self, piece_end: usize) {
         self.piece_bounds.end = piece_end.max(self.piece_bounds.start);
-    }
-
-    pub const fn piece_bounds(&self) -> Bounds {
-        self.piece_bounds
     }
 
     pub fn note_read(&mut self, read_to: usize) {
@@ -4176,14 +4278,6 @@ impl TapeBuilder {
         self.max_read_to
     }
 
-    pub fn text_at(&self, slot: u32) -> Option<&str> {
-        self.texts.get(slot as usize).map(Box::as_ref)
-    }
-
-    pub fn attr_at(&self, slot: u32) -> Option<&Attributes> {
-        self.attrs.get(slot as usize)
-    }
-
     pub fn enter_start(&self, handle: OpenTapeHandle) -> usize {
         self.recs
             .get(handle.tape_idx as usize)
@@ -4194,25 +4288,17 @@ impl TapeBuilder {
 
     #[allow(clippy::cast_possible_truncation)]
     pub fn reserve_host(&mut self) -> u32 {
-        let host_id = self.host_orders.len() as u32;
-        self.host_orders.push(Vec::new());
+        let host_id = self.host_count;
+        self.host_count += 1;
         self.order.push(TapeOrderSlot::Host(host_id));
         host_id
-    }
-
-    pub fn set_active_host(&mut self, host_id: Option<u32>) {
-        self.active_host = host_id;
     }
 
     #[allow(clippy::cast_possible_truncation)]
     fn push_rec(&mut self, rec: TapeRec) -> u32 {
         let idx = self.recs.len() as u32;
         self.recs.push(rec);
-        if let Some(host_id) = self.active_host {
-            self.host_orders[host_id as usize].push(idx);
-        } else {
-            self.order.push(TapeOrderSlot::Rec(idx));
-        }
+        self.order.push(TapeOrderSlot::Rec(idx));
         idx
     }
 
@@ -4399,115 +4485,6 @@ impl TapeBuilder {
         Some(idx)
     }
 
-    pub fn link_delimiters(&mut self, open_idx: u32, close_idx: u32) {
-        let o = open_idx as usize;
-        let c = close_idx as usize;
-        if o < self.recs.len() {
-            self.recs[o].link = close_idx;
-        }
-        if c < self.recs.len() {
-            self.recs[c].link = open_idx;
-        }
-    }
-
-    /// Seals the tape and side table, expanding inline host slots in place and ensuring
-    /// leaf [`TapeRec`]s partition `[0, piece_len)` in monotonic non-overlapping order without gaps.
-    #[allow(clippy::cast_possible_truncation)]
-    pub fn seal_partitioned(mut self, _text: &TextStore) -> (Box<[TapeRec]>, TapeAux, usize) {
-        let piece_len = (self.piece_bounds.end - self.piece_bounds.start) as u32;
-        let mut flat_indices: Vec<usize> = Vec::with_capacity(self.recs.len());
-        for slot in self.order {
-            match slot {
-                TapeOrderSlot::Rec(idx) => flat_indices.push(idx as usize),
-                TapeOrderSlot::Host(host_id) => {
-                    for &idx in &self.host_orders[host_id as usize] {
-                        flat_indices.push(idx as usize);
-                    }
-                }
-            }
-        }
-
-        let mut out: Vec<TapeRec> = Vec::with_capacity(self.recs.len() + 4);
-        let mut remap = vec![NONE_LINK; self.recs.len()];
-        let mut cursor_rel = 0u32;
-
-        let flush_span = |from: u32, to: u32, out: &mut Vec<TapeRec>, _base: usize| {
-            if from >= to {
-                return;
-            }
-            out.push(TapeRec {
-                rel_start: from,
-                rel_end: to,
-                link: NONE_LINK,
-                tag: RecTag::SPACE,
-                flag: 2,
-                rule_or_depth: 0,
-            });
-        };
-
-        for old_idx in flat_indices {
-            let mut rec = self.recs[old_idx];
-            if rec.tag.is_leaf() {
-                let start = rec.rel_start.max(cursor_rel).min(piece_len);
-                let end = rec.rel_end.min(piece_len);
-                if cursor_rel < start {
-                    flush_span(cursor_rel, start, &mut out, self.piece_bounds.start);
-                    cursor_rel = start;
-                }
-                let keep_zero_decoded =
-                    rec.tag == RecTag::CONTENT && rec.link != NONE_LINK && start == end;
-                if start < end || keep_zero_decoded {
-                    rec.rel_start = start;
-                    rec.rel_end = end.max(start);
-                    remap[old_idx] = out.len() as u32;
-                    out.push(rec);
-                    cursor_rel = rec.rel_end;
-                }
-            } else {
-                if rec.tag == RecTag::EXIT && cursor_rel < rec.rel_end.min(piece_len) {
-                    let aim = rec.rel_end.min(piece_len);
-                    flush_span(cursor_rel, aim, &mut out, self.piece_bounds.start);
-                    cursor_rel = aim;
-                } else if rec.tag == RecTag::ENTER && cursor_rel < rec.rel_start.min(piece_len) {
-                    let aim = rec.rel_start.min(piece_len);
-                    flush_span(cursor_rel, aim, &mut out, self.piece_bounds.start);
-                    cursor_rel = aim;
-                }
-                remap[old_idx] = out.len() as u32;
-                out.push(rec);
-            }
-        }
-        if cursor_rel < piece_len {
-            flush_span(cursor_rel, piece_len, &mut out, self.piece_bounds.start);
-        }
-
-        for mate in &mut self.mates {
-            if *mate != NONE_LINK {
-                if let Some(&mapped) = remap.get(*mate as usize) {
-                    *mate = mapped;
-                }
-            }
-        }
-        for rec in &mut out {
-            let needs_remap = (rec.tag == RecTag::EXIT && (rec.flag & EXIT_FOLDED) == 0)
-                || rec.tag.as_delimiter().is_some();
-            if needs_remap && rec.link != NONE_LINK {
-                if let Some(&mapped) = remap.get(rec.link as usize) {
-                    rec.link = mapped;
-                }
-            }
-        }
-
-        let read_to = self.max_read_to.max(self.piece_bounds.end);
-        let aux = TapeAux {
-            states: self.states.into_boxed_slice(),
-            mates: self.mates.into_boxed_slice(),
-            texts: self.texts.into_boxed_slice(),
-            attrs: self.attrs.into_boxed_slice(),
-        };
-        (out.into_boxed_slice(), aux, read_to)
-    }
-
     /// Seals a block-only skeleton tape into reusable `(out, remap, host_positions)` scratch
     /// buffers, emitting exact-sized boxed slices while retaining `self`'s internal capacities.
     #[allow(clippy::cast_possible_truncation)]
@@ -4521,7 +4498,7 @@ impl TapeBuilder {
         remap.clear();
         remap.resize(self.recs.len(), NONE_LINK);
         host_positions.clear();
-        host_positions.resize(self.host_orders.len(), 0);
+        host_positions.resize(self.host_count as usize, 0);
         let mut cursor_rel = 0u32;
 
         let flush_span = |from: u32, to: u32, out: &mut Vec<TapeRec>| {

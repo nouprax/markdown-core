@@ -245,6 +245,20 @@ const FORBIDDEN: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "session/part.rs",
+        &[
+            "crate::session::driver",
+            "crate::session::read",
+            "crate::session::index",
+            "crate::session::profile",
+            "crate::session::context",
+            "crate::session::command",
+            "crate::session::format",
+            "crate::wire",
+            "crate::ffi",
+        ],
+    ),
+    (
         "session/driver.rs",
         &[
             "crate::session::read",
@@ -591,6 +605,7 @@ fn no_dead_code_allows_in_src() {
 fn kernel_is_sole_block_scheduler_and_tape_writer() {
     const SESSION_FILES: &[&str] = &[
         "session/driver.rs",
+        "session/part.rs",
         "session/tree.rs",
         "session/scope.rs",
         "session/read.rs",
@@ -609,6 +624,7 @@ fn kernel_is_sole_block_scheduler_and_tape_writer() {
         "session/index.rs",
         "session/scope.rs",
         "session/tree.rs",
+        "session/part.rs",
         "session/driver.rs",
         "session/read.rs",
     ];
@@ -733,8 +749,12 @@ fn no_shadow_caches_or_linear_piece_walks_in_session() {
         "next_line_has_setext_mark",
         "is_inline_span_attr",
     ];
-    const SESSION_WALK_FILES: &[&str] =
-        &["session/tree.rs", "session/driver.rs", "session/read.rs"];
+    const SESSION_WALK_FILES: &[&str] = &[
+        "session/tree.rs",
+        "session/part.rs",
+        "session/driver.rs",
+        "session/read.rs",
+    ];
     const FORBIDDEN_STEP_LOOPS: &[&str] = &[
         "cur_hp -= 1",
         "cur_tp -= 1",
@@ -833,6 +853,547 @@ fn no_shadow_caches_or_linear_piece_walks_in_session() {
     assert!(
         bad.is_empty(),
         "anti-drift ownership or complexity violations:\n{}",
+        bad.join("\n")
+    );
+}
+
+/// Anti-shadow IR boundary gate:
+/// Neither `session/driver.rs` (`L4`) nor `session/read.rs` (`L5`) may touch raw tape records,
+/// tape flags, or `.tape` / `block_tape` fields directly; all tape lowering routes through
+/// `kernel/walk.rs` and `session/part.rs`.
+#[test]
+fn driver_and_read_hold_no_shadow_tape_access() {
+    const SCOPE_FILES: &[&str] = &["session/driver.rs", "session/read.rs"];
+    const FORBIDDEN_TAPE_WORDS: &[&str] = &[
+        "TapeRec",
+        "TapeAux",
+        "RecTag",
+        "EXIT_FOLDED",
+        "EXIT_BEFORE_PIECE",
+        "SPLIT_CONT_LEAF",
+        "LONE_DELIM_LEAF",
+        "LINE_TAIL_SPACE_LEAF",
+        "block_tape",
+    ];
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut bad = Vec::new();
+
+    for &file in SCOPE_FILES {
+        let raw_src = fs::read_to_string(root.join(file)).expect("session file");
+        let clean = code(non_test_code(&raw_src));
+        for (line_num, word) in words(&clean) {
+            if FORBIDDEN_TAPE_WORDS.contains(&word.as_str()) {
+                bad.push(format!("{file}:{line_num}: direct tape token `{word}`"));
+            }
+        }
+        for (idx, line) in clean.lines().enumerate() {
+            let mut rest = line;
+            while let Some(pos) = rest.find(".tape") {
+                let after = &rest[pos + 5..];
+                let word_end = after
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
+                if word_end {
+                    bad.push(format!("{file}:{}: direct `.tape` field access", idx + 1));
+                }
+                rest = after;
+            }
+        }
+    }
+
+    assert!(
+        bad.is_empty(),
+        "shadow tape access in session/driver.rs or session/read.rs:\n{}",
+        bad.join("\n")
+    );
+}
+
+fn parse_struct_pub_fields(clean_probe: &str, struct_name: &str) -> Vec<String> {
+    let header = format!("pub struct {struct_name}");
+    let start = clean_probe
+        .find(&header)
+        .unwrap_or_else(|| panic!("missing {header} in kernel/probe.rs"));
+    let after_header = &clean_probe[start + header.len()..];
+    let brace_open = after_header.find('{').expect("opening brace");
+    let body_from = &after_header[brace_open + 1..];
+    let mut depth = 1usize;
+    let mut end_idx = body_from.len();
+    for (idx, ch) in body_from.char_indices() {
+        if ch == '{' {
+            depth += 1;
+        } else if ch == '}' {
+            depth -= 1;
+            if depth == 0 {
+                end_idx = idx;
+                break;
+            }
+        }
+    }
+    let body = &body_from[..end_idx];
+    let mut out = Vec::new();
+    for line in body.lines() {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("pub ") {
+            if let Some(colon) = rest.find(':') {
+                let name = rest[..colon].trim();
+                if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    out.push(name.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn contains_struct_field_access(clean_code: &str, field: &str) -> Option<usize> {
+    for (idx, line) in clean_code.lines().enumerate() {
+        let bytes = line.as_bytes();
+        let mut pos = 0usize;
+        while pos < bytes.len() {
+            if bytes[pos] == b'.' && (pos == 0 || bytes[pos - 1] != b'.') {
+                let mut cur = pos + 1;
+                while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
+                    cur += 1;
+                }
+                if line[cur..].starts_with(field) {
+                    let after_field = cur + field.len();
+                    let word_end = after_field >= bytes.len()
+                        || (!bytes[after_field].is_ascii_alphanumeric()
+                            && bytes[after_field] != b'_');
+                    if word_end {
+                        let mut next_ns = after_field;
+                        while next_ns < bytes.len() && bytes[next_ns].is_ascii_whitespace() {
+                            next_ns += 1;
+                        }
+                        // Method calls have `(` directly after `.method`; hook field reads/fn-ptr calls do not.
+                        if next_ns >= bytes.len() || bytes[next_ns] != b'(' {
+                            return Some(idx + 1);
+                        }
+                    }
+                }
+            }
+            pos += 1;
+        }
+    }
+    None
+}
+
+/// Dynamic `*Hooks` capability ownership gate:
+/// Parses every `pub` field of `BlockHooks`, `InlineHooks`, and `SemanticHooks` directly from
+/// `src/kernel/probe.rs` and verifies:
+/// 1. Every hook field is registered in the explicit layer-ownership table below (new hooks fail
+///    unless explicitly assigned an architectural consumer).
+/// 2. Non-`element/` consumers across `src/` are strictly bounded to that hook's designated layer
+///    owners (preventing parallel shadow lowering or scheduler pipelines from ever re-appearing).
+#[test]
+fn hook_consumers_are_bounded() {
+    const BLOCK_HOOK_OWNERS: &[(&str, &[&str])] = &[
+        (
+            "open",
+            &[
+                "kernel/inline.rs",
+                "kernel/probe.rs",
+                "kernel/run.rs",
+                "session/read.rs",
+                "util/properties/reader.rs",
+            ],
+        ),
+        ("cont", &["kernel/probe.rs", "kernel/run.rs"]),
+        ("step_slice", &["kernel/run.rs"]),
+        ("slice_holds", &["session/driver.rs"]),
+        ("find_tail_start", &["kernel/table.rs"]),
+        ("folds_prior_prose_at", &["kernel/table.rs"]),
+        ("veto_cut_at", &["kernel/probe.rs", "kernel/table.rs"]),
+        ("cont_prefix_bytes", &["kernel/table.rs"]),
+        ("tail_end_bytes", &["kernel/table.rs"]),
+        (
+            "peer_kind",
+            &[
+                "kernel/run.rs",
+                "kernel/walk.rs",
+                "session/driver.rs",
+                "session/part.rs",
+                "session/tree.rs",
+            ],
+        ),
+        ("accepts_block_attrs", &["session/part.rs"]),
+        ("wrap_shell", &["session/part.rs"]),
+        ("shell_of", &["session/part.rs"]),
+        ("piece_literal", &["session/part.rs"]),
+        ("table_columns", &["session/part.rs"]),
+        ("table_delim_bounds", &["session/driver.rs"]),
+        ("same_table_columns", &["session/driver.rs"]),
+        ("can_interrupt_prose", &["session/profile.rs"]),
+        ("is_prose_fallback", &["kernel/table.rs"]),
+        ("is_blank_line", &["kernel/table.rs"]),
+        ("preempts_container", &["kernel/probe.rs"]),
+        (
+            "excludes_tail_blanks",
+            &[
+                "kernel/probe.rs",
+                "kernel/walk.rs",
+                "session/part.rs",
+                "session/tree.rs",
+            ],
+        ),
+        ("retains_tail_blanks", &["kernel/run.rs", "session/tree.rs"]),
+        ("absorbs_tail_blank", &["kernel/walk.rs", "session/tree.rs"]),
+        ("peels_inline_tail", &["kernel/table.rs"]),
+        (
+            "host_delim",
+            &[
+                "kernel/inline.rs",
+                "kernel/probe.rs",
+                "kernel/run.rs",
+                "kernel/walk.rs",
+                "session/driver.rs",
+                "session/part.rs",
+                "session/profile.rs",
+                "session/tree.rs",
+            ],
+        ),
+        ("peel_prose_tail", &["kernel/run.rs", "kernel/table.rs"]),
+    ];
+
+    const INLINE_HOOK_OWNERS: &[(&str, &[&str])] = &[
+        ("scan", &["kernel/inline.rs"]),
+        ("pair", &["kernel/inline.rs", "text.rs"]),
+        ("depends_on_bra_ctx_bytes", &["kernel/table.rs"]),
+        ("is_word_break", &["kernel/inline.rs"]),
+        ("is_escape_prefix", &["kernel/inline.rs", "kernel/table.rs"]),
+        ("is_cross_seam_post_text", &["kernel/table.rs"]),
+        ("forms_link", &["kernel/inline.rs"]),
+        ("is_section_key", &["kernel/inline.rs"]),
+        (
+            "splits_section_scope",
+            &["kernel/inline.rs", "kernel/table.rs", "kernel/walk.rs"],
+        ),
+        (
+            "attaches_inline_attrs",
+            &["kernel/inline.rs", "kernel/walk.rs"],
+        ),
+        ("absorbs_tail_attrs", &["kernel/walk.rs"]),
+        (
+            "is_tail_space_break",
+            &["kernel/inline.rs", "kernel/table.rs"],
+        ),
+        ("unpaired_prefix_len", &["kernel/inline.rs"]),
+        (
+            "post_text_mode",
+            &["kernel/inline.rs", "kernel/table.rs", "kernel/walk.rs"],
+        ),
+        (
+            "decode_for_post_text",
+            &["kernel/inline.rs", "kernel/table.rs"],
+        ),
+        ("scan_post_text", &["kernel/inline.rs"]),
+        (
+            "peel_line_tail",
+            &["kernel/inline.rs", "kernel/probe.rs", "kernel/run.rs"],
+        ),
+        ("find_tail_start", &["kernel/table.rs"]),
+        ("veto_cut_at", &["kernel/probe.rs", "kernel/table.rs"]),
+        ("allow_sub_cut", &["kernel/table.rs"]),
+        ("fallback_cut_at", &["kernel/table.rs"]),
+        ("tail_end_bytes", &["kernel/table.rs"]),
+        ("section_split_bytes", &["kernel/table.rs"]),
+        ("piece_filter_bytes", &["kernel/table.rs"]),
+        ("splits_scope_on_semi", &["kernel/inline.rs"]),
+        ("fuses_prior_atom", &["kernel/inline.rs"]),
+        ("settle_brackets", &["kernel/inline.rs"]),
+        ("ref_def_of_state", &["kernel/inline.rs"]),
+        ("unresolved_ref", &["kernel/table.rs"]),
+        (
+            "custom_fn",
+            &["kernel/inline.rs", "kernel/table.rs", "session/profile.rs"],
+        ),
+    ];
+
+    const SEMANTIC_HOOK_OWNERS: &[(&str, &[&str])] = &[
+        (
+            "role",
+            &[
+                "kernel/seam.rs",
+                "kernel/walk.rs",
+                "session/part.rs",
+                "session/read.rs",
+                "session/tree.rs",
+                "wire.rs",
+            ],
+        ),
+        ("lower", &["kernel/walk.rs", "session/part.rs"]),
+        ("lower_block", &["kernel/walk.rs"]),
+        ("lower_inline", &["kernel/walk.rs"]),
+        ("extend_folded", &["kernel/walk.rs"]),
+        ("group_blocks", &["kernel/walk.rs"]),
+        ("coalesce_inline", &["kernel/walk.rs"]),
+        ("slots", &["session/index.rs"]),
+        ("spell", &[]),
+        ("command", &[]),
+    ];
+
+    let all_sources = sources();
+    let (_, probe_clean) = all_sources
+        .iter()
+        .find(|(name, _)| name == "kernel/probe.rs")
+        .expect("kernel/probe.rs");
+    let probe_non_test = non_test_code(probe_clean);
+
+    let non_elem_sources: Vec<(&str, &str)> = all_sources
+        .iter()
+        .filter(|(name, _)| !name.starts_with("element/"))
+        .map(|(name, clean)| (name.as_str(), non_test_code(clean)))
+        .collect();
+
+    let mut bad = Vec::new();
+    for (struct_name, table) in [
+        ("BlockHooks", BLOCK_HOOK_OWNERS),
+        ("InlineHooks", INLINE_HOOK_OWNERS),
+        ("SemanticHooks", SEMANTIC_HOOK_OWNERS),
+    ] {
+        let actual_fields = parse_struct_pub_fields(probe_non_test, struct_name);
+        assert!(
+            !actual_fields.is_empty(),
+            "failed to parse fields of {struct_name}"
+        );
+        for field in &actual_fields {
+            if !table.iter().any(|(f, _)| f == field) {
+                bad.push(format!(
+                    "{struct_name}::{field} is missing from hook_consumers_are_bounded ownership table"
+                ));
+            }
+        }
+        for &(field, allowed) in table {
+            if !actual_fields.iter().any(|f| f == field) {
+                bad.push(format!(
+                    "{struct_name}::{field} in ownership table no longer exists in kernel/probe.rs"
+                ));
+                continue;
+            }
+            for &(file, clean_src) in &non_elem_sources {
+                if !allowed.contains(&file) {
+                    if let Some(line_num) = contains_struct_field_access(clean_src, field) {
+                        bad.push(format!(
+                            "{file}:{line_num}: unauthorized consumer of {struct_name}::{field} (allowed: {allowed:?})"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    assert!(
+        bad.is_empty(),
+        "hook capability ownership violations:\n{}",
+        bad.join("\n")
+    );
+}
+
+/// Flat 1-tier algebraic `SumTree` gate:
+/// Forbids nested 2-tier folded piece subtrees, prototype veil/slice wrappers, and secondary
+/// bounds channels across all of `src/`.
+#[test]
+fn flat_one_tier_tree_structure() {
+    const BANNED_TREE_WORDS: &[&str] = &[
+        "FoldedVeil",
+        "FoldedVeilSubtree",
+        "folded_seam_tree",
+        "SliceAhead",
+        "SeamPiece",
+        "sub_bounds",
+        "UnfoldPiece",
+        "InlineFoldShiftCtx",
+    ];
+    let mut bad = Vec::new();
+    for (file, clean_src) in sources() {
+        for (line_num, word) in words(&clean_src) {
+            if BANNED_TREE_WORDS.contains(&word.as_str()) {
+                bad.push(format!(
+                    "{file}:{line_num}: forbidden 2-tier or prototype tree item `{word}`"
+                ));
+            }
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "2-tier or prototype tree artifacts in src/:\n{}",
+        bad.join("\n")
+    );
+}
+
+/// Single-pipeline & single-channel gate:
+/// - Forbids parallel Stage 2/3 prototype inline/block/lowering pipelines and post-hoc boundary
+///   repair channels across all of `src/`.
+/// - Enforces that `.raw_cursor(` in `kernel/` and `session/` is called exclusively from the
+///   single `seam_cur!` macro site in `kernel/seam.rs`.
+#[test]
+fn no_parallel_pipelines_or_shadow_channels() {
+    const BANNED_PIPELINE_WORDS: &[&str] = &[
+        "fallback_literal",
+        "WalkToken",
+        "WalkOutput",
+        "parse_with_kernel",
+        "parse_pieces_with_kernel",
+        "OneSlotAccess",
+        "MidTapeOp",
+        "MidHost",
+        "HeldProse",
+        "SettledProse",
+        "KernelPieceOut",
+        "KernelSkeletonOut",
+        "PieceScanOut",
+        "run_inline_host",
+        "run_inline_host_with_sub_hosts",
+        "seal_partitioned",
+        "text_spans",
+    ];
+    let mut bad = Vec::new();
+    let mut raw_cursor_hits = 0usize;
+
+    for (file, clean_src) in sources() {
+        for (line_num, word) in words(&clean_src) {
+            if BANNED_PIPELINE_WORDS.contains(&word.as_str()) {
+                bad.push(format!(
+                    "{file}:{line_num}: forbidden parallel pipeline or shadow channel `{word}`"
+                ));
+            }
+        }
+        if file.starts_with("kernel/") || file.starts_with("session/") {
+            let non_test = non_test_code(&clean_src);
+            for (idx, line) in non_test.lines().enumerate() {
+                if line.contains(".raw_cursor(") {
+                    if file == "kernel/seam.rs" {
+                        raw_cursor_hits += 1;
+                    } else {
+                        bad.push(format!(
+                            "{file}:{}: `.raw_cursor(` bypass outside `seam_cur!` in kernel/seam.rs",
+                            idx + 1
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if raw_cursor_hits > 1 {
+        bad.push(format!(
+            "kernel/seam.rs: expected at most 1 `.raw_cursor(` call inside `seam_cur!`, found {raw_cursor_hits}"
+        ));
+    }
+    assert!(
+        bad.is_empty(),
+        "parallel pipelines or shadow cursor channels in src/:\n{}",
+        bad.join("\n")
+    );
+}
+
+fn extract_fn_block<'a>(clean_src: &'a str, fn_header: &str) -> &'a str {
+    let start = clean_src
+        .find(fn_header)
+        .unwrap_or_else(|| panic!("missing `{fn_header}`"));
+    let after = &clean_src[start..];
+    let open_at = after.find('{').expect("function opening brace");
+    let tail = &after[open_at + 1..];
+    let mut depth = 1usize;
+    let mut end_at = tail.len();
+    for (idx, ch) in tail.char_indices() {
+        if ch == '{' {
+            depth += 1;
+        } else if ch == '}' {
+            depth -= 1;
+            if depth == 0 {
+                end_at = idx;
+                break;
+            }
+        }
+    }
+    &tail[..end_at]
+}
+
+fn find_span_loop_piece_calls(file: &str, clean_src: &str, bad: &mut Vec<String>) {
+    let lines: Vec<&str> = clean_src.lines().collect();
+    let total = lines.len();
+    let mut line_idx = 0usize;
+    while line_idx < total {
+        let trimmed = lines[line_idx].trim_start();
+        let is_span_for = trimmed.starts_with("for ")
+            && trimmed.contains(" in ")
+            && trimmed.contains("..")
+            && !trimmed.contains(".drain(..)")
+            && !trimmed.contains("[..");
+        if is_span_for {
+            let mut depth = 0isize;
+            let mut saw_open = false;
+            let mut scan_idx = line_idx;
+            while scan_idx < total {
+                let cur_line = lines[scan_idx];
+                if saw_open
+                    && (cur_line.contains(".piece_item(") || cur_line.contains(".tree.item("))
+                {
+                    bad.push(format!(
+                        "{file}:{}: linear span loop calls `.piece_item(` or `.tree.item(` at line {}",
+                        line_idx + 1,
+                        scan_idx + 1
+                    ));
+                    break;
+                }
+                for ch in cur_line.chars() {
+                    if ch == '{' {
+                        depth += 1;
+                        saw_open = true;
+                    } else if ch == '}' {
+                        depth -= 1;
+                    }
+                }
+                if saw_open && depth <= 0 {
+                    break;
+                }
+                scan_idx += 1;
+            }
+        }
+        line_idx += 1;
+    }
+}
+
+/// Uncapped `O(log B)` tree-walk gate:
+/// - `SeamTreeCtx::holes_in_window` in `kernel/seam.rs` contains zero hardcoded byte/piece horizon caps.
+/// - `session/{tree,part,driver,read}.rs` contain zero linear span-loops calling `.piece_item(` or `.tree.item(`.
+#[test]
+fn no_horizon_caps_or_piece_step_loops() {
+    const BANNED_WINDOW_CAPS: &[&str] = &["8192", "8_192", "+ 8", "saturating_add(8)"];
+    const SESSION_TREE_USERS: &[&str] = &[
+        "session/tree.rs",
+        "session/part.rs",
+        "session/driver.rs",
+        "session/read.rs",
+    ];
+    let all_src = sources();
+    let mut bad = Vec::new();
+
+    let (_, seam_clean) = all_src
+        .iter()
+        .find(|(name, _)| name == "kernel/seam.rs")
+        .expect("kernel/seam.rs");
+    let win_fn = extract_fn_block(non_test_code(seam_clean), "fn holes_in_window(");
+    for cap in BANNED_WINDOW_CAPS {
+        if win_fn.contains(cap) {
+            bad.push(format!(
+                "kernel/seam.rs: `holes_in_window` contains hardcoded horizon cap `{cap}`"
+            ));
+        }
+    }
+
+    for &file in SESSION_TREE_USERS {
+        let (_, clean_src) = all_src
+            .iter()
+            .find(|(name, _)| name == file)
+            .unwrap_or_else(|| panic!("expected {file}"));
+        find_span_loop_piece_calls(file, non_test_code(clean_src), &mut bad);
+    }
+
+    assert!(
+        bad.is_empty(),
+        "horizon caps or linear piece-index loops:\n{}",
         bad.join("\n")
     );
 }

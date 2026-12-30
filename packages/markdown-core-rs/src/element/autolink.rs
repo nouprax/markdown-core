@@ -99,7 +99,7 @@ fn lower(view: &LowerView<'_>, state: ElemState, _children: Vec<Node>) -> Kind {
     } else {
         let full_s = (view.actual_bounds.start + 1).min(view.actual_bounds.end);
         let full_e = view.actual_bounds.end.saturating_sub(1).max(full_s);
-        decode_escaped_str(&view.text.slice_str(Bounds::new(full_s, full_e)), false)
+        decode_escaped_str(&view.slice_in(Bounds::new(full_s, full_e)), false)
     };
     let dest = if state.flag == 1 {
         format!("mailto:{full_decoded}")

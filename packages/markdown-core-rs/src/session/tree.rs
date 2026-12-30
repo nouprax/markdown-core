@@ -5,31 +5,36 @@
 //! Absolute document byte offsets exist nowhere inside [`PieceRecord`], so untouched pieces
 //! across BOF, middle, and EOF edits remain pointer-identical (`O(1)` subtree sharing).
 
-use crate::ast::{Attributes, Bounds, Kind, Node};
+use crate::ast::{Attributes, Bounds};
 use crate::contract::{
     DefKey, DefRecord, ElemState, HostId, MarkRole, MarkState, Miss, OwnerId, Phase, ProfileId,
     RecTag, RuleId, TapeAux, TapeRec, EXIT_FOLDED, NONE_LINK,
 };
-use crate::kernel::inline::{BareMark, HostPieceAccess, HostPieceRef, PieceInlineCache};
-use crate::kernel::probe::{
-    attach_attrs_to_node, is_hole_rec, BlockPeerKind, BlockSidecar, BraState, ByteMask, DelimState,
-    DraftEvent, ElemRole, FlowKind, PrefixLeaf, SliceResume, SpanOps, UrlExtent, EXIT_BEFORE_PIECE,
-    SPLIT_CONT_LEAF,
+use crate::kernel::inline::{
+    build_veiled_mid_piece_cache, BareMark, HostPieceAccess, HostPieceRef, PieceInlineCache,
 };
+use crate::kernel::probe::{
+    is_hole_rec, BlockPeerKind, BraState, ByteMask, DelimState, DraftEvent, ElemRole, FlowKind,
+    PrefixLeaf, SliceResume, SpanOps, UrlExtent, EXIT_BEFORE_PIECE, SPLIT_CONT_LEAF,
+};
+use crate::kernel::run::PieceScanRef;
 use crate::kernel::seam::{
-    compose_bra_tree_span, HasSeamPiece, PieceSeam, SeamTreeCtx, WideTickIndex,
+    compose_bra_tree_span, BraTransfer, DelimTransfer, HasSeamPiece, PieceSeam, SeamTreeCtx,
+    WideTickIndex, VEILED_MID_BRA, VEILED_MID_DELIM,
 };
 use crate::kernel::table::PhaseTable;
-use crate::kernel::walk::shell_lower_view;
+use crate::kernel::walk::{SectionToken, TapeWalker};
 use crate::session::index::{OrderKey, RelationIndex};
+pub(crate) use crate::session::scope::token_leaf_fusion;
 use crate::session::scope::{
-    peer_fuses, Balance, Bares, Blocks, BodyRun, Bytes, DefRun, Depths, HeldDrop, InlineFrames,
-    LeftBorder, NodeHead, NonDelimFrames, Orders, Peers, ReachSpan, RightBorder, RowCells,
-    ScopeStats, Seal, Seals, Side, TileSpanStats, TileStats, Tiles, TokenRun, Tokens,
+    peer_fuses, token_side_of, Balance, Bares, Blocks, BodyRun, Bytes, DefRun, Depths, HeldDrop,
+    InlineFrames, LeftBorder, NonDelimFrames, Orders, Peers, ReachSpan, RightBorder, RowCells,
+    ScopeStats, Seal, Seals, Side, TextSeals, TileSpanStats, TileStats, Tiles, TokenRun, Tokens,
+    VeilSpec, VeilTag,
 };
 use crate::sum::{SumTree, TreeItem, View, Visit, Walk};
 use crate::text::{CloserMask, HoleList, HoleSlice, TextStore};
-use crate::util::parts::StrMark;
+use crate::util::parts::{strip_line_end, StrMark};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -358,6 +363,22 @@ impl CheckpointState {
         }
         count
     }
+
+    pub(crate) fn matches_for_reuse(&self, other: &Self, skip_doc_start: bool) -> bool {
+        if self == other {
+            return true;
+        }
+        let same_ds = skip_doc_start || self.at_doc_start == other.at_doc_start;
+        same_ds
+            && self.profile_id == other.profile_id
+            && self.slice == other.slice
+            && self.containers == other.containers
+            && self.in_prose_body == other.in_prose_body
+            && self.leaf == other.leaf
+            && self.peers_at_depth == other.peers_at_depth
+            && self.blanks_at_depth == other.blanks_at_depth
+            && self.headed_at_depth == other.headed_at_depth
+    }
 }
 
 /// Piece-relative inline host slot scheduled during block scanning.
@@ -381,6 +402,30 @@ pub struct PieceHostSlot {
     pub host_id: HostId,
     pub slot: BlockHostSlot,
     pub cache: Arc<PieceInlineCache>,
+}
+
+impl PieceHostSlot {
+    pub(crate) fn cache_is_unlinked_plain(&self, rel_len: usize, has_ws: bool) -> bool {
+        !self.cache.was_pruned
+            && !self.cache.in_cross_email
+            && !self.cache.email_stats.has_at
+            && self.cache.delim_transfer.had_wb == has_ws
+            && self.cache.lex.piece_len == rel_len
+            && self.cache.bares.is_empty()
+            && self.cache.lex.probed_defs.is_empty()
+            && self.cache.rel_events.len() == usize::from(rel_len > 0)
+            && (rel_len == 0
+                || matches!(
+                    self.cache.rel_events[0],
+                    DraftEvent::Leaf {
+                        bounds,
+                        tag: RecTag::CONTENT,
+                        flag: 0,
+                        rule_or_depth: 0,
+                        text_slot: NONE_LINK,
+                    } if bounds == Bounds::new(0, rel_len)
+                ))
+    }
 }
 
 /// Immutable block-level skeleton of a piece `[0..piece_bytes)`.
@@ -412,6 +457,272 @@ pub struct BlockPieceSkeleton {
 }
 
 impl BlockPieceSkeleton {
+    pub(crate) fn from_scan(
+        (store, table): (&TextStore, &PhaseTable),
+        bounds: Bounds,
+        entry: &CheckpointState,
+        scan_ref: PieceScanRef<'_>,
+        (holes_buf, seam_holes_buf): (&mut Vec<Bounds>, &mut Vec<Bounds>),
+    ) -> Self {
+        let exit_state = CheckpointState::from_parts_with_prior(
+            Some(entry),
+            &CheckpointParts {
+                profile_id: entry.profile_id,
+                at_doc_start: false,
+                slice: scan_ref.exit_slice,
+                containers: scan_ref.exit_containers,
+                leaf: scan_ref.exit_leaf,
+                in_prose_body: scan_ref.in_prose_body,
+                peers_at_depth: scan_ref.peers_at_depth,
+                blanks_at_depth: scan_ref.blanks_at_depth,
+                headed_at_depth: scan_ref.headed_at_depth,
+            },
+        );
+        let host_slots: Box<[BlockHostSlot]> = if scan_ref.hosts.is_empty() {
+            Box::new([])
+        } else {
+            let mut slots = Vec::with_capacity(scan_ref.hosts.len());
+            for h in scan_ref.hosts.iter_mut() {
+                slots.push(BlockHostSlot {
+                    rel_bounds: h.rel_bounds,
+                    rel_holes: core::mem::take(&mut h.rel_holes),
+                    rel_hole_leaves: core::mem::take(&mut h.rel_hole_leaves),
+                    host_delim: h.host_delim,
+                    trim_outer_ws: h.trim_outer_ws,
+                    linked_prev: h.linked_prev,
+                    linked_next: h.linked_next,
+                    is_cell: h.is_cell,
+                    tape_pos: h.tape_pos,
+                });
+            }
+            slots.into_boxed_slice()
+        };
+        let defs: Box<[DefRecord]> = if scan_ref.defs.is_empty() {
+            Box::new([])
+        } else {
+            let mut defs_vec = Vec::with_capacity(scan_ref.defs.len());
+            for mut def in scan_ref.defs.drain(..) {
+                let rel_start = def.bounds.start.saturating_sub(bounds.start);
+                let rel_end = def.bounds.end.saturating_sub(bounds.start).max(rel_start);
+                def.bounds = Bounds::new(rel_start, rel_end);
+                defs_vec.push(def);
+            }
+            defs_vec.into_boxed_slice()
+        };
+        let kept_depth = scan_ref.kept_depth;
+        let held_depth = scan_ref.held_depth;
+        let ended_with_blank = scan_ref.ended_with_blank;
+        let tail_blank_quotes = scan_ref.tail_blank_quotes;
+        let row_cells = scan_ref.row_cells;
+        let row_fresh = scan_ref.row_fresh;
+        let block_read_ahead = scan_ref.block_read_ahead;
+        let eof_closers = CloserMask(scan_ref.eof_closers);
+        let block_tape = scan_ref.tape;
+        let block_aux = scan_ref.aux;
+        let entry_state = entry.clone();
+        let piece_bytes = bounds.end.saturating_sub(bounds.start);
+        holes_buf.clear();
+        for rec in &block_tape {
+            if is_hole_rec(*rec) && rec.rel_start < rec.rel_end {
+                let b = Bounds::new(rec.rel_start as usize, rec.rel_end as usize);
+                if let Some(last) = holes_buf.last_mut() {
+                    if last.end == b.start {
+                        last.end = b.end;
+                        continue;
+                    }
+                }
+                holes_buf.push(b);
+            }
+        }
+        let rel_holes_box: Box<[Bounds]> = if holes_buf.is_empty() {
+            Box::new([])
+        } else {
+            holes_buf.as_slice().into()
+        };
+        let raw_seam = if host_slots.len() == 1 {
+            let slot = &host_slots[0];
+            let slot_s = slot.rel_bounds.start.min(piece_bytes);
+            let slot_e = slot.rel_bounds.end.min(piece_bytes).max(slot_s);
+            seam_holes_buf.clear();
+            if slot_s > 0 {
+                seam_holes_buf.push(Bounds::new(0, slot_s));
+            }
+            for h in &slot.rel_holes {
+                let hs = h.start.clamp(slot_s, slot_e);
+                let he = h.end.clamp(hs, slot_e);
+                if hs < he {
+                    if let Some(last) = seam_holes_buf.last_mut() {
+                        if last.end >= hs {
+                            last.end = last.end.max(he);
+                            continue;
+                        }
+                    }
+                    seam_holes_buf.push(Bounds::new(hs, he));
+                }
+            }
+            if slot_e < piece_bytes {
+                if let Some(last) = seam_holes_buf.last_mut() {
+                    if last.end >= slot_e {
+                        last.end = piece_bytes;
+                    } else {
+                        seam_holes_buf.push(Bounds::new(slot_e, piece_bytes));
+                    }
+                } else {
+                    seam_holes_buf.push(Bounds::new(slot_e, piece_bytes));
+                }
+            }
+            PieceSeam::from_store_span(store, bounds, seam_holes_buf)
+        } else {
+            PieceSeam::from_store_span(store, bounds, &rel_holes_box)
+        };
+        let piece_no_eol = strip_line_end(store, bounds).saturating_sub(bounds.start);
+        let (balance, scope, first_anchor_end) = compute_scope_and_balance(
+            table,
+            (piece_bytes, piece_no_eol),
+            &entry_state,
+            &exit_state,
+            kept_depth,
+            (ended_with_blank, tail_blank_quotes),
+            (&block_tape, &block_aux),
+        );
+
+        Self {
+            piece_bytes,
+            piece_no_eol,
+            text_hash: store.hash_bytes(bounds),
+            block_read_ahead,
+            built_at_eof: bounds.end == store.len_bytes(),
+            entry_state,
+            exit_state,
+            kept_depth,
+            held_depth,
+            ended_with_blank,
+            tail_blank_quotes,
+            row_cells,
+            row_fresh,
+            eof_closers,
+            balance,
+            scope,
+            first_anchor_end,
+            defs,
+            block_tape,
+            block_aux,
+            rel_holes: rel_holes_box,
+            raw_seam,
+            host_slots,
+        }
+    }
+
+    pub(crate) fn is_sole_host_piece(&self) -> bool {
+        self.block_tape.len() == 1 && self.block_tape[0].tag == RecTag::HOST
+    }
+
+    pub(crate) fn without_tail_block_sidecars(
+        skel: &Arc<Self>,
+        table: &PhaseTable,
+        rel_no_eol: usize,
+    ) -> Arc<Self> {
+        let has_attr_sidecar = skel.block_tape.iter().any(|r| {
+            r.tag == RecTag::ENTER
+                && table
+                    .spec_of(RuleId(r.rule_or_depth))
+                    .is_some_and(|sp| sp.semantic.role == ElemRole::BlockSidecar)
+        });
+        if !has_attr_sidecar {
+            return Arc::clone(skel);
+        }
+        let mut next_skel = (**skel).clone();
+        if let Some(first_slot) = next_skel.host_slots.first_mut() {
+            first_slot.rel_bounds.end = rel_no_eol;
+        }
+        let filtered: Vec<TapeRec> = next_skel
+            .block_tape
+            .iter()
+            .copied()
+            .filter(|r| {
+                !(matches!(r.tag, RecTag::ENTER | RecTag::EXIT)
+                    && table
+                        .spec_of(RuleId(r.rule_or_depth))
+                        .is_some_and(|sp| sp.semantic.role == ElemRole::BlockSidecar))
+            })
+            .collect();
+        next_skel.block_tape = filtered.into_boxed_slice();
+        Arc::new(next_skel)
+    }
+
+    pub(crate) fn has_folded_block_event(&self) -> bool {
+        self.block_tape
+            .iter()
+            .any(|r| matches!(r.tag, RecTag::ENTER | RecTag::EXIT) && (r.flag & EXIT_FOLDED) != 0)
+    }
+
+    pub(crate) fn has_concrete_raw_content(&self) -> bool {
+        self.scope.blocks != 0
+            && self
+                .block_tape
+                .iter()
+                .any(|tr| (tr.tag == RecTag::CONTENT && tr.flag != 2) || tr.tag == RecTag::LITERAL)
+    }
+
+    pub(crate) fn matches_for_reuse(
+        &self,
+        old_s: &Self,
+        skip_doc_start: bool,
+        allow_defs: bool,
+    ) -> bool {
+        if !allow_defs && (!self.defs.is_empty() || !old_s.defs.is_empty()) {
+            return false;
+        }
+        let Self {
+            piece_bytes,
+            piece_no_eol,
+            text_hash,
+            block_read_ahead,
+            built_at_eof,
+            ref entry_state,
+            ref exit_state,
+            kept_depth,
+            held_depth,
+            ended_with_blank,
+            tail_blank_quotes,
+            row_cells,
+            row_fresh,
+            eof_closers,
+            balance,
+            ref scope,
+            first_anchor_end,
+            ref defs,
+            ref block_tape,
+            ref block_aux,
+            ref rel_holes,
+            ref raw_seam,
+            ref host_slots,
+        } = *self;
+        piece_bytes == old_s.piece_bytes
+            && piece_no_eol == old_s.piece_no_eol
+            && text_hash == old_s.text_hash
+            && block_read_ahead <= old_s.block_read_ahead
+            && built_at_eof == old_s.built_at_eof
+            && kept_depth == old_s.kept_depth
+            && held_depth == old_s.held_depth
+            && ended_with_blank == old_s.ended_with_blank
+            && tail_blank_quotes == old_s.tail_blank_quotes
+            && row_cells == old_s.row_cells
+            && row_fresh == old_s.row_fresh
+            && eof_closers == old_s.eof_closers
+            && balance == old_s.balance
+            && *scope == old_s.scope
+            && first_anchor_end == old_s.first_anchor_end
+            && *defs == old_s.defs
+            && *block_tape == old_s.block_tape
+            && *block_aux == old_s.block_aux
+            && *rel_holes == old_s.rel_holes
+            && *raw_seam == old_s.raw_seam
+            && *host_slots == old_s.host_slots
+            && entry_state.matches_for_reuse(&old_s.entry_state, skip_doc_start)
+            && exit_state.matches_for_reuse(&old_s.exit_state, false)
+    }
+
     /// Resolves the enclosing table column count when this skeleton contains table row cells.
     #[must_use]
     pub fn active_table_cols(&self, table: &PhaseTable) -> Option<usize> {
@@ -512,14 +823,6 @@ impl BlockPieceSkeleton {
     }
 }
 
-/// Persistent `L4` subtree of untouched unveiled [`PieceRecord`]s folded underneath one
-/// temporary veiled-middle [`PieceRecord`] (`O(log B)` veil & unveil).
-#[derive(Clone, Debug)]
-pub struct FoldedVeilSubtree {
-    pub defs_epoch: u64,
-    pub subtree: SumTree<PieceRecord>,
-}
-
 /// Immutable, shift-invariant piece unit stored in [`TileTree`].
 #[derive(Clone, Debug)]
 pub struct PieceRecord {
@@ -532,7 +835,6 @@ pub struct PieceRecord {
     pub seam: PieceSeam,
     pub read_ahead_bytes: usize,
     pub piece_mark: u64,
-    pub folded_veil: Option<FoldedVeilSubtree>,
     pub cached_stats: TileStats,
 }
 
@@ -541,6 +843,89 @@ impl PieceRecord {
     #[must_use]
     pub fn piece_bytes(&self) -> usize {
         self.skeleton.piece_bytes
+    }
+
+    #[inline]
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn veiled_tape_rec(&self, spec: VeilSpec) -> TapeRec {
+        TapeRec {
+            tag: spec.tag,
+            flag: spec.flag,
+            rule_or_depth: spec.rule_or_depth,
+            rel_start: 0,
+            rel_end: self.skeleton.piece_bytes as u32,
+            link: NONE_LINK,
+        }
+    }
+
+    #[inline]
+    pub fn effective_tape<'a>(
+        &'a self,
+        tag: VeilTag,
+        scratch: &'a mut [TapeRec; 1],
+    ) -> &'a [TapeRec] {
+        if let Some(spec) = tag.as_spec() {
+            if self.skeleton.piece_bytes == 0 {
+                &[]
+            } else {
+                scratch[0] = self.veiled_tape_rec(spec);
+                scratch.as_slice()
+            }
+        } else {
+            &self.tape
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_all_veiled_mid(&self, tag: VeilTag) -> bool {
+        tag.as_spec().is_some() || self.cached_stats.all_veiled_mid
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_all_veil_foldable(&self, _tag: VeilTag) -> bool {
+        self.cached_stats.all_veil_foldable
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_all_plain_prose(&self, tag: VeilTag) -> bool {
+        tag.as_spec().is_none() && self.cached_stats.all_plain_prose
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn has_aux_states_with_tag(&self, tag: VeilTag) -> bool {
+        tag.as_spec().is_none() && self.cached_stats.has_aux_states
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn has_cross_bra_opens_with_tag(&self, tag: VeilTag) -> bool {
+        tag.as_spec().is_none() && self.cached_stats.has_cross_bra_opens
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn effective_tokens(&self, tag: VeilTag) -> TokenRun {
+        if let Some(spec) = tag.as_spec() {
+            if self.skeleton.piece_bytes == 0 {
+                TokenRun::default()
+            } else {
+                let (can_fuse, norm_rule) =
+                    token_leaf_fusion(spec.tag, spec.flag, spec.rule_or_depth);
+                let side = token_side_of(spec.tag, norm_rule);
+                if can_fuse && side.is_some() {
+                    TokenRun::of(1, side, side)
+                } else {
+                    TokenRun::of(1, None, None)
+                }
+            }
+        } else {
+            self.cached_stats.tokens
+        }
     }
 
     #[inline]
@@ -555,18 +940,41 @@ impl PieceRecord {
         &self.skeleton.exit_state
     }
 
+    pub(crate) fn has_inline_sidecar(&self, table: &PhaseTable) -> bool {
+        self.cached_stats.has_host_sidecar
+            || (!self.skeleton.block_aux.states.is_empty()
+                && self.skeleton.block_tape.iter().any(|tr| {
+                    tr.tag == RecTag::ENTER
+                        && table
+                            .spec_of(RuleId(tr.rule_or_depth))
+                            .is_some_and(|s| s.semantic.role == ElemRole::InlineSidecar)
+                }))
+    }
+
+    pub(crate) fn starts_with_inline_sidecar(&self, table: &PhaseTable) -> bool {
+        self.cached_stats.has_aux_states
+            && self.tape.first().is_some_and(|tr| {
+                tr.tag == RecTag::ENTER
+                    && tr.rel_start == 0
+                    && table
+                        .spec_of(RuleId(tr.rule_or_depth))
+                        .is_some_and(|s| s.semantic.role == ElemRole::InlineSidecar)
+            })
+    }
+
     /// Assembles a complete [`PieceRecord`] from its [`BlockPieceSkeleton`] and [`PieceHostSlot`]s,
     /// computing exact [`TileStats`], [`TokenRun`], [`Bares`], [`Seal`], and
     /// [`SeamStats`](crate::kernel::seam::SeamStats).
     #[must_use]
     pub fn assemble(
+        table: &PhaseTable,
         owner_id: OwnerId,
         order_key: OrderKey,
         skeleton: Arc<BlockPieceSkeleton>,
         hosts: Box<[PieceHostSlot]>,
     ) -> Self {
         let mut buf = AssembleBuf::default();
-        Self::assemble_with_buf(owner_id, order_key, skeleton, hosts, &mut buf)
+        Self::assemble_with_buf(table, owner_id, order_key, skeleton, hosts, &mut buf)
     }
 
     /// Assembles a [`PieceRecord`] using reusable scratch buffers (`0` freed temporary chunks
@@ -578,6 +986,7 @@ impl PieceRecord {
         clippy::cast_possible_wrap
     )]
     pub fn assemble_with_buf(
+        table: &PhaseTable,
         owner_id: OwnerId,
         order_key: OrderKey,
         skeleton: Arc<BlockPieceSkeleton>,
@@ -686,6 +1095,7 @@ impl PieceRecord {
             ..Bares::default()
         };
         let mut prev_close_end: Option<usize> = None;
+        let mut has_host_sidecar = false;
 
         for h in &hosts {
             let c = &h.cache;
@@ -695,14 +1105,34 @@ impl PieceRecord {
                 opens: c.non_delim_opens,
             });
             for ev in &c.rel_events {
-                match ev {
-                    DraftEvent::Enter { .. } => {
+                match *ev {
+                    DraftEvent::Enter { state, .. } => {
+                        if !has_host_sidecar
+                            && table.spec_of(state.rule).is_some_and(|s| {
+                                matches!(
+                                    s.semantic.role,
+                                    ElemRole::InlineSidecar | ElemRole::BlockSidecar
+                                )
+                            })
+                        {
+                            has_host_sidecar = true;
+                        }
                         inline_frames = inline_frames.combine(Balance {
                             closes: 0,
                             opens: 1,
                         });
                     }
-                    DraftEvent::Exit { .. } => {
+                    DraftEvent::Exit { rule, .. } => {
+                        if !has_host_sidecar
+                            && table.spec_of(rule).is_some_and(|s| {
+                                matches!(
+                                    s.semantic.role,
+                                    ElemRole::InlineSidecar | ElemRole::BlockSidecar
+                                )
+                            })
+                        {
+                            has_host_sidecar = true;
+                        }
                         inline_frames = inline_frames.combine(Balance {
                             closes: 1,
                             opens: 0,
@@ -800,26 +1230,30 @@ impl PieceRecord {
             && hosts.len() == 1
             && skeleton.rel_holes.is_empty()
             && cache_is_plain_content(&hosts[0], piece_bytes);
-        let all_veiled_mid =
-            all_mid_chain && hosts.len() == 1 && hosts[0].cache.lex.is_veiled_middle;
-        let all_veil_foldable = all_mid_chain
-            && !has_line_end
-            && hosts.len() == 1
-            && skeleton.rel_holes.is_empty()
-            && skeleton.defs.is_empty()
-            && skeleton.block_tape.len() == 1
-            && skeleton.block_tape[0].tag == RecTag::HOST
-            && cache_is_veil_foldable(&hosts[0], piece_bytes, inline_frames);
         let has_named_defs = hosts.iter().any(|h| {
             !h.cache.named_defs.is_empty()
                 || !h.cache.lex.probed_defs.is_empty()
                 || !h.cache.lex.unresolved_defs.is_empty()
         });
+        let all_veiled_mid =
+            all_mid_chain && hosts.len() == 1 && hosts[0].cache.lex.is_veiled_middle;
+        let all_veil_foldable = piece_bytes > 0
+            && all_mid_chain
+            && !has_line_end
+            && hosts.len() == 1
+            && hosts[0].cache.email_stats == skeleton.raw_seam.email
+            && skeleton.rel_holes.is_empty()
+            && skeleton.defs.is_empty()
+            && skeleton.block_tape.len() == 1
+            && skeleton.block_tape[0].tag == RecTag::HOST
+            && cache_is_veil_foldable(&hosts[0], piece_bytes, inline_frames);
         let has_cross_bra_opens = hosts.iter().any(|h| !h.cache.cross_bra_opens.is_empty());
+        let has_live_cell = hosts.iter().any(|h| h.slot.is_cell && !h.cache.was_pruned);
+        let has_pruned_cell = hosts.iter().any(|h| h.slot.is_cell && h.cache.was_pruned);
 
         let read_ahead_bytes = max_inline_ahead;
         let tape_box = tape.into_boxed_slice();
-        let has_aux_states = !aux.states.is_empty();
+        let has_aux_states = !skeleton.block_aux.states.is_empty() || has_host_sidecar;
         let all_space_tape = hosts.is_empty()
             && !has_aux_states
             && tape_box
@@ -839,9 +1273,15 @@ impl PieceRecord {
                 (tr.tag == RecTag::CONTENT && tr.flag != 2) || tr.tag == RecTag::LITERAL
             }));
         let tokens = compute_piece_token_run(&tape_box, piece_bytes, &skeleton.entry_state);
-        let piece_mark =
-            compute_piece_mark(piece_bytes, skeleton.text_hash, &tape_box, &aux, &hosts);
-        let piece_seal = Seal::of(piece_bytes, piece_mark);
+        let text_seal = Seal::of(piece_bytes, skeleton.text_hash);
+        let (piece_mark, piece_seal) = if all_veiled_mid && piece_bytes > 0 && tape_box.len() == 1 {
+            let tr = tape_box[0];
+            let v_seal = Seal::veiled(text_seal, tr.tag, tr.flag, tr.rule_or_depth);
+            (v_seal.mark(), v_seal)
+        } else {
+            let pm = compute_piece_mark(piece_bytes, skeleton.text_hash, &tape_box, &aux, &hosts);
+            (pm, Seal::of(piece_bytes, pm))
+        };
         let at_tile_border = skeleton.exit_state.ends_line();
         let tiles = TileSpanStats::of_piece(inline_net, at_tile_border);
         let entry_depth = skeleton.entry_state.container_depth();
@@ -857,14 +1297,19 @@ impl PieceRecord {
             all_mid_chain,
             has_line_end,
             has_aux_states,
+            has_host_sidecar,
             all_space_tape,
             all_soft_raw_blank,
             all_plain_prose,
-            has_folded_veil: false,
+            has_veiled_tag: false,
+            all_veiled_tag: false,
             all_veiled_mid,
             all_veil_foldable,
             has_named_defs,
             has_cross_bra_opens,
+            has_cross_inline_frame: inline_frames != Balance::default() || all_veiled_mid,
+            has_live_cell,
+            has_pruned_cell,
             seam: seam_stats,
             tiles,
             inline_frames,
@@ -875,6 +1320,7 @@ impl PieceRecord {
             first_anchor_end: skeleton.first_anchor_end,
             scope: skeleton.scope,
             seal: piece_seal,
+            text_seal,
             tokens,
             row: RowCells {
                 cells: skeleton.row_cells,
@@ -900,32 +1346,8 @@ impl PieceRecord {
             seam,
             read_ahead_bytes,
             piece_mark,
-            folded_veil: None,
             cached_stats,
         }
-    }
-
-    /// Attaches a [`FoldedVeilSubtree`] to an assembled veiled-middle [`PieceRecord`].
-    #[must_use]
-    pub fn with_folded_veil(mut self, folded: FoldedVeilSubtree) -> Self {
-        let sub_stats = folded.subtree.stats();
-        let sub_has_defs = sub_stats.is_some_and(|s| s.has_named_defs);
-        if let Some(sub_last_ord) = sub_stats.and_then(|s| s.last_order) {
-            self.cached_stats.last_order = Some(self.order_key.max(sub_last_ord));
-        }
-        self.folded_veil = Some(folded);
-        self.cached_stats.has_folded_veil = true;
-        self.cached_stats.all_veil_foldable = false;
-        self.cached_stats.has_named_defs |= sub_has_defs;
-        self.cached_stats.has_cross_bra_opens = false;
-        self
-    }
-
-    /// Upper [`OrderKey`] owned by this piece (`sub_last.order_key` when wrapping a [`FoldedVeilSubtree`]).
-    #[inline]
-    #[must_use]
-    pub fn max_order_key(&self) -> OrderKey {
-        self.cached_stats.last_order.unwrap_or(self.order_key)
     }
 
     /// Rebinds `order_key` in place (used during local Bender et al. tag-range re-spacing).
@@ -1265,17 +1687,6 @@ fn splice_host_cache_into_tape(
     }
 }
 
-fn token_side_of(tag: RecTag, rule_or_depth: u16) -> Option<Side> {
-    if tag == RecTag::CONTENT
-        || tag == RecTag::SPACE
-        || tag == RecTag::LITERAL
-        || tag.as_delimiter().is_some()
-    {
-        return Some(Side::Leaf(tag.0, rule_or_depth));
-    }
-    None
-}
-
 /// Computes the exact fused [`TokenRun`] over `[0..piece_bytes)` from `tape`.
 #[must_use]
 pub fn compute_piece_token_run(
@@ -1297,17 +1708,8 @@ pub fn compute_piece_token_run(
         if s >= e {
             return;
         }
-        let can_fuse_local = tag == RecTag::CONTENT
-            || ((tag == RecTag::SPACE || tag == RecTag::LITERAL || tag.as_delimiter().is_some())
-                && (flag & SPLIT_CONT_LEAF) != 0);
-        let key = (
-            tag.0,
-            if tag == RecTag::CONTENT {
-                0
-            } else {
-                rule_or_depth
-            },
-        );
+        let (can_fuse_local, norm_rule) = token_leaf_fusion(tag, flag, rule_or_depth);
+        let key = (tag.0, norm_rule);
         if can_fuse_local && prev_tag_rule == Some(key) {
             if e == piece_bytes {
                 last_side = token_side_of(tag, key.1);
@@ -1508,6 +1910,8 @@ fn compute_piece_mark(
 
 impl TreeItem for PieceRecord {
     type Stats = TileStats;
+    type Tag = VeilTag;
+    const HAS_TAG: bool = true;
 
     fn stats(&self) -> TileStats {
         self.cached_stats.clone()
@@ -1516,6 +1920,37 @@ impl TreeItem for PieceRecord {
     #[inline]
     fn with_stats<R>(&self, f: impl FnOnce(&TileStats) -> R) -> R {
         f(&self.cached_stats)
+    }
+
+    #[inline]
+    fn compose_tag(outer: VeilTag, inner: VeilTag) -> VeilTag {
+        VeilTag::compose(outer, inner)
+    }
+
+    #[inline]
+    fn normalize_item_tag(tag: VeilTag) -> VeilTag {
+        match tag {
+            VeilTag::Clear | VeilTag::Keep => VeilTag::Keep,
+            VeilTag::Set(spec) => VeilTag::Set(spec),
+        }
+    }
+
+    #[inline]
+    fn is_clear_tag(tag: VeilTag) -> bool {
+        matches!(tag, VeilTag::Clear)
+    }
+
+    #[inline]
+    fn stats_has_tag(stats: &TileStats) -> bool {
+        stats.has_veiled_tag
+    }
+
+    #[inline]
+    fn tag_stats(base: &TileStats, tag: VeilTag) -> TileStats {
+        match tag {
+            VeilTag::Keep | VeilTag::Clear => base.clone(),
+            VeilTag::Set(spec) => base.as_veiled(spec),
+        }
     }
 }
 
@@ -1536,8 +1971,36 @@ impl HasSeamPiece for PieceRecord {
     }
 
     #[inline]
-    fn folded_seam_tree(&self) -> Option<&SumTree<Self>> {
-        self.folded_veil.as_ref().map(|fv| &fv.subtree)
+    fn piece_bra(&self, tag: VeilTag) -> &BraTransfer {
+        if tag.as_spec().is_some() {
+            &VEILED_MID_BRA
+        } else {
+            &self.seam.bra
+        }
+    }
+
+    #[inline]
+    fn piece_delim(&self, tag: VeilTag) -> &DelimTransfer {
+        if tag.as_spec().is_some() {
+            &VEILED_MID_DELIM
+        } else {
+            &self.seam.delim
+        }
+    }
+
+    #[inline]
+    fn piece_has_exhausted_inline(&self, tag: VeilTag) -> bool {
+        tag.as_spec().is_none() && self.seam.has_exhausted_inline
+    }
+
+    #[inline]
+    fn piece_has_veiled_lead(&self, tag: VeilTag) -> bool {
+        tag.as_spec().is_some() || self.seam.has_veiled_lead
+    }
+
+    #[inline]
+    fn piece_has_veiled_tail(&self, tag: VeilTag) -> bool {
+        tag.as_spec().is_none() && self.seam.has_veiled_tail
     }
 }
 
@@ -1605,11 +2068,24 @@ impl TileTree {
         self.tree.item(index)
     }
 
+    #[must_use]
+    pub fn piece_with_tag(&self, index: usize) -> Option<(&Arc<PieceRecord>, VeilTag)> {
+        let place = self.tree.place::<()>(index)?;
+        Some((place.item, place.tag))
+    }
+
     /// Returns `(piece_start_byte, &Arc<PieceRecord>)` in `O(log B)`.
     #[must_use]
     pub fn piece_at(&self, index: usize) -> Option<(usize, &Arc<PieceRecord>)> {
         let place = self.tree.place::<Bytes>(index)?;
         Some((place.before.0, place.item))
+    }
+
+    /// Returns `(piece_start_byte, &Arc<PieceRecord>, VeilTag)` in `O(log B)`.
+    #[must_use]
+    pub fn piece_at_with_tag(&self, index: usize) -> Option<(usize, &Arc<PieceRecord>, VeilTag)> {
+        let place = self.tree.place::<Bytes>(index)?;
+        Some((place.before.0, place.item, place.tag))
     }
 
     /// Returns `(piece_index, piece_start_byte, &Arc<PieceRecord>)` containing `offset`
@@ -1730,14 +2206,23 @@ impl TileTree {
         mut p_hi: usize,
     ) -> Range<usize> {
         let starts_split_delim = |p: usize| -> bool {
-            self.piece_item(p).is_some_and(|rec| {
-                rec.tape
+            self.piece_with_tag(p).is_some_and(|(rec, v_tag)| {
+                let mut scratch = [TapeRec {
+                    tag: RecTag::SPACE,
+                    flag: 0,
+                    rule_or_depth: 0,
+                    rel_start: 0,
+                    rel_end: 0,
+                    link: NONE_LINK,
+                }];
+                rec.effective_tape(v_tag, &mut scratch)
                     .iter()
                     .find(|tr| tr.tag != RecTag::ENTER && tr.tag != RecTag::EXIT)
                     .is_some_and(|tr| {
                         tr.rel_start == 0
                             && (tr.flag & SPLIT_CONT_LEAF) != 0
-                            && (tr.tag.as_delimiter().is_some() || tr.tag == RecTag::LITERAL)
+                            && (tr.tag.as_delimiter().is_some()
+                                || (!rec.is_all_veiled_mid(v_tag) && tr.tag == RecTag::LITERAL))
                     })
             })
         };
@@ -1748,6 +2233,98 @@ impl TileTree {
             p_hi += 1;
         }
         p_lo..p_hi
+    }
+
+    /// Exact fused token count of `tile_pieces` in `O(log B)`.
+    #[must_use]
+    pub(crate) fn tile_token_count(&self, tile_pieces: Range<usize>) -> usize {
+        if tile_pieces.is_empty() {
+            return 0;
+        }
+        self.tree
+            .sum_range::<Tokens>(tile_pieces.start, tile_pieces.end)
+            .0
+            .count
+    }
+
+    #[must_use]
+    pub(crate) fn span_all_veiled_mid(&self, span: Range<usize>) -> bool {
+        let lo = span.start.min(self.tree.count());
+        let hi = span.end.min(self.tree.count());
+        if lo >= hi {
+            return false;
+        }
+        let mut ok = true;
+        self.tree.walk(lo, &mut |visit| match visit {
+            Visit::Tree { stats, first, .. } => {
+                let tree_end = first + stats.seam.pieces;
+                if first >= hi {
+                    Walk::Stop
+                } else if first >= lo && tree_end <= hi {
+                    if stats.all_veiled_mid {
+                        Walk::Pass
+                    } else {
+                        ok = false;
+                        Walk::Stop
+                    }
+                } else {
+                    Walk::Open
+                }
+            }
+            Visit::Item {
+                item, index, tag, ..
+            } => {
+                if index >= hi {
+                    Walk::Stop
+                } else if item.is_all_veiled_mid(tag) {
+                    Walk::Pass
+                } else {
+                    ok = false;
+                    Walk::Stop
+                }
+            }
+        });
+        ok
+    }
+
+    #[must_use]
+    pub(crate) fn span_all_mid_chain(&self, span: Range<usize>) -> bool {
+        let lo = span.start;
+        let hi = span.end;
+        if lo >= hi {
+            return false;
+        }
+        let mut ok = true;
+        self.tree.walk(lo, &mut |visit| match visit {
+            Visit::Tree { stats, first, .. } => {
+                let tree_end = first + stats.seam.pieces;
+                if first >= hi {
+                    Walk::Stop
+                } else if first >= lo && tree_end <= hi {
+                    if stats.all_mid_chain && stats.non_delim_frames == Balance::default() {
+                        Walk::Pass
+                    } else {
+                        ok = false;
+                        Walk::Stop
+                    }
+                } else {
+                    Walk::Open
+                }
+            }
+            Visit::Item { item, index, .. } => {
+                if index >= hi {
+                    Walk::Stop
+                } else if item.cached_stats.all_mid_chain
+                    && item.cached_stats.non_delim_frames == Balance::default()
+                {
+                    Walk::Pass
+                } else {
+                    ok = false;
+                    Walk::Stop
+                }
+            }
+        });
+        ok
     }
 
     /// Resolves the contiguous multi-piece inline host chain `lo..hi` containing `(piece_idx, slot_idx)`
@@ -1839,10 +2416,15 @@ impl TileTree {
             return st;
         }
         let mut next = chain_start;
-        if let Some(rec0) = self.piece_item(chain_start) {
-            let one_linked = rec0.hosts.len() == 1 && rec0.hosts[0].slot.linked_next;
+        if let Some((rec0, first_tag)) = self.piece_with_tag(chain_start) {
+            let one_linked = first_tag.as_spec().is_none()
+                && rec0.hosts.len() == 1
+                && rec0.hosts[0].slot.linked_next;
             if !one_linked {
-                if let Some(h0) = rec0.hosts.last() {
+                if first_tag.as_spec().is_some() {
+                    st.entries = VEILED_MID_BRA.compose_on(&st.entries).unwrap_or_default();
+                    st.lex_mode = 0;
+                } else if let Some(h0) = rec0.hosts.last() {
                     st.entries = h0
                         .cache
                         .lex
@@ -1856,14 +2438,18 @@ impl TileTree {
         }
         if next < piece_idx {
             compose_bra_tree_span(&self.tree, next, piece_idx, &mut st.entries);
-            if let Some(rec_last) = self.piece_item(piece_idx - 1) {
-                let slot_opt = if piece_idx - 1 == chain_start {
-                    rec_last.hosts.last()
+            if let Some((rec_last, tag_last)) = self.piece_with_tag(piece_idx - 1) {
+                if tag_last.as_spec().is_some() {
+                    st.lex_mode = 0;
                 } else {
-                    rec_last.hosts.first()
-                };
-                if let Some(hl) = slot_opt {
-                    st.lex_mode = hl.cache.lex.exit_bras.lex_mode;
+                    let slot_opt = if piece_idx - 1 == chain_start {
+                        rec_last.hosts.last()
+                    } else {
+                        rec_last.hosts.first()
+                    };
+                    if let Some(hl) = slot_opt {
+                        st.lex_mode = hl.cache.lex.exit_bras.lex_mode;
+                    }
                 }
             }
         }
@@ -1898,10 +2484,12 @@ impl TileTree {
                     Walk::Pass
                 }
             }
-            Visit::Item { item, index, .. } => {
+            Visit::Item {
+                item, index, tag, ..
+            } => {
                 if index >= span.end {
                     Walk::Stop
-                } else if item.seam.has_veiled_tail {
+                } else if item.piece_has_veiled_tail(tag) {
                     found = true;
                     Walk::Stop
                 } else {
@@ -1938,12 +2526,17 @@ impl TileTree {
                         Walk::Open
                     }
                 }
-                Visit::Item { item, index, .. } => {
+                Visit::Item {
+                    item, index, tag, ..
+                } => {
                     if index >= hi {
                         return Walk::Stop;
                     }
-                    *entries = item.seam.delim.compose_on(entries).unwrap_or_default();
-                    if item.seam.has_veiled_tail {
+                    *entries = item
+                        .piece_delim(tag)
+                        .compose_on(entries)
+                        .unwrap_or_default();
+                    if item.piece_has_veiled_tail(tag) {
                         if let Some(h_first) = item.hosts.first() {
                             if let Some(end_idx) = self.veiled_end_piece(index, h_first) {
                                 cur = end_idx.min(hi);
@@ -1984,16 +2577,20 @@ impl TileTree {
                     Walk::Open
                 }
             }
-            Visit::Item { item, index, .. } => {
+            Visit::Item {
+                item, index, tag, ..
+            } => {
                 if index < chain_start {
                     return Walk::Stop;
                 }
                 let mutates = if index == chain_start {
-                    item.hosts
-                        .last()
-                        .is_some_and(|h| h.cache.delim_transfer.mutates_floor_meta)
+                    tag.as_spec().is_none()
+                        && item
+                            .hosts
+                            .last()
+                            .is_some_and(|h| h.cache.delim_transfer.mutates_floor_meta)
                 } else {
-                    item.seam.delim.mutates_floor_meta
+                    item.piece_delim(tag).mutates_floor_meta
                 };
                 if mutates {
                     fm_found = Some(index);
@@ -2006,12 +2603,14 @@ impl TileTree {
 
         let mut cur = chain_start;
         if let Some(fm_idx) = fm_found {
-            let fm_slot = self.piece_item(fm_idx).and_then(|rec| {
-                if fm_idx == chain_start {
-                    rec.hosts.last()
-                } else {
-                    rec.hosts.first()
-                }
+            let fm_slot = self.piece_with_tag(fm_idx).and_then(|(rec, f_tag)| {
+                f_tag.as_spec().is_none().then(|| {
+                    if fm_idx == chain_start {
+                        rec.hosts.last()
+                    } else {
+                        rec.hosts.first()
+                    }
+                })?
             });
             if let Some(slot_h) = fm_slot.filter(|s| s.cache.has_delim_checkpoint) {
                 st = slot_h.cache.exit_delims.clone();
@@ -2021,13 +2620,17 @@ impl TileTree {
             }
         }
         if cur == chain_start && cur < piece_idx {
-            if let Some(rec0) = self.piece_item(chain_start) {
-                let one_unveiled = rec0.hosts.len() == 1
+            if let Some((rec0, first_tag)) = self.piece_with_tag(chain_start) {
+                let one_unveiled = first_tag.as_spec().is_none()
+                    && rec0.hosts.len() == 1
                     && rec0.hosts[0].slot.linked_next
                     && !rec0.seam.has_veiled_tail
                     && rec0.hosts[0].cache.lex.veiled_to_rel <= rec0.hosts[0].cache.lex.piece_len;
                 if !one_unveiled {
-                    if let Some(h0) = rec0.hosts.last() {
+                    if first_tag.as_spec().is_some() {
+                        st.entries = VEILED_MID_DELIM.compose_on(&st.entries).unwrap_or_default();
+                        cur = chain_start + 1;
+                    } else if let Some(h0) = rec0.hosts.last() {
                         st.entries = h0
                             .cache
                             .delim_transfer
@@ -2054,11 +2657,27 @@ impl TileTree {
         self.tree.items(from_piece)
     }
 
+    pub fn records_with_tag(
+        &self,
+        from_piece: usize,
+    ) -> impl Iterator<Item = (&Arc<PieceRecord>, VeilTag)> {
+        self.tree.items_with_tag(from_piece)
+    }
+
+    /// Returns `true` when at least one piece in the tree opens, closes, or veils a cross-piece inline frame (`O(1)`).
+    #[must_use]
+    #[inline]
+    pub(crate) fn has_cross_inline_frames(&self) -> bool {
+        self.tree
+            .stats()
+            .is_some_and(|stats| stats.has_cross_inline_frame)
+    }
+
     /// Returns the number of cross-piece inline frames open at `piece_idx` (opened in
     /// `[tile_start_piece .. piece_idx)`) in `O(log B)`.
     #[must_use]
     pub(crate) fn inline_open_before(&self, tile_start_piece: usize, piece_idx: usize) -> usize {
-        if tile_start_piece >= piece_idx {
+        if tile_start_piece >= piece_idx || !self.has_cross_inline_frames() {
             return 0;
         }
         self.tree
@@ -2071,7 +2690,7 @@ impl TileTree {
     /// (opened in `[tile_start_piece .. piece_idx)`) in `O(log B)`.
     #[must_use]
     pub(crate) fn non_delim_open_before(&self, tile_start_piece: usize, piece_idx: usize) -> usize {
-        if tile_start_piece >= piece_idx {
+        if tile_start_piece >= piece_idx || !self.has_cross_inline_frames() {
             return 0;
         }
         self.tree
@@ -2080,127 +2699,60 @@ impl TileTree {
             .opens as usize
     }
 
-    /// Resolves run-length compressed `(is_sidecar_meta, count)` runs of cross-piece inline
-    /// frames open at `piece_idx` (opened in `[tile_start_piece .. piece_idx)`) in
-    /// outermost-to-innermost order in `O((1 + k_non_delim) log B)`.
-    pub(crate) fn open_inline_sidecar_runs_at(
+    /// Projects section-splitting tokens across `span` via [`TapeWalker::collect_section_tokens`].
+    pub(crate) fn collect_section_tokens(
         &self,
+        store: &TextStore,
+        span: Range<usize>,
         table: &PhaseTable,
-        tile_start_piece: usize,
-        piece_idx: usize,
-    ) -> Vec<(bool, usize)> {
-        if tile_start_piece >= piece_idx {
+    ) -> Vec<SectionToken> {
+        if span.start >= span.end {
             return Vec::new();
         }
-        let mut rem_closes: u32 = 0;
-        let mut rev_runs: Vec<(bool, usize)> = Vec::new();
-        let push_rev = |runs: &mut Vec<(bool, usize)>, is_sc: bool, count: usize| {
-            if count == 0 {
-                return;
-            }
-            if let Some(top) = runs.last_mut() {
-                if top.0 == is_sc {
-                    top.1 += count;
-                    return;
-                }
-            }
-            runs.push((is_sc, count));
+        let Some((mut cur_pos, _, _)) = self.piece_at_with_tag(span.start) else {
+            return Vec::new();
         };
-        self.tree.walk_back(piece_idx, &mut |visit| match visit {
-            Visit::Tree {
-                stats,
-                first,
-                count,
-                ..
-            } => {
-                if first + count <= tile_start_piece {
-                    return Walk::Stop;
-                }
-                if first < tile_start_piece {
-                    return Walk::Open;
-                }
-                let inl = stats.inline_frames;
-                if inl.opens <= rem_closes {
-                    rem_closes = (rem_closes - inl.opens) + inl.closes;
-                    Walk::Pass
-                } else if stats.non_delim_frames.opens == 0 {
-                    let survived = (inl.opens - rem_closes) as usize;
-                    push_rev(&mut rev_runs, false, survived);
-                    rem_closes = inl.closes;
-                    Walk::Pass
-                } else {
-                    Walk::Open
-                }
-            }
-            Visit::Item { item, index, .. } => {
-                if index < tile_start_piece {
-                    return Walk::Stop;
-                }
-                let inl = item.cached_stats.inline_frames;
-                if inl.opens <= rem_closes {
-                    rem_closes = (rem_closes - inl.opens) + inl.closes;
-                    return Walk::Pass;
-                }
-                if item.cached_stats.non_delim_frames.opens == 0 {
-                    let survived = (inl.opens - rem_closes) as usize;
-                    push_rev(&mut rev_runs, false, survived);
-                    rem_closes = inl.closes;
-                    return Walk::Pass;
-                }
-                let mut local_opens: Vec<bool> = Vec::new();
-                let mut local_closes: u32 = 0;
-                for trec in &item.tape {
-                    if trec.tag == RecTag::ENTER {
-                        let rule = RuleId(trec.rule_or_depth);
-                        if is_counted_inline_frame(table, rule, false) {
-                            let elem_st =
-                                item.aux.states.get(trec.link as usize).copied().unwrap_or(
-                                    ElemState {
-                                        rule,
-                                        ..ElemState::default()
-                                    },
-                                );
-                            let is_sc = table.spec_of(elem_st.rule).is_some_and(|s| {
-                                s.semantic.role == ElemRole::BlockSidecar
-                                    || (s.semantic.role == ElemRole::InlineSidecar
-                                        && elem_st.flag != 0)
-                            });
-                            local_opens.push(is_sc);
-                        }
-                    } else if trec.tag == RecTag::EXIT {
-                        let rule = RuleId(trec.rule_or_depth);
-                        if is_counted_inline_frame(table, rule, false)
-                            && local_opens.pop().is_none()
-                        {
-                            local_closes += 1;
-                        }
-                    }
-                }
-                let take = (rem_closes as usize).min(local_opens.len());
-                let kept = local_opens.len() - take;
-                for &is_sc in local_opens[..kept].iter().rev() {
-                    push_rev(&mut rev_runs, is_sc, 1);
-                }
-                rem_closes = (rem_closes - u32::try_from(take).unwrap_or(0)) + local_closes;
-                Walk::Pass
-            }
-        });
-        rev_runs.reverse();
-        rev_runs
+        let vacant_aux = TapeAux::default();
+        let recs: Vec<(&Arc<PieceRecord>, VeilTag)> =
+            self.records_with_tag(span.start).take(span.len()).collect();
+        let mut veiled_scratch: Vec<[TapeRec; 1]> = vec![
+            [TapeRec {
+                tag: RecTag::SPACE,
+                flag: 0,
+                rule_or_depth: 0,
+                rel_start: 0,
+                rel_end: 0,
+                link: NONE_LINK,
+            }];
+            recs.len()
+        ];
+        let mut slices: Vec<(Bounds, &[TapeRec], &TapeAux, &[Bounds])> =
+            Vec::with_capacity(recs.len());
+        for ((rec, v_tag), sc) in recs.into_iter().zip(veiled_scratch.iter_mut()) {
+            let p_len = rec.piece_bytes();
+            let bounds = Bounds::new(cur_pos, cur_pos + p_len);
+            cur_pos += p_len;
+            let tape_slice = rec.effective_tape(v_tag, sc);
+            let aux_ref = if v_tag.as_spec().is_some() {
+                &vacant_aux
+            } else {
+                &rec.aux
+            };
+            slices.push((bounds, tape_slice, aux_ref, &rec.skeleton.rel_holes));
+        }
+        TapeWalker::collect_section_tokens(store, table, slices)
     }
 
-    /// Resolves all cross-piece inline frames open at `piece_idx` (opened in
+    #[must_use]
+    pub(crate) fn inline_balance_in(&self, span: Range<usize>) -> Balance {
+        if span.is_empty() || !self.has_cross_inline_frames() {
+            return Balance::default();
+        }
+        self.tree.sum_range::<InlineFrames>(span.start, span.end).0
+    }
+
+    /// Resolves cross-piece inline frames open at `piece_idx` (opened in
     /// `[tile_start_piece .. piece_idx)`) in outermost-to-innermost order in `O((1 + k) log B)`.
-    pub(crate) fn open_inline_seeds_at<'a>(
-        &'a self,
-        table: &PhaseTable,
-        tile_start_piece: usize,
-        piece_idx: usize,
-        piece_start_pos: usize,
-    ) -> Vec<(ElemState, &'a TapeAux, usize)> {
-        self.open_inline_seeds_at_mode(table, tile_start_piece, piece_idx, piece_start_pos, false)
-    }
-
     pub(crate) fn open_inline_seeds_at_mode<'a>(
         &'a self,
         table: &PhaseTable,
@@ -2209,12 +2761,34 @@ impl TileTree {
         piece_start_pos: usize,
         skip_delims: bool,
     ) -> Vec<(ElemState, &'a TapeAux, usize)> {
-        if tile_start_piece >= piece_idx {
+        self.open_inline_seeds_at_limited(
+            table,
+            tile_start_piece,
+            piece_idx,
+            piece_start_pos,
+            skip_delims,
+            None,
+        )
+    }
+
+    pub(crate) fn open_inline_seeds_at_limited<'a>(
+        &'a self,
+        table: &PhaseTable,
+        tile_start_piece: usize,
+        piece_idx: usize,
+        piece_start_pos: usize,
+        skip_delims: bool,
+        max_seeds: Option<usize>,
+    ) -> Vec<(ElemState, &'a TapeAux, usize)> {
+        if tile_start_piece >= piece_idx || max_seeds == Some(0) || !self.has_cross_inline_frames()
+        {
             return Vec::new();
         }
         let mut rem_closes: u32 = 0;
         let mut cur_pos = piece_start_pos;
-        let mut out: Vec<(ElemState, &'a TapeAux, usize)> = Vec::new();
+        let mut out: Vec<(ElemState, &'a TapeAux, usize)> =
+            Vec::with_capacity(max_seeds.unwrap_or(8).min(64));
+        let mut local_opens: Vec<(ElemState, &'a TapeAux, usize)> = Vec::new();
         self.tree.walk_back(piece_idx, &mut |visit| match visit {
             Visit::Tree {
                 stats,
@@ -2241,13 +2815,18 @@ impl TileTree {
                     Walk::Open
                 }
             }
-            Visit::Item { item, index, .. } => {
+            Visit::Item {
+                item, index, tag, ..
+            } => {
                 if index < tile_start_piece {
                     return Walk::Stop;
                 }
                 let p_start = cur_pos.saturating_sub(item.piece_bytes());
                 cur_pos = p_start;
-                let mut local_opens: Vec<(ElemState, &'a TapeAux, usize)> = Vec::new();
+                if tag.as_spec().is_some() {
+                    return Walk::Pass;
+                }
+                local_opens.clear();
                 let mut local_closes: u32 = 0;
                 for trec in &item.tape {
                     if trec.tag == RecTag::ENTER {
@@ -2279,6 +2858,9 @@ impl TileTree {
                 let kept = local_opens.len() - take;
                 for &(elem_st, aux_ref, s_pos) in local_opens[..kept].iter().rev() {
                     out.push((elem_st, aux_ref, s_pos));
+                    if max_seeds.is_some_and(|lim| out.len() >= lim) {
+                        return Walk::Stop;
+                    }
                 }
                 rem_closes = (rem_closes - u32::try_from(take).unwrap_or(0)) + local_closes;
                 Walk::Pass
@@ -2288,18 +2870,90 @@ impl TileTree {
         out
     }
 
-    /// Resolves the closing document offsets of all inline frames still open at `from_piece`
-    /// across `[from_piece .. tile_end_piece)` in innermost-to-outermost order in `O((1 + r) log B)`.
-    pub(crate) fn open_inline_ends_after(
+    /// Resolves the single cross-piece inline [`ElemState`] open at `piece_idx` immediately above
+    /// `skip_closes` inner open frames in `O(log B + 1 piece)`.
+    pub(crate) fn outer_inline_state_at_skip(
         &self,
         table: &PhaseTable,
-        from_piece: usize,
-        tile_end_piece: usize,
-        from_pos: usize,
-    ) -> Vec<usize> {
-        self.open_inline_ends_after_mode(table, from_piece, tile_end_piece, from_pos, false)
+        tile_start_piece: usize,
+        piece_idx: usize,
+        skip_closes: u32,
+    ) -> Option<ElemState> {
+        if tile_start_piece >= piece_idx || !self.has_cross_inline_frames() {
+            return None;
+        }
+        let mut rem_closes = skip_closes;
+        let mut found_state: Option<ElemState> = None;
+        let mut local_opens: Vec<ElemState> = Vec::new();
+        self.tree.walk_back(piece_idx, &mut |visit| match visit {
+            Visit::Tree {
+                stats,
+                first,
+                count,
+                ..
+            } => {
+                if first + count <= tile_start_piece {
+                    return Walk::Stop;
+                }
+                if first < tile_start_piece {
+                    return Walk::Open;
+                }
+                let st = stats.inline_frames;
+                if st.opens <= rem_closes {
+                    rem_closes = (rem_closes - st.opens) + st.closes;
+                    Walk::Pass
+                } else {
+                    Walk::Open
+                }
+            }
+            Visit::Item {
+                item, index, tag, ..
+            } => {
+                if index < tile_start_piece {
+                    return Walk::Stop;
+                }
+                if tag.as_spec().is_some() {
+                    return Walk::Pass;
+                }
+                local_opens.clear();
+                let mut local_closes: u32 = 0;
+                for trec in &item.tape {
+                    if trec.tag == RecTag::ENTER {
+                        let rule = RuleId(trec.rule_or_depth);
+                        if is_counted_inline_frame(table, rule, false) {
+                            let elem_st =
+                                item.aux.states.get(trec.link as usize).copied().unwrap_or(
+                                    ElemState {
+                                        rule,
+                                        ..ElemState::default()
+                                    },
+                                );
+                            local_opens.push(elem_st);
+                        }
+                    } else if trec.tag == RecTag::EXIT {
+                        let rule = RuleId(trec.rule_or_depth);
+                        if is_counted_inline_frame(table, rule, false)
+                            && local_opens.pop().is_none()
+                        {
+                            local_closes += 1;
+                        }
+                    }
+                }
+                let take = (rem_closes as usize).min(local_opens.len());
+                let kept = local_opens.len() - take;
+                if kept > 0 {
+                    found_state = Some(local_opens[kept - 1]);
+                    return Walk::Stop;
+                }
+                rem_closes = (rem_closes - u32::try_from(take).unwrap_or(0)) + local_closes;
+                Walk::Pass
+            }
+        });
+        found_state
     }
 
+    /// Resolves the closing document offsets of inline frames still open at `from_piece`
+    /// across `[from_piece .. tile_end_piece)` in innermost-to-outermost order in `O((1 + r) log B)`.
     pub(crate) fn open_inline_ends_after_mode(
         &self,
         table: &PhaseTable,
@@ -2308,7 +2962,26 @@ impl TileTree {
         from_pos: usize,
         skip_delims: bool,
     ) -> Vec<usize> {
-        if from_piece >= tile_end_piece {
+        self.open_inline_ends_after_limited(
+            table,
+            from_piece,
+            tile_end_piece,
+            from_pos,
+            skip_delims,
+            None,
+        )
+    }
+
+    pub(crate) fn open_inline_ends_after_limited(
+        &self,
+        table: &PhaseTable,
+        from_piece: usize,
+        tile_end_piece: usize,
+        from_pos: usize,
+        skip_delims: bool,
+        max_ends: Option<usize>,
+    ) -> Vec<usize> {
+        if from_piece >= tile_end_piece || max_ends == Some(0) || !self.has_cross_inline_frames() {
             return Vec::new();
         }
         let mut rem_opens: u32 = 0;
@@ -2340,12 +3013,17 @@ impl TileTree {
                     Walk::Open
                 }
             }
-            Visit::Item { item, index, .. } => {
+            Visit::Item {
+                item, index, tag, ..
+            } => {
                 if index >= tile_end_piece {
                     return Walk::Stop;
                 }
                 let p_start = cur_pos;
                 cur_pos += item.piece_bytes();
+                if tag.as_spec().is_some() {
+                    return Walk::Pass;
+                }
                 for trec in &item.tape {
                     if trec.tag == RecTag::ENTER {
                         if is_counted_inline_frame(table, RuleId(trec.rule_or_depth), skip_delims) {
@@ -2358,6 +3036,9 @@ impl TileTree {
                             rem_opens -= 1;
                         } else {
                             close_ends.push(p_start + (trec.rel_end as usize));
+                            if max_ends.is_some_and(|lim| close_ends.len() >= lim) {
+                                return Walk::Stop;
+                            }
                         }
                     }
                 }
@@ -2417,11 +3098,13 @@ impl TileTree {
                     Walk::Open
                 }
             }
-            Visit::Item { item, index, .. } => {
+            Visit::Item {
+                item, index, tag, ..
+            } => {
                 if index >= hi {
                     Walk::Stop
                 } else {
-                    if item.cached_stats.bares.marks {
+                    if tag.as_spec().is_none() && item.cached_stats.bares.marks {
                         let need_item = open_unres > 0
                             || !open_kinds.is_empty()
                             || item.cached_stats.bares.unresolved > 0
@@ -2494,8 +3177,15 @@ impl TileTree {
                     Walk::Pass
                 }
             }
-            Visit::Item { item, index, .. } => {
-                let cand = item.cached_stats.bares.balance.combine(right_bal);
+            Visit::Item {
+                item, index, tag, ..
+            } => {
+                let item_bal = if tag.as_spec().is_some() {
+                    Balance::default()
+                } else {
+                    item.cached_stats.bares.balance
+                };
+                let cand = item_bal.combine(right_bal);
                 if cand.opens > right_bal.opens && fallback.is_none() {
                     fallback = Some(index);
                 }
@@ -2533,8 +3223,15 @@ impl TileTree {
                     Walk::Pass
                 }
             }
-            Visit::Item { item, index, .. } => {
-                let cand = left_bal.combine(item.cached_stats.bares.balance);
+            Visit::Item {
+                item, index, tag, ..
+            } => {
+                let item_bal = if tag.as_spec().is_some() {
+                    Balance::default()
+                } else {
+                    item.cached_stats.bares.balance
+                };
+                let cand = left_bal.combine(item_bal);
                 if cand.closes > left_bal.closes && fallback.is_none() {
                     fallback = Some(index);
                 }
@@ -2657,9 +3354,8 @@ impl TileTree {
         let clamped = piece_index.min(tile_pieces.end);
         let left = self.tree.sum_range::<Tokens>(tile_pieces.start, clamped).0;
         let right = self
-            .tree
-            .item(clamped)
-            .map_or(TokenRun::default(), |r| r.cached_stats.tokens);
+            .piece_with_tag(clamped)
+            .map_or(TokenRun::default(), |(r, v_tag)| r.effective_tokens(v_tag));
         left.count.saturating_sub(usize::from(left.fuses(right)))
     }
 
@@ -2686,7 +3382,7 @@ impl TileTree {
             .seek_range::<Tokens>(tile_pieces.start, tile_pieces.end, |t| {
                 t.0.count > token_ord
             })?;
-        let item_tok = found.item.cached_stats.tokens;
+        let item_tok = found.item.effective_tokens(found.tag);
         let start_ord = found
             .before
             .0
@@ -2793,12 +3489,15 @@ impl TileTree {
                         Walk::Open
                     }
                 }
-                Visit::Item { item, index, .. } => {
+                Visit::Item {
+                    item, index, tag, ..
+                } => {
                     if index >= clamped {
                         return Walk::Stop;
                     }
                     let end_byte = cur_byte + item.piece_bytes();
-                    if item.read_ahead_bytes > 0
+                    if tag.as_spec().is_none()
+                        && item.read_ahead_bytes > 0
                         && end_byte + item.read_ahead_bytes >= old_edit_byte
                     {
                         out.push(index);
@@ -2854,12 +3553,15 @@ impl TileTree {
                         Walk::Open
                     }
                 }
-                Visit::Item { item, index, .. } => {
+                Visit::Item {
+                    item, index, tag, ..
+                } => {
                     if index >= clamped {
                         return Walk::Stop;
                     }
                     let end_offset = cur_offset + item.piece_bytes();
-                    if item.read_ahead_bytes > 0
+                    if tag.as_spec().is_none()
+                        && item.read_ahead_bytes > 0
                         && end_offset + item.read_ahead_bytes >= inline_floor
                     {
                         reach_out.push(index);
@@ -2890,7 +3592,8 @@ impl TileTree {
             Visit::Tree { stats, first, .. } => {
                 if first >= hi {
                     Walk::Stop
-                } else if stats.seam.byte_mask.first_shared(&mask).is_some()
+                } else if !stats.all_plain_prose
+                    || stats.seam.byte_mask.first_shared(&mask).is_some()
                     || stats.seam.has_veiled_lead
                     || stats.inline_frames != Balance::default()
                 {
@@ -2899,23 +3602,16 @@ impl TileTree {
                     Walk::Pass
                 }
             }
-            Visit::Item { item, index, .. } => {
+            Visit::Item {
+                item, index, tag, ..
+            } => {
                 if index >= hi {
                     Walk::Stop
-                } else if item.seam.byte_mask.first_shared(&mask).is_some()
-                    || item.seam.has_veiled_lead
-                    || item.cached_stats.inline_frames != Balance::default()
-                    || item.hosts.iter().any(|h| {
-                        h.cache.inline_opens > 0
-                            || h.cache.inline_closes > 0
-                            || !h.cache.lex.items.iter().all(|it| {
-                                matches!(
-                                    it,
-                                    crate::kernel::inline::RelLexItem::PlainText { .. }
-                                        | crate::kernel::inline::RelLexItem::LineBreak { .. }
-                                )
-                            })
-                    })
+                } else if !item.is_all_plain_prose(tag)
+                    || item.seam.byte_mask.first_shared(&mask).is_some()
+                    || item.piece_has_veiled_lead(tag)
+                    || (tag.as_spec().is_none()
+                        && item.cached_stats.inline_frames != Balance::default())
                 {
                     found = Some(index);
                     Walk::Stop
@@ -3049,6 +3745,164 @@ impl TileTree {
         s1.same(s2)
     }
 
+    /// Compares two spans for identical seal or identical single-token veiled leaf run in `O(log B)`.
+    #[must_use]
+    pub fn same_fused_leaf_run(
+        &self,
+        span: Range<usize>,
+        other: &Self,
+        other_span: Range<usize>,
+    ) -> bool {
+        if span.is_empty() || span.len() != other_span.len() {
+            return false;
+        }
+        if self.same_seal(span.clone(), other, other_span.clone()) == (true, true) {
+            return true;
+        }
+        let t1 = self.tree.sum_range::<TextSeals>(span.start, span.end).0;
+        let t2 = other
+            .tree
+            .sum_range::<TextSeals>(other_span.start, other_span.end)
+            .0;
+        if t1.same(t2) != (true, true) {
+            return false;
+        }
+        if !self.span_all_veiled_mid(span.clone()) || !other.span_all_veiled_mid(other_span.clone())
+        {
+            return false;
+        }
+        let tok1 = self.tree.sum_range::<Tokens>(span.start, span.end).0;
+        let tok2 = other
+            .tree
+            .sum_range::<Tokens>(other_span.start, other_span.end)
+            .0;
+        tok1.count == 1 && tok1.first.is_some() && tok1.first == tok1.last && tok1 == tok2
+    }
+
+    /// Wakes table-cell pieces in the row around `probe_piece` inside `tile_pieces` whose
+    /// live/pruned cache state disagrees with `table_cols`, in `O((1 + W) log B)`.
+    pub fn collect_row_cutoff_wakes(
+        &self,
+        table: &PhaseTable,
+        tile_pieces: Range<usize>,
+        probe_piece: usize,
+        table_cols: usize,
+        out: &mut std::collections::BTreeSet<usize>,
+    ) {
+        let mut row_start = tile_pieces.start;
+        if probe_piece > tile_pieces.start {
+            self.tree
+                .walk_back(probe_piece + 1, &mut |visit| match visit {
+                    Visit::Tree { stats, first, .. } => {
+                        if first + stats.seam.pieces <= tile_pieces.start {
+                            Walk::Stop
+                        } else if !stats.row.fresh {
+                            Walk::Pass
+                        } else {
+                            Walk::Open
+                        }
+                    }
+                    Visit::Item { item, index, .. } => {
+                        if index < tile_pieces.start {
+                            Walk::Stop
+                        } else if item.cached_stats.row.fresh {
+                            row_start = index;
+                            Walk::Stop
+                        } else {
+                            Walk::Pass
+                        }
+                    }
+                });
+        }
+        let mut row_end = tile_pieces.end;
+        if probe_piece + 1 < tile_pieces.end {
+            self.tree.walk(probe_piece + 1, &mut |visit| match visit {
+                Visit::Tree { stats, first, .. } => {
+                    if first >= tile_pieces.end {
+                        Walk::Stop
+                    } else if !stats.row.fresh {
+                        Walk::Pass
+                    } else {
+                        Walk::Open
+                    }
+                }
+                Visit::Item { item, index, .. } => {
+                    if index >= tile_pieces.end {
+                        Walk::Stop
+                    } else if item.cached_stats.row.fresh {
+                        row_end = index;
+                        Walk::Stop
+                    } else {
+                        Walk::Pass
+                    }
+                }
+            });
+        }
+        if row_start >= row_end {
+            return;
+        }
+        let cutoff_opt = self.cell_cutoff_piece(row_start..row_end, table_cols);
+        let back_end = cutoff_opt.unwrap_or(row_end);
+        if row_start < back_end {
+            self.tree.walk(row_start, &mut |visit| match visit {
+                Visit::Tree { stats, first, .. } => {
+                    if first >= back_end {
+                        Walk::Stop
+                    } else if !stats.has_pruned_cell {
+                        Walk::Pass
+                    } else {
+                        Walk::Open
+                    }
+                }
+                Visit::Item { item, index, .. } => {
+                    if index >= back_end {
+                        Walk::Stop
+                    } else {
+                        if item.cached_stats.has_pruned_cell {
+                            out.insert(index);
+                        }
+                        Walk::Pass
+                    }
+                }
+            });
+        }
+        if let Some(cp) = cutoff_opt {
+            if let Some(c_rec) = self.piece_item(cp) {
+                let c_base = self.cells_before(cp);
+                let cp_mismatch = c_rec.hosts.iter().enumerate().any(|(si, h)| {
+                    h.slot.is_cell && (c_rec.host_is_live(table, c_base, si) == h.cache.was_pruned)
+                });
+                if cp_mismatch {
+                    out.insert(cp);
+                }
+            }
+            let fwd_start = cp + 1;
+            if fwd_start < row_end {
+                self.tree.walk(fwd_start, &mut |visit| match visit {
+                    Visit::Tree { stats, first, .. } => {
+                        if first >= row_end {
+                            Walk::Stop
+                        } else if !stats.has_live_cell {
+                            Walk::Pass
+                        } else {
+                            Walk::Open
+                        }
+                    }
+                    Visit::Item { item, index, .. } => {
+                        if index >= row_end {
+                            Walk::Stop
+                        } else {
+                            if item.cached_stats.has_live_cell {
+                                out.insert(index);
+                            }
+                            Walk::Pass
+                        }
+                    }
+                });
+            }
+        }
+    }
+
     /// Resolves the exact `[start_piece .. end_piece)` and [`ScopeStats`] of an enclosing
     /// container at `aim_depth` (`0..entry_depth`, where `aim_depth` is the number of outer
     /// containers outside the queried container) around `piece_index` in `O(log B)`.
@@ -3156,54 +4010,66 @@ impl TileTree {
         }
 
         // Also fuse any trailing `#id#` anchor peer at `aim_depth` right after `end_piece`
-        // (including across standalone blank pieces at `aim_depth`)!
+        // (including across standalone blank subtrees at `aim_depth`) in `O(log B)`!
         let mut final_end_piece = end_piece;
         if takes_container_anchor && end_piece < count {
-            let mut probe_p = end_piece;
-            let mut saw_blank_before = self
-                .tree
-                .item(end_piece - 1)
-                .is_some_and(|r| r.skeleton.ended_with_blank);
-            let mut prev_tail_quotes = self
-                .tree
-                .item(end_piece - 1)
-                .and_then(|r| r.skeleton.tail_blank_quotes);
-            while probe_p < count {
-                let Some(cand_rec) = self.tree.item(probe_p) else {
-                    break;
-                };
-                if cand_rec.skeleton.kept_depth != aim_depth {
-                    break;
-                }
-                if cand_rec.skeleton.scope.blocks == 0 && cand_rec.skeleton.balance.opens == 0 {
-                    saw_blank_before = true;
-                    if let Some(tq) = cand_rec.skeleton.tail_blank_quotes {
-                        prev_tail_quotes = Some(tq);
-                    }
-                    probe_p += 1;
-                    continue;
-                }
-                let resolved_first = cand_rec
-                    .skeleton
-                    .scope
-                    .first
-                    .after(saw_blank_before, prev_tail_quotes);
-                if matches!(
-                    resolved_first,
-                    LeftBorder::Anchor {
-                        blank: Some(true),
-                        ..
-                    }
-                ) {
-                    if let Some((anc_byte, _)) = self.piece_at(probe_p) {
-                        if let Some(anc_rel_end) = cand_rec.skeleton.first_anchor_end {
-                            final_end_piece = probe_p + 1;
-                            end_byte = (anc_byte + anc_rel_end).min(doc_len).max(end_byte);
-                            is_anchored = true;
+            let prev_rec = self.tree.item(end_piece - 1);
+            let after_depth = prev_rec.map_or(aim_depth, |r| r.exit_state().container_depth());
+            if after_depth == aim_depth {
+                let mut saw_blank_before = prev_rec.is_some_and(|r| r.skeleton.ended_with_blank);
+                let mut prev_tail_quotes = prev_rec.and_then(|r| r.skeleton.tail_blank_quotes);
+                self.tree.walk(end_piece, &mut |visit| match visit {
+                    Visit::Tree { stats, .. } => {
+                        if stats.balance == Balance::default() && stats.scope.blocks == 0 {
+                            saw_blank_before = true;
+                            if let Some(tq) = stats.last_tail_quotes {
+                                prev_tail_quotes = Some(tq);
+                            }
+                            Walk::Pass
+                        } else {
+                            Walk::Open
                         }
                     }
-                }
-                break;
+                    Visit::Item {
+                        item: cand_rec,
+                        index: probe_p,
+                        ..
+                    } => {
+                        if cand_rec.skeleton.kept_depth != aim_depth {
+                            return Walk::Stop;
+                        }
+                        if cand_rec.skeleton.scope.blocks == 0
+                            && cand_rec.skeleton.balance.opens == 0
+                        {
+                            saw_blank_before = true;
+                            if let Some(tq) = cand_rec.skeleton.tail_blank_quotes {
+                                prev_tail_quotes = Some(tq);
+                            }
+                            return Walk::Pass;
+                        }
+                        let resolved_first = cand_rec
+                            .skeleton
+                            .scope
+                            .first
+                            .after(saw_blank_before, prev_tail_quotes);
+                        if matches!(
+                            resolved_first,
+                            LeftBorder::Anchor {
+                                blank: Some(true),
+                                ..
+                            }
+                        ) {
+                            if let Some((anc_byte, _)) = self.piece_at(probe_p) {
+                                if let Some(anc_rel_end) = cand_rec.skeleton.first_anchor_end {
+                                    final_end_piece = probe_p + 1;
+                                    end_byte = (anc_byte + anc_rel_end).min(doc_len).max(end_byte);
+                                    is_anchored = true;
+                                }
+                            }
+                        }
+                        Walk::Stop
+                    }
+                });
             }
         }
 
@@ -3611,7 +4477,7 @@ impl TileTree {
                     self.tree.walk_back(unit_lo, &mut |visit| match visit {
                         Visit::Tree { stats, first, .. } => {
                             if first >= cont_lo && (scope_depth == 0 || first > cont_lo) {
-                                let cand = Peers::of(stats, ()).then(&core_acc);
+                                let cand = Peers::of(&stats, ()).then(&core_acc);
                                 if cand.scope.blocks == base_blocks {
                                     core_acc = cand;
                                     found_lo = first;
@@ -3694,7 +4560,7 @@ impl TileTree {
                                     && (scope_depth == 0
                                         || (first > cont_lo && first + count < cont_hi))
                                 {
-                                    let cand = lead_acc.then(&Peers::of(stats, ()));
+                                    let cand = lead_acc.then(&Peers::of(&stats, ()));
                                     if cand.scope.blocks == 0 && cand.balance.opens == 0 {
                                         lead_acc = cand;
                                         b_lo = first + count;
@@ -3774,7 +4640,7 @@ impl TileTree {
                             if first + count <= cont_hi
                                 && (scope_depth == 0 || first + count < cont_hi)
                             {
-                                let cand = hi_acc.then(&Peers::of(stats, ()));
+                                let cand = hi_acc.then(&Peers::of(&stats, ()));
                                 if cand.scope.blocks == cur_blocks {
                                     hi_acc = cand;
                                     found_hi = first + count;
@@ -3840,7 +4706,7 @@ impl TileTree {
                                     && (scope_depth == 0
                                         || (first > cont_lo && first + count < cont_hi))
                                 {
-                                    let cand = Peers::of(stats, ()).then(&tail_acc);
+                                    let cand = Peers::of(&stats, ()).then(&tail_acc);
                                     if cand.scope.blocks == 0 && cand.balance.closes == 0 {
                                         tail_acc = cand;
                                         t_lo = first;
@@ -4049,7 +4915,7 @@ impl TileTree {
                     Walk::Open
                 }
             }
-            Visit::Item { item, .. } => {
+            Visit::Item { item, tag, .. } => {
                 let sk = &item.skeleton;
                 let p_start = cur_end.saturating_sub(sk.piece_bytes);
                 cur_end = p_start;
@@ -4059,7 +4925,7 @@ impl TileTree {
                     flush_plain_run(&mut plain_run, prose_holes);
                     return Walk::Stop;
                 }
-                if item.cached_stats.all_plain_prose {
+                if item.is_all_plain_prose(tag) {
                     *open_prose_s = (*open_prose_s).min(p_start);
                     plain_run = Some(match plain_run {
                         Some(prev) => Bounds::new(p_start, prev.end),
@@ -4236,55 +5102,156 @@ impl TileTree {
     }
 
     #[must_use]
-    pub fn has_folded_veil(&self) -> bool {
-        self.tree.stats().is_some_and(|s| s.has_folded_veil)
+    pub fn has_veiled_tag(&self) -> bool {
+        self.tree.stats().is_some_and(|s| s.has_veiled_tag)
     }
 
-    /// Collects every piece index in `span` carrying a [`FoldedVeilSubtree`] in `O((1 + F) log B)`.
-    pub fn collect_folded_veils_in(&self, span: Range<usize>, out: &mut Vec<usize>) {
+    #[must_use]
+    pub fn set_veil_range(&self, span: Range<usize>, spec: VeilSpec) -> Self {
+        if span.start >= span.end {
+            return self.clone();
+        }
+        Self {
+            tree: self
+                .tree
+                .tag_range(span.start, span.end, VeilTag::Set(spec)),
+            wide_ticks: WideTickIndex::default(),
+        }
+    }
+
+    #[must_use]
+    pub fn clear_veil_range(&self, span: Range<usize>) -> Self {
+        if span.start >= span.end {
+            return self.clone();
+        }
+        Self {
+            tree: self.tree.tag_range(span.start, span.end, VeilTag::Clear),
+            wide_ticks: WideTickIndex::default(),
+        }
+    }
+
+    /// Expands `piece_idx` (when lazily veiled) to its maximal contiguous lazy-veiled run
+    /// `(lo..hi, spec)` sharing the same [`VeilSpec`] in `O(log B)`.
+    #[must_use]
+    pub fn veiled_run_at(&self, piece_idx: usize) -> Option<(Range<usize>, VeilSpec)> {
+        let (_, first_tag) = self.piece_with_tag(piece_idx)?;
+        let spec = first_tag.as_spec()?;
+        let mut lo = piece_idx;
+        if piece_idx > 0 {
+            self.tree.walk_back(piece_idx, &mut |visit| match visit {
+                Visit::Tree {
+                    stats,
+                    first,
+                    count,
+                    tag,
+                    ..
+                } => {
+                    if first + count != lo || !stats.has_veiled_tag {
+                        Walk::Stop
+                    } else if tag == VeilTag::Set(spec) {
+                        lo = first;
+                        Walk::Pass
+                    } else {
+                        Walk::Open
+                    }
+                }
+                Visit::Item { index, tag, .. } => {
+                    if index + 1 == lo && tag == VeilTag::Set(spec) {
+                        lo = index;
+                        Walk::Pass
+                    } else {
+                        Walk::Stop
+                    }
+                }
+            });
+        }
+        let mut hi = piece_idx + 1;
+        if hi < self.tree.count() {
+            self.tree.walk(piece_idx + 1, &mut |visit| match visit {
+                Visit::Tree {
+                    stats,
+                    first,
+                    count,
+                    tag,
+                    ..
+                } => {
+                    if first != hi || !stats.has_veiled_tag {
+                        Walk::Stop
+                    } else if tag == VeilTag::Set(spec) {
+                        hi = first + count;
+                        Walk::Pass
+                    } else {
+                        Walk::Open
+                    }
+                }
+                Visit::Item { index, tag, .. } => {
+                    if index == hi && tag == VeilTag::Set(spec) {
+                        hi = index + 1;
+                        Walk::Pass
+                    } else {
+                        Walk::Stop
+                    }
+                }
+            });
+        }
+        Some((lo..hi, spec))
+    }
+
+    #[must_use]
+    pub fn clear_veil_run_at(&self, piece_idx: usize) -> Option<(Self, Range<usize>, VeilSpec)> {
+        let (run_span, spec) = self.veiled_run_at(piece_idx)?;
+        let next = self.clear_veil_range(run_span.clone());
+        Some((next, run_span, spec))
+    }
+
+    /// Collects maximal contiguous lazy-veiled runs `(run_lo..run_hi, spec)` intersecting `span`
+    /// in `O((1 + R) log B)`.
+    pub fn collect_veiled_runs_in(
+        &self,
+        span: Range<usize>,
+        out: &mut Vec<(Range<usize>, VeilSpec)>,
+    ) {
         let lo = span.start.min(self.tree.count());
         let hi = span.end.min(self.tree.count());
-        if lo >= hi {
-            return;
-        }
-        self.tree.walk(lo, &mut |visit| match visit {
-            Visit::Tree { stats, first, .. } => {
-                if first >= hi {
-                    Walk::Stop
-                } else if !stats.has_folded_veil {
-                    Walk::Pass
-                } else {
-                    Walk::Open
-                }
-            }
-            Visit::Item { item, index, .. } => {
-                if index >= hi {
-                    Walk::Stop
-                } else {
-                    if index >= lo && item.folded_veil.is_some() {
-                        out.push(index);
+        let mut cur = lo;
+        while cur < hi {
+            let mut hit: Option<usize> = None;
+            self.tree.walk(cur, &mut |visit| match visit {
+                Visit::Tree { stats, first, .. } => {
+                    if first >= hi {
+                        Walk::Stop
+                    } else if !stats.has_veiled_tag {
+                        Walk::Pass
+                    } else {
+                        Walk::Open
                     }
-                    Walk::Pass
                 }
-            }
-        });
+                Visit::Item { index, tag, .. } => {
+                    if index >= hi {
+                        Walk::Stop
+                    } else if tag.as_spec().is_some() {
+                        hit = Some(index);
+                        Walk::Stop
+                    } else {
+                        Walk::Pass
+                    }
+                }
+            });
+            let Some(hit_idx) = hit else {
+                break;
+            };
+            let Some((run_span, spec)) = self.veiled_run_at(hit_idx) else {
+                cur = hit_idx + 1;
+                continue;
+            };
+            cur = run_span.end;
+            out.push((run_span, spec));
+        }
     }
 
     #[must_use]
     pub fn slice_pieces(&self, span: Range<usize>) -> SumTree<PieceRecord> {
         self.tree.slice_range(span.start, span.end)
-    }
-
-    #[must_use]
-    pub fn splice_subtree(&self, span: Range<usize>, sub: &SumTree<PieceRecord>) -> Self {
-        Self {
-            tree: self
-                .tree
-                .prefix(span.start)
-                .concat(sub)
-                .concat(&self.tree.suffix(span.end)),
-            wide_ticks: WideTickIndex::default(),
-        }
     }
 
     pub fn collect_unfoldable_items(&self, span: Range<usize>, out: &mut Vec<usize>) {
@@ -4304,11 +5271,13 @@ impl TileTree {
                     Walk::Open
                 }
             }
-            Visit::Item { item, index, .. } => {
+            Visit::Item {
+                item, index, tag, ..
+            } => {
                 if index >= hi {
                     Walk::Stop
                 } else {
-                    if index >= lo && !item.cached_stats.all_veil_foldable {
+                    if index >= lo && !item.is_all_veil_foldable(tag) {
                         out.push(index);
                     }
                     Walk::Pass
@@ -4330,37 +5299,23 @@ impl TileTree {
             return;
         }
         let mut run_start: Option<usize> = None;
-        let mut run_bytes = 0usize;
-        let flush_run = |run_s: &mut Option<usize>,
-                         run_b: &mut usize,
-                         end_abs: usize,
-                         out_folds: &mut Vec<Range<usize>>,
-                         out_stamps: &mut Vec<usize>| {
-            if let Some(s_abs) = run_s.take() {
-                if end_abs >= s_abs + 4 && u32::try_from(*run_b).is_ok() {
-                    out_folds.push((s_abs - base)..(end_abs - base));
-                } else {
-                    for p in s_abs..end_abs {
-                        out_stamps.push(p - base);
+        let flush_run =
+            |run_s: &mut Option<usize>, end_abs: usize, out_folds: &mut Vec<Range<usize>>| {
+                if let Some(s_abs) = run_s.take() {
+                    if end_abs > s_abs {
+                        out_folds.push((s_abs - base)..(end_abs - base));
                     }
                 }
-            }
-            *run_b = 0;
-        };
+            };
         self.tree.walk(lo, &mut |visit| match visit {
             Visit::Tree { stats, first, .. } => {
                 let tree_end = first + stats.seam.pieces;
                 if first >= hi {
                     Walk::Stop
-                } else if first >= lo
-                    && tree_end <= hi
-                    && stats.all_veil_foldable
-                    && u32::try_from(run_bytes.saturating_add(stats.seam.bytes)).is_ok()
-                {
+                } else if first >= lo && tree_end <= hi && stats.all_veil_foldable {
                     if run_start.is_none() {
                         run_start = Some(first);
                     }
-                    run_bytes += stats.seam.bytes;
                     Walk::Pass
                 } else if !stats.all_veil_foldable
                     && run_start.is_none()
@@ -4374,26 +5329,24 @@ impl TileTree {
                     Walk::Open
                 }
             }
-            Visit::Item { item, index, .. } => {
+            Visit::Item {
+                item, index, tag, ..
+            } => {
                 if index >= hi {
                     return Walk::Stop;
                 }
-                let p_bytes = item.piece_bytes();
-                if item.cached_stats.all_veil_foldable
-                    && u32::try_from(run_bytes.saturating_add(p_bytes)).is_ok()
-                {
+                if item.is_all_veil_foldable(tag) {
                     if run_start.is_none() {
                         run_start = Some(index);
                     }
-                    run_bytes += p_bytes;
                 } else {
-                    flush_run(&mut run_start, &mut run_bytes, index, folds, stamps);
+                    flush_run(&mut run_start, index, folds);
                     stamps.push(index - base);
                 }
                 Walk::Pass
             }
         });
-        flush_run(&mut run_start, &mut run_bytes, hi, folds, stamps);
+        flush_run(&mut run_start, hi, folds);
     }
 
     #[must_use]
@@ -4415,10 +5368,12 @@ impl TileTree {
                     Walk::Open
                 }
             }
-            Visit::Item { item, index, .. } => {
+            Visit::Item {
+                item, index, tag, ..
+            } => {
                 if index >= span.end {
                     Walk::Stop
-                } else if item.cached_stats.has_aux_states {
+                } else if item.has_aux_states_with_tag(tag) {
                     found = true;
                     Walk::Stop
                 } else {
@@ -4443,11 +5398,13 @@ impl TileTree {
                     Walk::Pass
                 }
             }
-            Visit::Item { item, index, .. } => {
+            Visit::Item {
+                item, index, tag, ..
+            } => {
                 if index >= span.end {
                     Walk::Stop
                 } else {
-                    if item.cached_stats.has_aux_states {
+                    if item.has_aux_states_with_tag(tag) {
                         out.push(index);
                     }
                     Walk::Pass
@@ -4527,17 +5484,19 @@ impl TileTree {
                     Walk::Open
                 }
             }
-            Visit::Item { item, index, .. } => {
+            Visit::Item {
+                item, index, tag, ..
+            } => {
                 if index < lo {
                     return Walk::Stop;
                 }
                 if stop_on_line_end && index < line_tail && item.exit_state().ends_line() {
                     return Walk::Stop;
                 }
-                if piece_has_tail_block_sidecar(table, item) {
+                if tag.as_spec().is_none() && piece_has_tail_block_sidecar(table, item) {
                     out.push(index);
                     Walk::Pass
-                } else if item.cached_stats.all_space_tape {
+                } else if tag.as_spec().is_none() && item.cached_stats.all_space_tape {
                     Walk::Pass
                 } else {
                     Walk::Stop
@@ -4564,18 +5523,11 @@ impl TileTree {
         let left_key = splice_span
             .start
             .checked_sub(1)
-            .and_then(|i| self.tree.item(i).map(|r| r.max_order_key()));
+            .and_then(|i| self.tree.item(i).map(|r| r.order_key));
         let right_key = self.tree.item(splice_span.end).map(|r| r.order_key);
         if let Some(bound) = OrderKey::checked_between(left_key, right_key, needed) {
             return (self.clone(), bound);
         }
-
-        let order_slot_count = |idx: usize| -> usize {
-            self.tree
-                .item(idx)
-                .and_then(|r| r.folded_veil.as_ref())
-                .map_or(1, |fv| fv.subtree.count().max(1))
-        };
 
         let count = self.tree.count();
         let mut lo_idx = splice_span.start;
@@ -4586,13 +5538,11 @@ impl TileTree {
             hi_idx = (hi_idx + step).min(count);
             let kept_left = lo_idx..splice_span.start;
             let kept_right = splice_span.end..hi_idx;
-            let left_slots: usize = kept_left.clone().map(order_slot_count).sum();
-            let right_slots: usize = kept_right.clone().map(order_slot_count).sum();
-            let total_items = left_slots + needed + right_slots;
+            let total_items = kept_left.len() + needed + kept_right.len();
             let bound_lo = lo_idx
                 .checked_sub(1)
                 .and_then(|i| self.tree.item(i))
-                .map_or(0u128, |r| r.max_order_key().to_u128());
+                .map_or(0u128, |r| r.order_key.to_u128());
             let bound_hi = self
                 .tree
                 .item(hi_idx)
@@ -4605,8 +5555,24 @@ impl TileTree {
                     .expect("128-bit tag universe fits document pieces");
                 let mut cursor = 0usize;
                 let mut rebuilt_left = Vec::with_capacity(kept_left.len());
-                for idx in kept_left {
-                    let rec = self.tree.item(idx).expect("left piece");
+                let mut veil_restore: Vec<(Range<usize>, VeilSpec)> = Vec::new();
+                for (off, (rec, v_tag)) in self
+                    .records_with_tag(kept_left.start)
+                    .take(kept_left.len())
+                    .enumerate()
+                {
+                    let abs_i = kept_left.start + off;
+                    if let Some(spec) = v_tag.as_spec() {
+                        if let Some((last_r, last_s)) = veil_restore.last_mut() {
+                            if last_r.end == abs_i && *last_s == spec {
+                                last_r.end = abs_i + 1;
+                            } else {
+                                veil_restore.push((abs_i..abs_i + 1, spec));
+                            }
+                        } else {
+                            veil_restore.push((abs_i..abs_i + 1, spec));
+                        }
+                    }
                     rebuilt_left.push(rebind_piece_orders(
                         rec,
                         &all_orders,
@@ -4617,8 +5583,23 @@ impl TileTree {
                 let bound: Vec<OrderKey> = all_orders[cursor..cursor + needed].to_vec();
                 cursor += needed;
                 let mut rebuilt_right = Vec::with_capacity(kept_right.len());
-                for idx in kept_right {
-                    let rec = self.tree.item(idx).expect("right piece");
+                for (off, (rec, v_tag)) in self
+                    .records_with_tag(kept_right.start)
+                    .take(kept_right.len())
+                    .enumerate()
+                {
+                    let abs_i = kept_right.start + off;
+                    if let Some(spec) = v_tag.as_spec() {
+                        if let Some((last_r, last_s)) = veil_restore.last_mut() {
+                            if last_r.end == abs_i && *last_s == spec {
+                                last_r.end = abs_i + 1;
+                            } else {
+                                veil_restore.push((abs_i..abs_i + 1, spec));
+                            }
+                        } else {
+                            veil_restore.push((abs_i..abs_i + 1, spec));
+                        }
+                    }
                     rebuilt_right.push(rebind_piece_orders(
                         rec,
                         &all_orders,
@@ -4628,8 +5609,11 @@ impl TileTree {
                 }
 
                 let tree_after_right = self.splice(splice_span.end..hi_idx, &rebuilt_right);
-                let tree_after_both =
+                let mut tree_after_both =
                     tree_after_right.splice(lo_idx..splice_span.start, &rebuilt_left);
+                for (r_span, spec) in veil_restore {
+                    tree_after_both = tree_after_both.set_veil_range(r_span, spec);
+                }
                 return (tree_after_both, bound);
             }
             step = step.saturating_mul(2);
@@ -4643,28 +5627,6 @@ fn rebind_piece_orders(
     cursor: &mut usize,
     relations: &mut RelationIndex,
 ) -> Arc<PieceRecord> {
-    if let Some(ref fv) = rec.folded_veil {
-        let sub_len = fv.subtree.count();
-        if sub_len > 0 {
-            let first_ord = all_orders[*cursor];
-            let mut rebound_sub = Vec::with_capacity(sub_len);
-            for sub_off in 0..sub_len {
-                let ord = all_orders[*cursor];
-                *cursor += 1;
-                let item = fv.subtree.item(sub_off).expect("folded sub item");
-                rebind_piece_order_in_index(item, ord, relations);
-                rebound_sub.push(Arc::new(item.with_order_key(ord)));
-            }
-            rebind_piece_order_in_index(rec, first_ord, relations);
-            return Arc::new(
-                rec.with_order_key(first_ord)
-                    .with_folded_veil(FoldedVeilSubtree {
-                        defs_epoch: fv.defs_epoch,
-                        subtree: SumTree::from_items(&rebound_sub),
-                    }),
-            );
-        }
-    }
     let new_ord = all_orders[*cursor];
     *cursor += 1;
     rebind_piece_order_in_index(rec, new_ord, relations);
@@ -4962,20 +5924,14 @@ fn last_piece_open_offset_at_depth(
     let mut saw_blank = false;
     let mut own_quotes = 0u16;
     for &(c_st, _) in entry.containers.iter().take(scope_depth) {
-        let is_callout = table
+        let is_quote = table
             .spec_of(c_st.rule)
             .and_then(|s| s.block)
-            .and_then(|b| b.shell_of)
-            .is_some();
-        let wraps = table
-            .spec_of(c_st.rule)
-            .and_then(|s| s.block)
-            .is_some_and(|b| b.wrap_shell.is_some());
-        let is_fenced = table
-            .spec_of(c_st.rule)
-            .and_then(|s| s.block)
-            .is_some_and(|b| matches!((b.peer_kind)(c_st), BlockPeerKind::FencedBox { .. }));
-        if is_callout && !wraps && !is_fenced {
+            .is_some_and(|b| {
+                b.retains_tail_blanks
+                    && !matches!((b.peer_kind)(c_st), BlockPeerKind::FencedBox { .. })
+            });
+        if is_quote {
             own_quotes += 1;
         }
     }
@@ -5329,8 +6285,27 @@ fn untrimmed_content_rel_end_opt(
                 blank_depth += 1;
                 fresh_cont_depth = None;
             } else if spec_opt.is_some_and(|s| s.phase == Phase::Container) {
+                let d = cont_stack.len();
                 cont_stack.push(r);
-                fresh_cont_depth = Some(cont_stack.len() - 1);
+                fresh_cont_depth = Some(d);
+                if blank_depth == 0 && d >= min_cont_depth {
+                    if let Some(&st) = aux.states.get(rec.link as usize) {
+                        if st.aux != NONE_LINK
+                            && spec_opt.and_then(|s| s.block).is_some_and(|b| {
+                                matches!((b.peer_kind)(st), BlockPeerKind::ListItem { .. })
+                            })
+                        {
+                            if let Some(rel_vt) = aux
+                                .texts
+                                .get(st.aux as usize)
+                                .and_then(|t| t.parse::<usize>().ok())
+                            {
+                                let vt_end = (rec.rel_start as usize) + rel_vt;
+                                max_end = Some(max_end.map_or(vt_end, |m| m.max(vt_end)));
+                            }
+                        }
+                    }
+                }
             } else {
                 fresh_cont_depth = None;
             }
@@ -5362,7 +6337,9 @@ fn untrimmed_content_rel_end_opt(
                 (rec.tag == RecTag::CONTENT && rec.flag != 2)
                     || rec.tag == RecTag::LITERAL
                     || rec.tag.as_delimiter().is_some()
-                    || (rec.tag == RecTag::SPACE && rec.flag == 0 && rec.rule_or_depth != 0)
+                    || (rec.tag == RecTag::SPACE
+                        && (rec.flag == 0 || rec.flag == 2)
+                        && rec.rule_or_depth != 0)
             };
             if include {
                 let re = rec.rel_end as usize;
@@ -5553,20 +6530,14 @@ pub fn compute_scope_and_balance(
 
     let mut own_quotes = 0u16;
     for &(c_st, _) in entry.containers.iter().take(least_d) {
-        let is_callout = table
+        let is_quote = table
             .spec_of(c_st.rule)
             .and_then(|s| s.block)
-            .and_then(|b| b.shell_of)
-            .is_some();
-        let wraps = table
-            .spec_of(c_st.rule)
-            .and_then(|s| s.block)
-            .is_some_and(|b| b.wrap_shell.is_some());
-        let is_fenced = table
-            .spec_of(c_st.rule)
-            .and_then(|s| s.block)
-            .is_some_and(|b| matches!((b.peer_kind)(c_st), BlockPeerKind::FencedBox { .. }));
-        if is_callout && !wraps && !is_fenced {
+            .is_some_and(|b| {
+                b.retains_tail_blanks
+                    && !matches!((b.peer_kind)(c_st), BlockPeerKind::FencedBox { .. })
+            });
+        if is_quote {
             own_quotes += 1;
         }
     }
@@ -5970,8 +6941,7 @@ pub fn compute_scope_and_balance(
                     .spec_of(ex_rule)
                     .and_then(|s| s.block)
                     .is_some_and(|b| {
-                        b.shell_of.is_some()
-                            && b.wrap_shell.is_none()
+                        b.retains_tail_blanks
                             && !matches!(
                                 (b.peer_kind)(ElemState {
                                     rule: ex_rule,
@@ -6241,10 +7211,11 @@ impl SpanOps for TileAhead<'_> {
     }
 
     fn scan_colon_email(&self, after_colon: usize, limit: usize) -> (bool, usize) {
+        let line_lim = self.store.next_line_end(after_colon).min(limit);
         let mut hl = HoleList::new();
         if let Some(win_holes) = self
             .ctx()
-            .holes_in_window(Bounds::new(after_colon.saturating_sub(64), limit))
+            .holes_in_window(Bounds::new(after_colon, line_lim))
         {
             hl = win_holes;
         }
@@ -6252,7 +7223,7 @@ impl SpanOps for TileAhead<'_> {
             self.store,
             hl.as_slice(),
             after_colon,
-            limit,
+            line_lim,
         )
     }
 
@@ -6298,7 +7269,11 @@ impl SpanOps for TileAhead<'_> {
         self.ctx().step_kept_delim_subtree(at, host_end, state)
     }
 
-    fn find_attr_close(&self, from: usize, host_end: usize) -> Option<Result<(usize, bool), Miss>> {
+    fn find_attr_close(
+        &self,
+        from: usize,
+        host_end: usize,
+    ) -> Option<Result<(usize, bool, bool), Miss>> {
         self.ctx().find_attr_close(from, host_end)
     }
 
@@ -6322,7 +7297,7 @@ pub struct PriorTreeSplice<'a> {
     pub prior_tree: &'a TileTree,
     pub old_splices: &'a [Range<usize>],
     pub new_splices: &'a [Range<usize>],
-    pub unfolded_spans: &'a [Range<usize>],
+    pub cleared_spans: &'a [Range<usize>],
     pub updated_set: &'a std::collections::BTreeSet<usize>,
 }
 
@@ -6477,7 +7452,8 @@ pub(crate) fn cache_is_plain_content(h: &PieceHostSlot, piece_bytes: usize) -> b
         && ds.top_delim_count == 0
 }
 
-/// `O(log B)` [`HostPieceAccess`] adapter over a contiguous host chain `host_pieces` in [`TileTree`].
+/// `O(log B)` [`HostPieceAccess`] adapter over a contiguous host chain `host_pieces` in [`TileTree`]
+/// (or a single intra-piece host slot when `slot_ord` is `Some(ord)`).
 pub struct TreeHostAccess<'a> {
     pub store: &'a TextStore,
     pub table: &'a PhaseTable,
@@ -6485,6 +7461,7 @@ pub struct TreeHostAccess<'a> {
     pub relations: &'a RelationIndex,
     pub host_pieces: Range<usize>,
     pub host_end: usize,
+    pub slot_ord: Option<usize>,
     pub stale: &'a [Range<usize>],
     pub prior_splice: Option<PriorTreeSplice<'a>>,
 }
@@ -6502,9 +7479,14 @@ impl<'a> TreeHostAccess<'a> {
     }
 
     fn map_prior_chain_piece(&self, rel_idx: usize) -> Option<(&TileTree, usize, usize)> {
+        if self.slot_ord.is_some() {
+            return None;
+        }
         let ps = self.prior_splice.as_ref()?;
         let abs_idx = self.host_pieces.start + rel_idx;
-        if ps.updated_set.contains(&abs_idx) {
+        if ps.updated_set.contains(&abs_idx)
+            || ps.cleared_spans.iter().any(|r| r.contains(&abs_idx))
+        {
             return None;
         }
         let mut prev_old_end = 0usize;
@@ -6533,7 +7515,7 @@ impl<'a> TreeHostAccess<'a> {
     }
 
     fn prior_prefix_matches(&self, rel_idx: usize) -> Option<usize> {
-        if rel_idx == 0 {
+        if rel_idx == 0 || self.slot_ord.is_some() {
             return None;
         }
         let ps = self.prior_splice.as_ref()?;
@@ -6552,7 +7534,7 @@ impl<'a> TreeHostAccess<'a> {
             return None;
         }
         if ps
-            .unfolded_spans
+            .cleared_spans
             .iter()
             .any(|r| r.start < abs_idx && r.end > self.host_pieces.start)
         {
@@ -6597,6 +7579,9 @@ impl HostPieceAccess for TreeHostAccess<'_> {
     }
 
     fn collect_prior_cross_delim_openers(&self, rel_idx: usize, out: &mut Vec<OwnerId>) {
+        if self.slot_ord.is_some() {
+            return;
+        }
         let Some(ref ps) = self.prior_splice else {
             return;
         };
@@ -6619,7 +7604,9 @@ impl HostPieceAccess for TreeHostAccess<'_> {
                         for old_h in &old_rec.hosts {
                             if old_h.host_id == cur_h.host_id {
                                 for &(_, _, oo, _) in &old_h.cache.cross_delim_closes {
-                                    out.push(oo);
+                                    if out.last() != Some(&oo) {
+                                        out.push(oo);
+                                    }
                                 }
                             }
                         }
@@ -6633,9 +7620,17 @@ impl HostPieceAccess for TreeHostAccess<'_> {
     fn piece_at(&self, rel_idx: usize) -> HostPieceRef {
         const SPACE_TAB_MASK: ByteMask = ByteMask::of(b" \t");
         let abs_idx = self.host_pieces.start + rel_idx;
-        let (p_start, rec) = self.tree.piece_at(abs_idx).expect("valid host piece");
+        let (p_start, rec, v_tag) = self
+            .tree
+            .piece_at_with_tag(abs_idx)
+            .expect("valid host piece");
         let p_bytes = rec.piece_bytes();
-        let slot_opt = if rel_idx == 0 {
+        let slot_opt = if let Some(ord) = self.slot_ord {
+            rec.hosts
+                .get(ord)
+                .map(|h| (&h.slot, None))
+                .or_else(|| rec.skeleton.host_slots.get(ord).map(|s| (s, None)))
+        } else if rel_idx == 0 {
             rec.hosts
                 .last()
                 .map(|h| (&h.slot, (!h.cache.was_pruned).then(|| Arc::clone(&h.cache))))
@@ -6647,20 +7642,23 @@ impl HostPieceAccess for TreeHostAccess<'_> {
                 .or_else(|| rec.skeleton.host_slots.first().map(|s| (s, None)))
         };
 
-        let (mut rel_bounds, rel_holes, trim_outer_ws, raw_prior) = match slot_opt {
-            Some((slot, cache_opt)) => (
-                slot.rel_bounds,
-                slot.rel_holes.to_vec(),
-                slot.trim_outer_ws,
-                cache_opt,
-            ),
-            None => (
-                Bounds::new(0, p_bytes),
-                rec.skeleton.rel_holes.to_vec(),
-                true,
-                None,
-            ),
-        };
+        let (mut rel_bounds, rel_holes, trim_outer_ws, slot_linked_prev, mut raw_prior) =
+            match slot_opt {
+                Some((slot, cache_opt)) => (
+                    slot.rel_bounds,
+                    slot.rel_holes.to_vec(),
+                    slot.trim_outer_ws,
+                    slot.linked_prev,
+                    cache_opt,
+                ),
+                None => (
+                    Bounds::new(0, p_bytes),
+                    rec.skeleton.rel_holes.to_vec(),
+                    true,
+                    true,
+                    None,
+                ),
+            };
         if rel_idx + 1 == self.host_pieces.len() {
             let max_rel_end = self
                 .host_end
@@ -6669,6 +7667,19 @@ impl HostPieceAccess for TreeHostAccess<'_> {
             rel_bounds.end = max_rel_end;
         }
         let expected_len = rel_bounds.end.saturating_sub(rel_bounds.start);
+        let has_veiled_tag = self.slot_ord.is_none() && v_tag.as_spec().is_some();
+        if self.slot_ord.is_none() {
+            if let Some(spec) = v_tag.as_spec() {
+                raw_prior = Some(Arc::new(build_veiled_mid_piece_cache(
+                    expected_len,
+                    rec.skeleton.raw_seam.email,
+                    spec.veiled_owner,
+                    spec.source_owner,
+                    (spec.tag, spec.flag, spec.rule_or_depth),
+                    spec.mid_rule,
+                )));
+            }
+        }
         let prior =
             raw_prior.filter(|c| c.delim_transfer.is_non_vacant && c.lex.piece_len == expected_len);
 
@@ -6699,46 +7710,62 @@ impl HostPieceAccess for TreeHostAccess<'_> {
             )
         };
         let has_non_space = !rec.seam.byte_mask.is_subset_of(SPACE_TAB_MASK);
-        let safe_tail_ws = abs_bounds.start < abs_bounds.end
+        let mut eff_mask = rec.seam.byte_mask;
+        if self.slot_ord.is_none()
+            && !has_veiled_tag
+            && rel_idx + 1 < self.host_pieces.len()
+            && eff_mask
+                .first_shared(&self.table.filtered_starter_mask())
+                .is_some()
+        {
+            let look_lo = self.host_pieces.start + rel_idx + 1;
+            let look_hi = self.host_pieces.end;
+            let mut look_chars = 0usize;
+            self.tree.tree.walk(look_lo, &mut |visit| match visit {
+                Visit::Tree { .. } => Walk::Open,
+                Visit::Item { item, index, .. } => {
+                    if index >= look_hi || look_chars >= 8 {
+                        Walk::Stop
+                    } else {
+                        eff_mask = eff_mask.union(item.seam.byte_mask);
+                        look_chars += item.piece_bytes();
+                        if look_chars >= 8 {
+                            Walk::Stop
+                        } else {
+                            Walk::Pass
+                        }
+                    }
+                }
+            });
+        }
+        let is_pure_plain = self.slot_ord.is_none()
+            && is_full_piece
+            && trim_outer_ws
+            && abs_bounds.start < abs_bounds.end
+            && clipped_holes.is_empty()
+            && has_non_space
+            && !self.table.piece_has_inline_stops(eff_mask)
             && (!matches!(self.store.byte_at(abs_bounds.end - 1), Some(b' ' | b'\t'))
                 || (abs_bounds.end < self.host_end
                     && !matches!(
                         self.store.byte_at(abs_bounds.end),
                         Some(b' ' | b'\t' | b'\r' | b'\n')
                     )));
-        let mut eff_mask = rec.seam.byte_mask;
-        if rel_idx + 1 < self.host_pieces.len()
-            && eff_mask
-                .first_shared(&self.table.filtered_starter_mask())
-                .is_some()
-        {
-            let mut look_idx = rel_idx + 1;
-            let mut look_chars = 0usize;
-            while look_idx < self.host_pieces.len() && look_chars < 8 {
-                if let Some(nr) = self.tree.piece_item(self.host_pieces.start + look_idx) {
-                    eff_mask = eff_mask.union(nr.seam.byte_mask);
-                    look_chars += nr.piece_bytes();
-                }
-                look_idx += 1;
-            }
-        }
-        let is_pure_plain = is_full_piece
-            && trim_outer_ws
-            && abs_bounds.start < abs_bounds.end
-            && clipped_holes.is_empty()
-            && has_non_space
-            && !self.table.piece_has_inline_stops(eff_mask)
-            && safe_tail_ws;
+        let at_line_start = if self.slot_ord.is_some() {
+            !slot_linked_prev || rec.entry_state().ends_line()
+        } else {
+            rec.entry_state().ends_line()
+        };
 
         HostPieceRef {
             owner: rec.owner_id,
             bounds: abs_bounds,
             piece_mask: eff_mask,
-            at_line_start: rec.entry_state().ends_line(),
+            at_line_start,
             trim_outer_ws,
             is_pure_plain,
             has_word_space,
-            has_folded_veil: rec.folded_veil.is_some(),
+            has_veiled_tag,
             raw_email,
             rel_holes: clipped_holes,
             prior,
@@ -6746,6 +7773,9 @@ impl HostPieceAccess for TreeHostAccess<'_> {
     }
 
     fn piece_index_of_offset(&self, offset: usize) -> usize {
+        if self.host_pieces.len() <= 1 {
+            return 0;
+        }
         let Some((abs_idx, _, _)) = self.tree.piece_at_byte(offset) else {
             return self.host_pieces.len().saturating_sub(1);
         };
@@ -6768,12 +7798,14 @@ impl HostPieceAccess for TreeHostAccess<'_> {
     }
 
     fn seam_word_has_at(&self, rel_idx: usize) -> bool {
-        self.ctx()
-            .seam_word_has_at(self.host_pieces.start + rel_idx)
+        rel_idx + 1 < self.host_pieces.len()
+            && self
+                .ctx()
+                .seam_word_has_at(self.host_pieces.start + rel_idx)
     }
 
     fn is_initial_open(&self) -> bool {
-        self.prior_splice.is_none()
+        self.slot_ord.is_none() && self.prior_splice.is_none()
     }
 
     fn all_veiled_in(&self, span: Range<usize>) -> bool {
@@ -6799,10 +7831,12 @@ impl HostPieceAccess for TreeHostAccess<'_> {
                     Walk::Open
                 }
             }
-            Visit::Item { item, index, .. } => {
+            Visit::Item {
+                item, index, tag, ..
+            } => {
                 if index >= hi {
                     Walk::Stop
-                } else if item.cached_stats.all_veiled_mid {
+                } else if item.is_all_veiled_mid(tag) {
                     Walk::Pass
                 } else {
                     all_v = false;
@@ -6819,6 +7853,10 @@ impl HostPieceAccess for TreeHostAccess<'_> {
         folds: &mut Vec<Range<usize>>,
         stamps: &mut Vec<usize>,
     ) {
+        if self.slot_ord.is_some() {
+            stamps.extend(span);
+            return;
+        }
         let lo = (self.host_pieces.start + span.start).min(self.host_pieces.end);
         let hi = (self.host_pieces.start + span.end).min(self.host_pieces.end);
         self.tree
@@ -6844,7 +7882,8 @@ impl HostPieceAccess for TreeHostAccess<'_> {
                 let tree_end = first + stats.seam.pieces;
                 if first >= hi {
                     Walk::Stop
-                } else if first >= lo
+                } else if self.slot_ord.is_none()
+                    && first >= lo
                     && tree_end <= hi
                     && first > self.host_pieces.start
                     && tree_end < self.host_pieces.end
@@ -6868,7 +7907,12 @@ impl HostPieceAccess for TreeHostAccess<'_> {
                     let p_len = item.piece_bytes();
                     if index >= lo {
                         let rel_idx = index - self.host_pieces.start;
-                        let slot_opt = if rel_idx == 0 {
+                        let slot_opt = if let Some(ord) = self.slot_ord {
+                            item.hosts
+                                .get(ord)
+                                .map(|h| &h.slot)
+                                .or_else(|| item.skeleton.host_slots.get(ord))
+                        } else if rel_idx == 0 {
                             item.hosts
                                 .last()
                                 .map(|h| &h.slot)
@@ -6891,7 +7935,7 @@ impl HostPieceAccess for TreeHostAccess<'_> {
                         }
                         let abs_s = cur_pos + rel_b.start;
                         let abs_e = cur_pos + rel_b.end;
-                        if *prev_end < abs_s {
+                        if self.slot_ord.is_none() && *prev_end < abs_s {
                             out.push_merged(Bounds::new(*prev_end, abs_s));
                         }
                         for rh in raw_holes {
@@ -6911,8 +7955,15 @@ impl HostPieceAccess for TreeHostAccess<'_> {
     }
 
     fn collect_token_pieces(&self, span: Range<usize>, mask: ByteMask, out: &mut Vec<usize>) {
-        let lo = (self.host_pieces.start + span.start).min(self.host_pieces.end);
-        let hi = (self.host_pieces.start + span.end).min(self.host_pieces.end);
+        if self.slot_ord.is_some() {
+            if !span.is_empty() {
+                out.push(0);
+            }
+            return;
+        }
+        let base = self.host_pieces.start;
+        let lo = (base + span.start).min(self.host_pieces.end);
+        let hi = (base + span.end).min(self.host_pieces.end);
         if lo >= hi {
             return;
         }
@@ -6920,22 +7971,23 @@ impl HostPieceAccess for TreeHostAccess<'_> {
             Visit::Tree { stats, first, .. } => {
                 if first >= hi {
                     Walk::Stop
-                } else if stats.seam.byte_mask.first_shared(&mask).is_some()
-                    || stats.seam.has_veiled_lead
+                } else if stats.all_veiled_mid || stats.seam.byte_mask.first_shared(&mask).is_none()
                 {
-                    Walk::Open
-                } else {
                     Walk::Pass
+                } else {
+                    Walk::Open
                 }
             }
-            Visit::Item { item, index, .. } => {
+            Visit::Item {
+                item, index, tag, ..
+            } => {
                 if index >= hi {
                     Walk::Stop
                 } else {
-                    if item.seam.byte_mask.first_shared(&mask).is_some()
-                        || item.seam.has_veiled_lead
+                    if !item.is_all_veiled_mid(tag)
+                        && item.seam.byte_mask.first_shared(&mask).is_some()
                     {
-                        out.push(index - self.host_pieces.start);
+                        out.push(index - base);
                     }
                     Walk::Pass
                 }
@@ -6944,45 +7996,80 @@ impl HostPieceAccess for TreeHostAccess<'_> {
     }
 
     fn collect_veiled_pieces(&self, span: Range<usize>, out: &mut Vec<usize>) {
+        if self.slot_ord.is_some() {
+            return;
+        }
+        let base = self.host_pieces.start;
+        let lo = (base + span.start).min(self.host_pieces.end);
+        let hi = (base + span.end).min(self.host_pieces.end);
+        if lo >= hi {
+            return;
+        }
+        let mut active_spec: Option<VeilSpec> = None;
+        self.tree.tree.walk(lo, &mut |visit| match visit {
+            Visit::Tree {
+                stats,
+                first,
+                count,
+                tag,
+                ..
+            } => {
+                if first >= hi {
+                    Walk::Stop
+                } else if !stats.seam.has_veiled_lead {
+                    active_spec = None;
+                    Walk::Pass
+                } else if first >= lo && first + count <= hi && stats.all_veiled_tag {
+                    if let Some(sp) = tag.as_spec() {
+                        if active_spec != Some(sp) {
+                            out.push(first - base);
+                            active_spec = Some(sp);
+                        }
+                        Walk::Pass
+                    } else {
+                        Walk::Open
+                    }
+                } else {
+                    Walk::Open
+                }
+            }
+            Visit::Item {
+                item, index, tag, ..
+            } => {
+                if index >= hi {
+                    Walk::Stop
+                } else {
+                    if let Some(sp) = tag.as_spec() {
+                        if active_spec != Some(sp) {
+                            out.push(index - base);
+                            active_spec = Some(sp);
+                        }
+                    } else {
+                        active_spec = None;
+                        if item.seam.has_veiled_lead {
+                            out.push(index - base);
+                        }
+                    }
+                    Walk::Pass
+                }
+            }
+        });
+    }
+
+    fn collect_exhausted_pieces(&self, span: Range<usize>, out: &mut Vec<usize>) {
+        if self.slot_ord.is_some() {
+            return;
+        }
         let lo = (self.host_pieces.start + span.start).min(self.host_pieces.end);
         let hi = (self.host_pieces.start + span.end).min(self.host_pieces.end);
         if lo >= hi {
             return;
         }
         let prev_len = out.len();
-        self.ctx().collect_veiled_pieces(lo..hi, out);
+        self.ctx().collect_exhausted_inline_pieces(lo..hi, out);
         for item in &mut out[prev_len..] {
             *item -= self.host_pieces.start;
         }
-    }
-
-    fn collect_exhausted_pieces(&self, span: Range<usize>, out: &mut Vec<usize>) {
-        let lo = (self.host_pieces.start + span.start).min(self.host_pieces.end);
-        let hi = (self.host_pieces.start + span.end).min(self.host_pieces.end);
-        if lo >= hi {
-            return;
-        }
-        self.tree.tree.walk(lo, &mut |visit| match visit {
-            Visit::Tree { stats, first, .. } => {
-                if first >= hi {
-                    Walk::Stop
-                } else if stats.seam.has_exhausted_inline {
-                    Walk::Open
-                } else {
-                    Walk::Pass
-                }
-            }
-            Visit::Item { item, index, .. } => {
-                if index >= hi {
-                    Walk::Stop
-                } else {
-                    if item.seam.has_exhausted_inline {
-                        out.push(index - self.host_pieces.start);
-                    }
-                    Walk::Pass
-                }
-            }
-        });
     }
 
     fn load_prior_bra_state(&self, _host: Bounds, rel_idx: usize) -> BraState {
@@ -6992,6 +8079,9 @@ impl HostPieceAccess for TreeHostAccess<'_> {
     }
 
     fn collect_cross_bra_open_pieces(&self, end_rel: usize, out: &mut Vec<usize>) {
+        if self.slot_ord.is_some() {
+            return;
+        }
         let clamped = end_rel.min(self.host_pieces.len());
         if clamped == 0 {
             return;
@@ -7008,11 +8098,13 @@ impl HostPieceAccess for TreeHostAccess<'_> {
                     Walk::Pass
                 }
             }
-            Visit::Item { item, index, .. } => {
+            Visit::Item {
+                item, index, tag, ..
+            } => {
                 if index >= hi {
                     Walk::Stop
                 } else {
-                    if item.cached_stats.has_cross_bra_opens {
+                    if item.has_cross_bra_opens_with_tag(tag) {
                         out.push(index - lo);
                     }
                     Walk::Pass
@@ -7022,13 +8114,16 @@ impl HostPieceAccess for TreeHostAccess<'_> {
     }
 
     fn prior_entry_bra_state(&self, _host: Bounds, rel_idx: usize) -> Option<BraState> {
+        if self.slot_ord.is_some() {
+            return None;
+        }
         if let Some((pt, old_chain_start, old_idx)) = self.map_prior_chain_piece(rel_idx) {
             return Some(pt.compose_bra_in_chain(old_chain_start, old_idx));
         }
         let ps = self.prior_splice.as_ref()?;
         let abs_idx = self.host_pieces.start + rel_idx;
         if ps.updated_set.contains(&abs_idx)
-            || !ps.unfolded_spans.iter().any(|r| r.contains(&abs_idx))
+            || !ps.cleared_spans.iter().any(|r| r.contains(&abs_idx))
         {
             return None;
         }
@@ -7050,17 +8145,20 @@ impl HostPieceAccess for TreeHostAccess<'_> {
                     return Some(prev_st.clone());
                 }
                 if old_idx == prev_old_idx + 1 && prev_old_idx > old_chain_start {
-                    if let Some(prev_item) = pt.piece_item(prev_old_idx) {
+                    if let Some((prev_item, prev_tag)) = pt.piece_with_tag(prev_old_idx) {
                         let mut next_st = prev_st.clone();
                         next_st.entries = prev_item
-                            .seam
-                            .bra
+                            .piece_bra(prev_tag)
                             .compose_on(&next_st.entries)
                             .unwrap_or_default();
-                        next_st.lex_mode = prev_item
-                            .hosts
-                            .first()
-                            .map_or(0, |h| h.cache.lex.exit_bras.lex_mode);
+                        next_st.lex_mode = if prev_tag.as_spec().is_some() {
+                            0
+                        } else {
+                            prev_item
+                                .hosts
+                                .first()
+                                .map_or(0, |h| h.cache.lex.exit_bras.lex_mode)
+                        };
                         *cur = Some((old_idx, next_st.clone()));
                         return Some(next_st);
                     }
@@ -7086,6 +8184,9 @@ impl HostPieceAccess for TreeHostAccess<'_> {
     }
 
     fn compose_bra_range(&self, mut span: Range<usize>, state: &mut BraState) {
+        if self.slot_ord.is_some() {
+            return;
+        }
         span.end = span.end.min(self.host_pieces.len());
         if span.start >= span.end {
             return;
@@ -7094,8 +8195,12 @@ impl HostPieceAccess for TreeHostAccess<'_> {
             let one_cached = self.piece_at(0).prior.is_some()
                 && self
                     .tree
-                    .piece_item(self.host_pieces.start)
-                    .is_some_and(|rec0| rec0.hosts.len() == 1 && rec0.hosts[0].slot.linked_next);
+                    .piece_with_tag(self.host_pieces.start)
+                    .is_some_and(|(rec0, first_tag)| {
+                        first_tag.as_spec().is_none()
+                            && rec0.hosts.len() == 1
+                            && rec0.hosts[0].slot.linked_next
+                    });
             if !one_cached {
                 if let Some(p0) = self.piece_at(0).prior {
                     state.entries = p0
@@ -7127,6 +8232,9 @@ impl HostPieceAccess for TreeHostAccess<'_> {
         state: &mut BraState,
         common_bras: &mut u32,
     ) -> Option<usize> {
+        if self.slot_ord.is_some() {
+            return None;
+        }
         let mut clamped_hi = limit_rel.min(self.host_pieces.len());
         if clamped_hi > from_rel
             && clamped_hi == self.host_pieces.len()
@@ -7151,13 +8259,16 @@ impl HostPieceAccess for TreeHostAccess<'_> {
     }
 
     fn prior_entry_delim_state(&self, _host: Bounds, rel_idx: usize) -> Option<DelimState> {
+        if self.slot_ord.is_some() {
+            return None;
+        }
         if let Some((pt, old_chain_start, old_idx)) = self.map_prior_chain_piece(rel_idx) {
             return Some(pt.compose_delim_in_chain(old_chain_start, old_idx));
         }
         let ps = self.prior_splice.as_ref()?;
         let abs_idx = self.host_pieces.start + rel_idx;
         if ps.updated_set.contains(&abs_idx)
-            || !ps.unfolded_spans.iter().any(|r| r.contains(&abs_idx))
+            || !ps.cleared_spans.iter().any(|r| r.contains(&abs_idx))
         {
             return None;
         }
@@ -7179,8 +8290,8 @@ impl HostPieceAccess for TreeHostAccess<'_> {
                     return Some(prev_st.clone());
                 }
                 if old_idx == prev_old_idx + 1 && prev_old_idx > old_chain_start {
-                    if let Some(prev_item) = pt.piece_item(prev_old_idx) {
-                        let is_mid_veiled = prev_item.cached_stats.all_veiled_mid
+                    if let Some((prev_item, prev_tag)) = pt.piece_with_tag(prev_old_idx) {
+                        let is_mid_veiled = prev_item.is_all_veiled_mid(prev_tag)
                             || prev_item.hosts.iter().any(|h| {
                                 let lx = &h.cache.lex;
                                 lx.is_veiled_middle
@@ -7188,14 +8299,13 @@ impl HostPieceAccess for TreeHostAccess<'_> {
                                         && lx.tail_veiled_events.is_empty()
                                         && lx.veiled_to_rel >= lx.piece_len)
                             });
-                        if !prev_item.seam.delim.mutates_floor_meta
-                            && !prev_item.seam.has_veiled_tail
+                        if !prev_item.piece_delim(prev_tag).mutates_floor_meta
+                            && !prev_item.piece_has_veiled_tail(prev_tag)
                             && !is_mid_veiled
                         {
                             let mut next_st = prev_st.clone();
                             next_st.entries = prev_item
-                                .seam
-                                .delim
+                                .piece_delim(prev_tag)
                                 .compose_on(&next_st.entries)
                                 .unwrap_or_default();
                             *cur = Some((old_idx, next_st.clone()));
@@ -7217,12 +8327,14 @@ impl HostPieceAccess for TreeHostAccess<'_> {
                                 Walk::Pass
                             }
                         }
-                        Visit::Item { item, index, .. } => {
+                        Visit::Item {
+                            item, index, tag, ..
+                        } => {
                             if index >= old_idx {
                                 Walk::Stop
-                            } else if item.seam.delim.mutates_floor_meta
-                                || item.seam.has_veiled_lead
-                                || item.cached_stats.all_veiled_mid
+                            } else if item.piece_delim(tag).mutates_floor_meta
+                                || item.piece_has_veiled_lead(tag)
+                                || item.is_all_veiled_mid(tag)
                             {
                                 can_step_span = false;
                                 Walk::Stop
@@ -7259,6 +8371,9 @@ impl HostPieceAccess for TreeHostAccess<'_> {
     }
 
     fn compose_delim_range(&self, mut span: Range<usize>, state: &mut DelimState) {
+        if self.slot_ord.is_some() {
+            return;
+        }
         span.end = span.end.min(self.host_pieces.len());
         if span.start >= span.end {
             return;
@@ -7267,9 +8382,10 @@ impl HostPieceAccess for TreeHostAccess<'_> {
             let one_unveiled = self.piece_at(0).prior.is_some()
                 && self
                     .tree
-                    .piece_item(self.host_pieces.start)
-                    .is_some_and(|rec0| {
-                        rec0.hosts.len() == 1
+                    .piece_with_tag(self.host_pieces.start)
+                    .is_some_and(|(rec0, first_tag)| {
+                        first_tag.as_spec().is_none()
+                            && rec0.hosts.len() == 1
                             && rec0.hosts[0].slot.linked_next
                             && !rec0.seam.has_veiled_tail
                             && rec0.hosts[0].cache.lex.veiled_to_rel
@@ -7311,6 +8427,9 @@ impl HostPieceAccess for TreeHostAccess<'_> {
         state: &mut DelimState,
         (common_floors, common_delims): (&mut u32, &mut u32),
     ) -> Option<usize> {
+        if self.slot_ord.is_some() {
+            return None;
+        }
         let mut clamped_hi = limit_rel.min(self.host_pieces.len());
         if clamped_hi > from_rel
             && clamped_hi == self.host_pieces.len()
@@ -7329,6 +8448,9 @@ impl HostPieceAccess for TreeHostAccess<'_> {
     }
 
     fn last_floor_mutator_before(&self, rel_end: usize) -> Option<usize> {
+        if self.slot_ord.is_some() {
+            return None;
+        }
         let clamped = rel_end.min(self.host_pieces.len());
         if clamped == 0 {
             return None;
@@ -7351,7 +8473,9 @@ impl HostPieceAccess for TreeHostAccess<'_> {
                     Walk::Open
                 }
             }
-            Visit::Item { item, index, .. } => {
+            Visit::Item {
+                item, index, tag, ..
+            } => {
                 if index < lo {
                     return Walk::Stop;
                 }
@@ -7362,7 +8486,7 @@ impl HostPieceAccess for TreeHostAccess<'_> {
                         .as_ref()
                         .is_some_and(|p| p.delim_transfer.mutates_floor_meta)
                 } else {
-                    item.seam.delim.mutates_floor_meta
+                    item.piece_delim(tag).mutates_floor_meta
                 };
                 if mutates {
                     found = Some(rel_idx);
@@ -7376,134 +8500,16 @@ impl HostPieceAccess for TreeHostAccess<'_> {
     }
 }
 
-pub(crate) fn find_enter_state_at_depth(
-    table: &PhaseTable,
-    rec: &PieceRecord,
-    scope_depth: usize,
-    rule: RuleId,
-) -> Option<(usize, ElemState)> {
-    let mut cur_d = rec.entry_state().container_depth();
-    for (t_idx, trec) in rec.tape.iter().enumerate() {
-        if trec.tag == RecTag::ENTER {
-            let r_id = RuleId(trec.rule_or_depth);
-            if cur_d == scope_depth && r_id == rule {
-                let st = rec
-                    .aux
-                    .states
-                    .get(trec.link as usize)
-                    .copied()
-                    .unwrap_or(ElemState {
-                        rule,
-                        ..ElemState::default()
-                    });
-                return Some((t_idx, st));
-            }
-            if table
-                .spec_of(r_id)
-                .is_some_and(|s| s.phase == Phase::Container)
-            {
-                cur_d += 1;
-            }
-        } else if trec.tag == RecTag::EXIT {
-            let r_id = RuleId(trec.rule_or_depth);
-            if table
-                .spec_of(r_id)
-                .is_some_and(|s| s.phase == Phase::Container)
-            {
-                cur_d = cur_d.saturating_sub(1);
-            }
-        }
-    }
-    None
-}
-
-pub(crate) fn find_flow_state_at_depth(
-    table: &PhaseTable,
-    rec: &PieceRecord,
-    scope_depth: usize,
-    rel_start: usize,
-) -> Option<ElemState> {
-    let mut cur_d = rec.entry_state().container_depth();
-    let mut non_cont_d = rec.entry_state().inherited_tape_leaves();
-    let mut first_at_d: Option<ElemState> = None;
-    let mut best_le: Option<ElemState> = None;
-    for trec in &rec.skeleton.block_tape {
-        if trec.tag == RecTag::ENTER {
-            let st = rec
-                .skeleton
-                .block_aux
-                .states
-                .get(trec.link as usize)
-                .copied()
-                .unwrap_or(ElemState {
-                    rule: RuleId(trec.rule_or_depth),
-                    ..ElemState::default()
-                });
-            let spec = table.spec_of(st.rule);
-            let role = spec.map_or(ElemRole::Block, |s| s.semantic.role);
-            if cur_d == scope_depth
-                && non_cont_d == 0
-                && role != ElemRole::BlankLine
-                && role != ElemRole::BlockSidecar
-            {
-                if first_at_d.is_none() {
-                    first_at_d = Some(st);
-                }
-                let ts = trec.rel_start as usize;
-                if ts == rel_start {
-                    return Some(st);
-                }
-                if ts <= rel_start {
-                    best_le = Some(st);
-                }
-            }
-            if spec.is_some_and(|s| s.phase == Phase::Container) {
-                cur_d += 1;
-            } else {
-                non_cont_d += 1;
-            }
-        } else if trec.tag == RecTag::EXIT {
-            let r_id = RuleId(trec.rule_or_depth);
-            if table
-                .spec_of(r_id)
-                .is_some_and(|s| s.phase == Phase::Container)
-            {
-                cur_d = cur_d.saturating_sub(1);
-            } else {
-                non_cont_d = non_cont_d.saturating_sub(1);
-            }
-        }
-    }
-    best_le.or(first_at_d)
-}
-
-pub(crate) fn resolve_anchor_in_tree(
-    tree: &TileTree,
-    table: &PhaseTable,
-    sc: &ScopeWindowInfo,
-) -> Option<String> {
-    if !sc.anchored || sc.end_piece == 0 {
-        return None;
-    }
-    let rec = tree.piece_item(sc.end_piece - 1)?;
-    for st in rec.aux.states.iter().rev() {
-        let pk = table
-            .spec_of(st.rule)
-            .and_then(|s| s.block)
-            .map(|b| (b.peer_kind)(*st));
-        if matches!(pk, Some(BlockPeerKind::AnchorLine { .. })) {
-            if let Some(txt) = rec.aux.texts.get(st.aux as usize) {
-                if !txt.is_empty() {
-                    return Some(txt.to_string());
-                }
-            }
-        }
-    }
-    None
-}
-
 fn piece_has_tail_block_sidecar(table: &PhaseTable, rec: &PieceRecord) -> bool {
-    rec.aux.states.iter().any(|st| {
+    if !rec.cached_stats.has_aux_states {
+        return false;
+    }
+    let states = if rec.cached_stats.has_host_sidecar {
+        &rec.aux.states
+    } else {
+        &rec.skeleton.block_aux.states
+    };
+    states.iter().any(|st| {
         let Some(spec) = table.spec_of(st.rule) else {
             return false;
         };
@@ -7513,763 +8519,4 @@ fn piece_has_tail_block_sidecar(table: &PhaseTable, rec: &PieceRecord) -> bool {
         spec.block
             .is_some_and(|b| matches!((b.peer_kind)(*st), BlockPeerKind::AnchorLine { .. }))
     })
-}
-
-enum TailSidecarItem {
-    Attrs(Option<String>, Attributes),
-    Anchor(String),
-}
-
-fn extract_piece_tail_sidecars(
-    store: &TextStore,
-    table: &PhaseTable,
-    (tp_start, tp_rec): (usize, &Arc<PieceRecord>),
-    scope_d: usize,
-    out: &mut Vec<TailSidecarItem>,
-) -> bool {
-    let mut tp_d = tp_rec.entry_state().container_depth();
-    let mut tp_open = 0usize;
-    let mut tp_idx = 0usize;
-    let mut saw_prior_content = false;
-    while let Some(tr) = tp_rec.tape.get(tp_idx) {
-        if matches!(tr.tag, RecTag::ENTER | RecTag::EXIT) {
-            let is_inl = table.spec_of(RuleId(tr.rule_or_depth)).is_some_and(|s| {
-                matches!(
-                    s.phase,
-                    Phase::InlineLexical | Phase::Bracket | Phase::Delimiter | Phase::PostText
-                ) && !matches!(
-                    s.semantic.role,
-                    ElemRole::BlockSidecar | ElemRole::InlineSidecar
-                )
-            });
-            if is_inl {
-                if out.is_empty() {
-                    saw_prior_content = true;
-                }
-                tp_idx += 1;
-                continue;
-            }
-        }
-        if tr.tag == RecTag::ENTER {
-            if tp_open == 0 && tp_d == scope_d {
-                if let Some((isc, next_tp)) =
-                    lower_inline_sidecar_at(store, table, (tp_start, tp_rec), (tp_idx, *tr))
-                {
-                    if let Some(crate::kernel::probe::InlineNodeAction::InlineAttrs {
-                        anchor: ca,
-                        attrs: cat,
-                        ..
-                    }) = isc.inline_action
-                    {
-                        out.push(TailSidecarItem::Attrs(ca, cat));
-                    }
-                    tp_idx = next_tp;
-                    continue;
-                }
-                if let Some(&tr_st) = tp_rec.aux.states.get(tr.link as usize) {
-                    let is_anc_line =
-                        table
-                            .spec_of(tr_st.rule)
-                            .and_then(|s| s.block)
-                            .is_some_and(|b| {
-                                matches!((b.peer_kind)(tr_st), BlockPeerKind::AnchorLine { .. })
-                            });
-                    if is_anc_line {
-                        if let Some(txt) = tp_rec.aux.texts.get(tr_st.aux as usize) {
-                            if !txt.is_empty() {
-                                out.push(TailSidecarItem::Anchor(txt.to_string()));
-                            }
-                        }
-                    }
-                }
-            }
-            if out.is_empty() {
-                saw_prior_content = true;
-            }
-            if table
-                .spec_of(RuleId(tr.rule_or_depth))
-                .is_some_and(|s| s.phase == Phase::Container)
-            {
-                tp_d += 1;
-            } else {
-                tp_open += 1;
-            }
-        } else if tr.tag == RecTag::EXIT {
-            if tp_open > 0 {
-                tp_open -= 1;
-            } else if table
-                .spec_of(RuleId(tr.rule_or_depth))
-                .is_some_and(|s| s.phase == Phase::Container)
-            {
-                tp_d = tp_d.saturating_sub(1);
-            }
-        } else if out.is_empty() && tr.tag != RecTag::SPACE {
-            saw_prior_content = true;
-        }
-        tp_idx += 1;
-    }
-    saw_prior_content || out.is_empty()
-}
-
-#[allow(clippy::too_many_lines)]
-pub(crate) fn build_shell_from_opener(
-    tree: &TileTree,
-    store: &TextStore,
-    table: &PhaseTable,
-    (op_start, op_rec): (usize, &Arc<PieceRecord>),
-    (scope_d, fallback_st): (usize, ElemState),
-    sc: &ScopeWindowInfo,
-) -> Option<(NodeHead, Option<ElemState>)> {
-    let found_enter = find_enter_state_at_depth(table, op_rec, scope_d, fallback_st.rule);
-    let mut st = found_enter.map_or(fallback_st, |(_, s)| s);
-    let enter_start = found_enter.map_or(0, |(idx, _)| idx + 1);
-    let mut aux_ref = &op_rec.aux;
-
-    if sc.end_piece > 0 {
-        if let Some(cl_rec) = tree
-            .piece_item(sc.end_piece - 1)
-            .filter(|r| !r.aux.states.is_empty())
-        {
-            for trec in &cl_rec.tape {
-                if trec.tag == RecTag::EXIT
-                    && (trec.flag & EXIT_FOLDED) != 0
-                    && (trec.flag & EXIT_BEFORE_PIECE) == 0
-                {
-                    if let Some(&fst) = cl_rec.aux.states.get(trec.link as usize) {
-                        let base_is_prose = table
-                            .spec_of(st.rule)
-                            .and_then(|s| s.block)
-                            .is_some_and(|b| {
-                                matches!((b.peer_kind)(st), BlockPeerKind::ProseLines { .. })
-                            });
-                        let fst_is_prose = table
-                            .spec_of(fst.rule)
-                            .and_then(|s| s.block)
-                            .is_some_and(|b| {
-                                matches!((b.peer_kind)(fst), BlockPeerKind::ProseLines { .. })
-                            });
-                        if fst.rule == st.rule || (base_is_prose && fst_is_prose) {
-                            let keep_aux =
-                                fst.rule == st.rule && (fst.aux == NONE_LINK || fst.aux == st.aux);
-                            let base_aux = st.aux;
-                            st = fst;
-                            if keep_aux {
-                                st.aux = base_aux;
-                            } else if fst.aux != NONE_LINK {
-                                aux_ref = &cl_rec.aux;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let spec = table.spec_of(st.rule)?;
-    let bhooks = spec.block?;
-    let pk = (bhooks.peer_kind)(st);
-    let is_sealed = match pk {
-        BlockPeerKind::FencedBox { closed } | BlockPeerKind::RawLines { closed, .. } => {
-            closed || sc.sealed
-        }
-        _ => true,
-    };
-
-    let op_bounds = Bounds::new(op_start, op_start + op_rec.piece_bytes());
-    let mut delim_holes = crate::text::HoleList::new();
-    if bhooks.table_columns.is_some() && bhooks.shell_of.is_none() {
-        for &h in &op_rec.skeleton.rel_holes {
-            delim_holes.push_merged(Bounds::new(op_start + h.start, op_start + h.end));
-        }
-        let line1_end = store.next_line_end(sc.bounds.start).min(store.len_bytes());
-        if line1_end >= op_bounds.end && line1_end < sc.bounds.end {
-            if let Some((_, d_start, d_rec)) = tree.piece_at_byte(line1_end) {
-                for &h in &d_rec.skeleton.rel_holes {
-                    delim_holes.push_merged(Bounds::new(d_start + h.start, d_start + h.end));
-                }
-            }
-        }
-    }
-    let view = shell_lower_view(
-        store,
-        table,
-        aux_ref,
-        (op_bounds, sc.bounds),
-        &[],
-        delim_holes.as_slice(),
-    );
-    let (mut kind, mut slot, mut closed_flag) = if let Some(sf) = bhooks.shell_of {
-        sf(&view, st, is_sealed)
-    } else {
-        ((spec.semantic.lower)(&view, st, Vec::new()), 0, true)
-    };
-
-    let accepts_attrs = (bhooks.accepts_block_attrs)(st);
-    let mut anc = accepts_attrs
-        .then(|| resolve_anchor_in_tree(tree, table, sc))
-        .flatten();
-    let mut attrs = Attributes::default();
-
-    let mut local_sub = 0usize;
-    for (t_idx, trec) in op_rec.tape.iter().enumerate().skip(enter_start) {
-        if trec.tag == RecTag::EXIT {
-            if local_sub == 0 {
-                break;
-            }
-            local_sub -= 1;
-            continue;
-        }
-        if trec.tag == RecTag::ENTER {
-            if local_sub > 0 {
-                local_sub += 1;
-                continue;
-            }
-            local_sub += 1;
-            let child_st = op_rec
-                .aux
-                .states
-                .get(trec.link as usize)
-                .copied()
-                .unwrap_or(ElemState {
-                    rule: RuleId(trec.rule_or_depth),
-                    ..ElemState::default()
-                });
-            let c_spec = table.spec_of(child_st.rule);
-            let c_role = c_spec.map(|s| s.semantic.role);
-            if c_role == Some(ElemRole::BlockSidecar)
-                || (c_role == Some(ElemRole::InlineSidecar) && child_st.flag != 0)
-            {
-                let mut inner_leaves = Vec::new();
-                let mut nested_sidecars = Vec::new();
-                let mut sub_d = 0usize;
-                let mut scan_idx = t_idx + 1;
-                let mut end_rel = trec.rel_end as usize;
-                while let Some(sr) = op_rec.tape.get(scan_idx) {
-                    if sr.tag == RecTag::ENTER {
-                        if sub_d == 0 && c_role == Some(ElemRole::BlockSidecar) {
-                            if let Some((built_isc, next_scan)) = lower_inline_sidecar_at(
-                                store,
-                                table,
-                                (op_start, op_rec),
-                                (scan_idx, *sr),
-                            ) {
-                                nested_sidecars.push(built_isc);
-                                scan_idx = next_scan;
-                                continue;
-                            }
-                        }
-                        sub_d += 1;
-                    } else if sr.tag == RecTag::EXIT {
-                        if sub_d == 0 {
-                            end_rel = end_rel.max(sr.rel_end as usize);
-                            break;
-                        }
-                        sub_d -= 1;
-                    } else if sub_d == 0 && sr.tag != RecTag::HOST {
-                        let l_txt = (sr.link != NONE_LINK && sr.tag.as_delimiter().is_none())
-                            .then(|| op_rec.aux.texts.get(sr.link as usize).cloned())
-                            .flatten();
-                        inner_leaves.push(crate::kernel::probe::WalkLeaf {
-                            bounds: Bounds::new(
-                                op_start + sr.rel_start as usize,
-                                op_start + sr.rel_end as usize,
-                            ),
-                            tag: sr.tag,
-                            flag: sr.flag,
-                            rule_or_depth: sr.rule_or_depth,
-                            text: l_txt,
-                        });
-                    }
-                    scan_idx += 1;
-                }
-                if c_role == Some(ElemRole::BlockSidecar) && !op_rec.exit_state().ends_line() {
-                    let line1_end = store.next_line_end(op_start).min(store.len_bytes());
-                    let hp = if line1_end > op_start {
-                        tree.piece_at_byte(line1_end - 1)
-                            .map_or(sc.start_piece, |(p, _, _)| p.min(sc.end_piece - 1))
-                    } else {
-                        sc.start_piece
-                    };
-                    let mut cand_hps = Vec::new();
-                    tree.collect_line_tail_sidecar_pieces(
-                        table,
-                        sc.start_piece,
-                        hp,
-                        false,
-                        &mut cand_hps,
-                    );
-                    let mut rev_nested = Vec::new();
-                    for cur_hp in cand_hps {
-                        let Some((cl_start, cl_rec)) = tree.piece_at(cur_hp) else {
-                            break;
-                        };
-                        let mut piece_nested = Vec::new();
-                        let mut cl_idx = 0usize;
-                        let mut cl_d = 0usize;
-                        let mut saw_prior_content = false;
-                        while let Some(cr) = cl_rec.tape.get(cl_idx) {
-                            if cr.tag == RecTag::ENTER {
-                                if cl_d == 0 {
-                                    if let Some((built_isc, next_cl)) = lower_inline_sidecar_at(
-                                        store,
-                                        table,
-                                        (cl_start, cl_rec),
-                                        (cl_idx, *cr),
-                                    ) {
-                                        piece_nested.push(built_isc);
-                                        cl_idx = next_cl;
-                                        continue;
-                                    }
-                                }
-                                if piece_nested.is_empty() {
-                                    saw_prior_content = true;
-                                }
-                                cl_d += 1;
-                            } else if cr.tag == RecTag::EXIT {
-                                if cl_d == 0 {
-                                    break;
-                                }
-                                cl_d -= 1;
-                            } else if piece_nested.is_empty() && cr.tag != RecTag::SPACE {
-                                saw_prior_content = true;
-                            }
-                            cl_idx += 1;
-                        }
-                        let stop = saw_prior_content || piece_nested.is_empty();
-                        rev_nested.push(piece_nested);
-                        if stop {
-                            break;
-                        }
-                    }
-                    for piece_nested in rev_nested.into_iter().rev() {
-                        nested_sidecars.extend(piece_nested);
-                    }
-                }
-                let cs = op_start + trec.rel_start as usize;
-                let ce = (op_start + end_rel).max(cs);
-                let cv = shell_lower_view(
-                    store,
-                    table,
-                    &op_rec.aux,
-                    (Bounds::new(cs, ce), Bounds::new(cs, ce)),
-                    &inner_leaves,
-                    HoleSlice::NONE,
-                );
-                let sidecar_opt = if c_role == Some(ElemRole::BlockSidecar) {
-                    let mut sub_anc: Option<String> = None;
-                    let mut sub_attrs = Attributes::default();
-                    for ns in &mut nested_sidecars {
-                        if let Some(BlockSidecar::Attrs {
-                            anchor: na,
-                            attrs: nat,
-                        }) = ns.sidecar.take()
-                        {
-                            if na.is_some() && sub_anc.is_none() {
-                                sub_anc = na;
-                            }
-                            sub_attrs.classes.extend(nat.classes);
-                            sub_attrs.records.extend(nat.records);
-                        }
-                    }
-                    c_spec.and_then(|s| s.semantic.lower_block).and_then(|lb| {
-                        lb(&cv, child_st, nested_sidecars, sub_anc, sub_attrs).sidecar
-                    })
-                } else {
-                    c_spec.and_then(|s| s.semantic.lower_inline).and_then(|li| {
-                        match li(&cv, child_st, Vec::new(), None, Attributes::default()) {
-                            crate::kernel::probe::InlineNodeAction::InlineAttrs {
-                                anchor: ca,
-                                attrs: cat,
-                                ..
-                            } => Some(BlockSidecar::Attrs {
-                                anchor: ca,
-                                attrs: cat,
-                            }),
-                            _ => None,
-                        }
-                    })
-                };
-                match sidecar_opt {
-                    Some(BlockSidecar::ContainerHeader {
-                        variant,
-                        collapsed,
-                        anchor: ca,
-                        attrs: cat,
-                        ..
-                    }) => {
-                        if let Kind::Callout {
-                            variant: ref mut vd,
-                            collapsed: ref mut cd,
-                            ..
-                        } = kind
-                        {
-                            *vd = variant;
-                            *cd = collapsed;
-                            if vd.is_some() {
-                                slot = 1;
-                            }
-                        }
-                        if ca.is_some() {
-                            anc = ca;
-                        }
-                        attrs.classes.extend(cat.classes);
-                        attrs.records.extend(cat.records);
-                    }
-                    Some(BlockSidecar::Attrs {
-                        anchor: ca,
-                        attrs: cat,
-                    }) => {
-                        if ca.is_some() {
-                            anc = ca;
-                        }
-                        attrs.classes.extend(cat.classes);
-                        attrs.records.extend(cat.records);
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    if accepts_attrs && spec.phase != Phase::Container && sc.end_piece > sc.start_piece + 1 {
-        let mut tail_hi = sc.end_piece - 1;
-        if sc.anchored && tail_hi > sc.start_piece {
-            let is_alone_anc = tree.piece_item(tail_hi).is_some_and(|r| {
-                matches!(
-                    r.skeleton.scope.first,
-                    crate::session::scope::LeftBorder::Anchor { .. }
-                ) && r.skeleton.scope.blocks == 1
-            });
-            if is_alone_anc {
-                tail_hi -= 1;
-            }
-        }
-        if tail_hi > sc.start_piece {
-            let mut line_tails = [0usize; 2];
-            let mut tail_count = 0usize;
-            if let Some((th_start, th_rec)) = tree.piece_at(tail_hi) {
-                let has_folded_exit = !th_rec.aux.states.is_empty()
-                    && th_rec
-                        .tape
-                        .iter()
-                        .any(|tr| tr.tag == RecTag::EXIT && (tr.flag & EXIT_FOLDED) != 0);
-                if has_folded_exit {
-                    let ul_line_s = store.line_start_from(th_start);
-                    if ul_line_s > sc.bounds.start {
-                        if let Some((prev_p, _, _)) = tree.piece_at_byte(ul_line_s - 1) {
-                            if prev_p > sc.start_piece && prev_p < tail_hi {
-                                line_tails[tail_count] = prev_p;
-                                tail_count += 1;
-                            }
-                        }
-                    }
-                }
-                line_tails[tail_count] = tail_hi;
-                tail_count += 1;
-            }
-            for &line_tail in &line_tails[..tail_count] {
-                let mut cand_tps = Vec::new();
-                tree.collect_line_tail_sidecar_pieces(
-                    table,
-                    sc.start_piece,
-                    line_tail,
-                    true,
-                    &mut cand_tps,
-                );
-                let mut rev_items: Vec<Vec<TailSidecarItem>> = Vec::new();
-                for cur_tp in cand_tps {
-                    let Some((tp_start, tp_rec)) = tree.piece_at(cur_tp) else {
-                        break;
-                    };
-                    let mut piece_items = Vec::new();
-                    let stop = extract_piece_tail_sidecars(
-                        store,
-                        table,
-                        (tp_start, tp_rec),
-                        scope_d,
-                        &mut piece_items,
-                    );
-                    rev_items.push(piece_items);
-                    if stop {
-                        break;
-                    }
-                }
-                for piece_items in rev_items.into_iter().rev() {
-                    for it in piece_items {
-                        match it {
-                            TailSidecarItem::Attrs(ca, cat) => {
-                                if ca.is_some() && anc.is_none() {
-                                    anc = ca;
-                                }
-                                attrs.classes.extend(cat.classes);
-                                attrs.records.extend(cat.records);
-                            }
-                            TailSidecarItem::Anchor(txt) => {
-                                if anc.is_none() {
-                                    anc = Some(txt);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if accepts_attrs
-        && anc.is_none()
-        && matches!((bhooks.peer_kind)(st), BlockPeerKind::ListItem { .. })
-    {
-        anc = resolve_list_item_first_line_anchor(tree, store, table, sc, scope_d);
-    }
-
-    if let Kind::CodeBlock {
-        fenced: true,
-        ref mut closed,
-        ..
-    } = kind
-    {
-        *closed = is_sealed;
-        closed_flag = is_sealed;
-    }
-
-    let table_state = bhooks.table_columns.map(|_| st);
-
-    let mut shell = Node::new(kind, Bounds::new(0, 0));
-    if accepts_attrs {
-        attach_attrs_to_node(&mut shell, anc, attrs);
-    }
-    Some((
-        NodeHead {
-            shell,
-            slot,
-            closed: closed_flag,
-            opener: None,
-        },
-        table_state,
-    ))
-}
-
-pub(crate) fn resolve_list_item_first_line_anchor(
-    tree: &TileTree,
-    store: &TextStore,
-    table: &PhaseTable,
-    sc: &ScopeWindowInfo,
-    item_depth: usize,
-) -> Option<String> {
-    let doc_len = store.len_bytes();
-    let open_line_end = store.next_line_end(sc.bounds.start).min(doc_len);
-    let inner_d = item_depth + 1;
-    let mut in_first_prose = false;
-    let mut saw_first_block = false;
-
-    let line0_last_excl = if open_line_end > sc.bounds.start {
-        tree.piece_at_byte(open_line_end - 1)
-            .map_or(sc.start_piece + 1, |(p, _, _)| (p + 1).min(sc.end_piece))
-    } else {
-        (sc.start_piece + 1).min(sc.end_piece)
-    };
-    let mut cand_pieces = vec![sc.start_piece];
-    if line0_last_excl > sc.start_piece + 1 {
-        tree.collect_aux_state_pieces((sc.start_piece + 1)..line0_last_excl, &mut cand_pieces);
-    }
-
-    for p_idx in cand_pieces {
-        let (p_start, rec) = tree.piece_at(p_idx)?;
-        if p_start >= open_line_end {
-            break;
-        }
-        let mut cur_d = rec.entry_state().container_depth();
-        let mut local_non_cont = usize::from(in_first_prose);
-        for trec in &rec.tape {
-            if matches!(trec.tag, RecTag::ENTER | RecTag::EXIT) {
-                let is_inline_span = table.spec_of(RuleId(trec.rule_or_depth)).is_some_and(|s| {
-                    matches!(
-                        s.phase,
-                        Phase::InlineLexical | Phase::Bracket | Phase::Delimiter | Phase::PostText
-                    ) && !matches!(
-                        s.semantic.role,
-                        ElemRole::BlockSidecar | ElemRole::InlineSidecar
-                    )
-                });
-                if is_inline_span {
-                    continue;
-                }
-            }
-            if trec.tag == RecTag::ENTER {
-                let abs_start = p_start + (trec.rel_start as usize);
-                let st = rec
-                    .aux
-                    .states
-                    .get(trec.link as usize)
-                    .copied()
-                    .unwrap_or(ElemState {
-                        rule: RuleId(trec.rule_or_depth),
-                        ..ElemState::default()
-                    });
-                let sp_opt = table.spec_of(st.rule);
-                let b_opt = sp_opt.and_then(|s| s.block);
-                let is_cont = sp_opt.is_some_and(|s| s.phase == Phase::Container);
-                let pk = b_opt.map(|b| (b.peer_kind)(st));
-                if cur_d == inner_d {
-                    if local_non_cont == 0 {
-                        let is_non_block =
-                            matches!(pk, Some(BlockPeerKind::Vacant | BlockPeerKind::Header))
-                                || (sp_opt.is_some_and(|s| {
-                                    matches!(
-                                        s.semantic.role,
-                                        ElemRole::BlockSidecar | ElemRole::InlineSidecar
-                                    )
-                                }) && !matches!(pk, Some(BlockPeerKind::AnchorLine { .. })));
-                        if !is_non_block {
-                            if matches!(pk, Some(BlockPeerKind::AnchorLine { .. })) {
-                                if !saw_first_block {
-                                    let tok_start = abs_start + (st.word_a as usize);
-                                    if tok_start < open_line_end {
-                                        return rec
-                                            .aux
-                                            .texts
-                                            .get(st.aux as usize)
-                                            .filter(|txt| !txt.is_empty())
-                                            .map(std::string::ToString::to_string);
-                                    }
-                                }
-                                return None;
-                            }
-                            if !saw_first_block
-                                && !is_cont
-                                && b_opt.is_some_and(|b| b.is_prose_fallback)
-                            {
-                                saw_first_block = true;
-                                in_first_prose = true;
-                            } else {
-                                return None;
-                            }
-                        }
-                    } else if local_non_cont == 1
-                        && in_first_prose
-                        && matches!(pk, Some(BlockPeerKind::AnchorLine { .. }))
-                    {
-                        let tok_start = abs_start + (st.word_a as usize);
-                        if tok_start < open_line_end {
-                            return rec
-                                .aux
-                                .texts
-                                .get(st.aux as usize)
-                                .filter(|txt| !txt.is_empty())
-                                .map(std::string::ToString::to_string);
-                        }
-                        return None;
-                    }
-                }
-                if is_cont {
-                    cur_d += 1;
-                } else {
-                    local_non_cont += 1;
-                }
-            } else if trec.tag == RecTag::EXIT {
-                let r_id = RuleId(trec.rule_or_depth);
-                let is_cont = table
-                    .spec_of(r_id)
-                    .is_some_and(|s| s.phase == Phase::Container);
-                if !is_cont && local_non_cont > 0 {
-                    local_non_cont -= 1;
-                    if local_non_cont == 0 && in_first_prose {
-                        return None;
-                    }
-                } else if is_cont {
-                    cur_d = cur_d.saturating_sub(1);
-                    if cur_d < inner_d && saw_first_block {
-                        return None;
-                    }
-                }
-            }
-        }
-        if rec.exit_state().ends_line() {
-            break;
-        }
-    }
-    None
-}
-
-pub(crate) fn lower_inline_sidecar_at(
-    store: &TextStore,
-    table: &PhaseTable,
-    (p_start, p_rec): (usize, &Arc<PieceRecord>),
-    (enter_at, sr): (usize, TapeRec),
-) -> Option<(crate::kernel::probe::BuiltChild, usize)> {
-    let isc_st = p_rec
-        .aux
-        .states
-        .get(sr.link as usize)
-        .copied()
-        .unwrap_or(ElemState {
-            rule: RuleId(sr.rule_or_depth),
-            ..ElemState::default()
-        });
-    let isc_spec = table.spec_of(isc_st.rule);
-    if isc_spec.map(|s| s.semantic.role) != Some(ElemRole::InlineSidecar) || isc_st.flag == 0 {
-        return None;
-    }
-    let mut isc_leaves = Vec::new();
-    let mut isc_d = 0usize;
-    let mut isc_idx = enter_at + 1;
-    let mut isc_end = sr.rel_end as usize;
-    while let Some(ir) = p_rec.tape.get(isc_idx) {
-        if ir.tag == RecTag::ENTER {
-            isc_d += 1;
-        } else if ir.tag == RecTag::EXIT {
-            if isc_d == 0 {
-                isc_end = isc_end.max(ir.rel_end as usize);
-                break;
-            }
-            isc_d -= 1;
-        } else if isc_d == 0 && ir.tag != RecTag::HOST {
-            let l_txt = (ir.link != NONE_LINK && ir.tag.as_delimiter().is_none())
-                .then(|| p_rec.aux.texts.get(ir.link as usize).cloned())
-                .flatten();
-            isc_leaves.push(crate::kernel::probe::WalkLeaf {
-                bounds: Bounds::new(
-                    p_start + ir.rel_start as usize,
-                    p_start + ir.rel_end as usize,
-                ),
-                tag: ir.tag,
-                flag: ir.flag,
-                rule_or_depth: ir.rule_or_depth,
-                text: l_txt,
-            });
-        }
-        isc_idx += 1;
-    }
-    let isc_s = p_start + sr.rel_start as usize;
-    let isc_e = (p_start + isc_end).max(isc_s);
-    let isc_v = shell_lower_view(
-        store,
-        table,
-        &p_rec.aux,
-        (Bounds::new(isc_s, isc_e), Bounds::new(isc_s, isc_e)),
-        &isc_leaves,
-        HoleSlice::NONE,
-    );
-    let li = isc_spec.and_then(|s| s.semantic.lower_inline)?;
-    let isc_act = li(&isc_v, isc_st, Vec::new(), None, Attributes::default());
-    let mut built_isc = crate::kernel::probe::BuiltChild::inline_action(
-        isc_st.rule,
-        ElemRole::InlineSidecar,
-        isc_st,
-        Bounds::new(isc_s, isc_e),
-        isc_act,
-    );
-    if let Some(crate::kernel::probe::InlineNodeAction::InlineAttrs {
-        anchor: ref ia,
-        attrs: ref iat,
-        ..
-    }) = built_isc.inline_action
-    {
-        built_isc.sidecar = Some(BlockSidecar::Attrs {
-            anchor: ia.clone(),
-            attrs: iat.clone(),
-        });
-    }
-    Some((built_isc, isc_idx + 1))
 }
