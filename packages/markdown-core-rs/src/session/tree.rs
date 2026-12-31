@@ -6362,6 +6362,15 @@ fn untrimmed_content_rel_end(
         .min(fallback_no_eol)
 }
 
+type ScopePeerItem = (
+    LeftBorder,
+    RightBorder,
+    Option<usize>,
+    bool,
+    crate::kernel::probe::BlockPeerKind,
+    Option<usize>,
+);
+
 /// Pure `PhaseTable`-driven [`ScopeStats`] and [`Balance`] builder for one piece (`L4`).
 #[allow(clippy::too_many_lines, clippy::cast_possible_truncation)]
 #[must_use]
@@ -6391,7 +6400,7 @@ pub fn compute_scope_and_balance(
 
     // Walk `block_tape` tracking explicit container depth to inspect direct peers at `least_d`.
     let mut cur_d = entry_d;
-    let mut peers: Vec<(LeftBorder, RightBorder, Option<usize>, bool, BlockPeerKind)> = Vec::new();
+    let mut peers: Vec<ScopePeerItem> = Vec::new();
     let mut open_least_end: Option<usize> = None;
     let mut first_anchor_end: Option<usize> = None;
     let mut sealed = false;
@@ -6495,7 +6504,7 @@ pub fn compute_scope_and_balance(
                     } else {
                         piece_bytes
                     });
-                    peers.push((lb, rb, inh_end, still_open, pk));
+                    peers.push((lb, rb, inh_end, still_open, pk, None));
                     saw_any_at_least = true;
                     body_at_least = body_at_least.then(BodyRun::block(lb, rb));
                 } else {
@@ -6516,6 +6525,7 @@ pub fn compute_scope_and_balance(
                         is_head: false,
                         cols: 0,
                     },
+                    None,
                 ));
                 saw_any_at_least = true;
                 body_at_least =
@@ -6548,7 +6558,7 @@ pub fn compute_scope_and_balance(
     let mut in_inherited_above_least = entry_d > least_d;
     let mut frame_stack: Vec<(RuleId, ElemState, bool, usize, bool, bool)> = Vec::new();
     let mut close_delim_at_depth: Option<(usize, u16)> = None;
-    for rec in block_tape {
+    for (tape_i, rec) in block_tape.iter().enumerate() {
         if rec.tag == RecTag::ENTER {
             let st = block_aux
                 .states
@@ -6650,15 +6660,29 @@ pub fn compute_scope_and_balance(
                         } else {
                             defs.others += 1;
                         }
-                        if matches!(pk, BlockPeerKind::AnchorLine { alone: true, .. })
-                            && first_anchor_end.is_none()
-                        {
-                            first_anchor_end = Some(end_pos);
+                        let mut anc_end: Option<usize> = None;
+                        if matches!(pk, BlockPeerKind::AnchorLine { alone: true, .. }) {
+                            let mut frame_d = 1usize;
+                            for sub in &block_tape[(tape_i + 1)..] {
+                                if sub.tag == RecTag::ENTER {
+                                    frame_d += 1;
+                                } else if sub.tag == RecTag::EXIT {
+                                    frame_d -= 1;
+                                    if frame_d == 0 {
+                                        break;
+                                    }
+                                } else if !matches!(
+                                    sub.tag,
+                                    RecTag::HOST | RecTag::SPACE | RecTag::PREFIX
+                                ) {
+                                    anc_end = Some((sub.rel_end as usize).min(piece_bytes));
+                                }
+                            }
                         }
                         if is_cont && kept_open {
                             open_least_end = Some(end_pos.max(rec.rel_start as usize));
                         }
-                        peers.push((lb, rb, Some(end_pos), kept_open, pk));
+                        peers.push((lb, rb, Some(end_pos), kept_open, pk, anc_end));
                         body_at_least = body_at_least.then(BodyRun::block(lb, rb));
                     }
                 }
@@ -6842,7 +6866,7 @@ pub fn compute_scope_and_balance(
                             first_p.1 = rb;
                             first_p.2 = closed_end;
                         } else {
-                            peers.push((lb, rb, closed_end, false, pk));
+                            peers.push((lb, rb, closed_end, false, pk, None));
                         }
                     } else if closes_inh_leaf {
                         if let Some(inh_lb) = lead_inh_lb.take() {
@@ -6881,7 +6905,7 @@ pub fn compute_scope_and_balance(
     let mut anchored = false;
     let mut loose = false;
 
-    for (idx, &(lb, rb, p_end_opt, _kept_open, pk)) in peers.iter().enumerate() {
+    for (idx, &(lb, rb, p_end_opt, _kept_open, pk, p_anc_end)) in peers.iter().enumerate() {
         if idx == 0 {
             blocks = 1;
             first = lb;
@@ -6890,17 +6914,25 @@ pub fn compute_scope_and_balance(
             end = p_end_opt;
             content_end = if is_blank_soft_raw { None } else { p_end_opt };
             end_leads = false;
-            if matches!(pk, BlockPeerKind::AnchorLine { alone: false, .. }) {
+            if matches!(pk, BlockPeerKind::AnchorLine { alone: true, .. }) {
+                first_anchor_end = p_anc_end.or(p_end_opt);
+            } else if matches!(pk, BlockPeerKind::AnchorLine { alone: false, .. }) {
                 anchored = true;
             }
         } else {
             let fused = peer_fuses(last, lb);
+            let is_anc_fuse = fused && matches!(lb, LeftBorder::Anchor { .. });
+            let eff_end = if is_anc_fuse {
+                p_anc_end.or(p_end_opt)
+            } else {
+                p_end_opt
+            };
             if fused {
-                if matches!(lb, LeftBorder::Anchor { .. }) {
+                if is_anc_fuse {
                     anchored = true;
                 }
                 if blocks == 1 {
-                    if let Some(p_end) = p_end_opt {
+                    if let Some(p_end) = eff_end {
                         first_end = Some(p_end);
                     }
                 }
@@ -6908,7 +6940,7 @@ pub fn compute_scope_and_balance(
                 blocks += 1;
             }
             last = rb;
-            if let Some(p_end) = p_end_opt {
+            if let Some(p_end) = eff_end {
                 end = Some(p_end);
                 content_end = Some(p_end);
             } else if !fused {
@@ -7613,6 +7645,83 @@ impl HostPieceAccess for TreeHostAccess<'_> {
                     }
                 }
                 break;
+            }
+        }
+    }
+
+    fn collect_retired_bra_spans(&self, out: &mut Vec<crate::kernel::inline::RetiredBraSpan>) {
+        if self.slot_ord.is_some() {
+            return;
+        }
+        let Some(ref ps) = self.prior_splice else {
+            return;
+        };
+        let host_len = self.host_pieces.len();
+        if host_len == 0 {
+            return;
+        }
+        let chain_lo = self.host_pieces.start;
+        let chain_hi = self.host_pieces.end;
+        let first_win = ps.new_splices.partition_point(|sp| sp.end < chain_lo);
+        for (old_sp, new_sp) in ps
+            .old_splices
+            .iter()
+            .zip(ps.new_splices.iter())
+            .skip(first_win)
+        {
+            if new_sp.start > chain_hi {
+                break;
+            }
+            for old_rec in ps.prior_tree.records(old_sp.start).take(old_sp.len()) {
+                for old_h in &old_rec.hosts {
+                    for co in &old_h.cache.cross_bra_opens {
+                        if crate::kernel::inline::state_post_text_mode(self.table, co.state)
+                            != crate::kernel::probe::PostTextMode::DecodedInline
+                        {
+                            let open_rel = self
+                                .piece_index_of_owner(old_rec.owner_id)
+                                .map_or_else(|| new_sp.start.saturating_sub(chain_lo), |oi| oi + 1);
+                            let end_ow = co.end_owner.unwrap_or(co.close_owner);
+                            let close_rel = self
+                                .piece_index_of_owner(end_ow)
+                                .map_or(host_len, |ei| (ei + 1).min(host_len));
+                            if open_rel < close_rel {
+                                out.push(crate::kernel::inline::RetiredBraSpan {
+                                    open_owner: old_rec.owner_id,
+                                    open_ord: co.local_ord,
+                                    close_owner: co.close_owner,
+                                    end_owner: co.end_owner,
+                                    state: co.state,
+                                    fallback_span: open_rel..close_rel,
+                                });
+                            }
+                        }
+                    }
+                    for cb in &old_h.cache.lex.cross_closes {
+                        if crate::kernel::inline::state_post_text_mode(self.table, cb.state)
+                            != crate::kernel::probe::PostTextMode::DecodedInline
+                        {
+                            let open_rel = self
+                                .piece_index_of_owner(cb.open_owner)
+                                .map_or(0, |oi| oi + 1);
+                            let close_rel =
+                                self.piece_index_of_owner(old_rec.owner_id).map_or_else(
+                                    || new_sp.end.saturating_sub(chain_lo).min(host_len),
+                                    |ci| (ci + 1).min(host_len),
+                                );
+                            if open_rel < close_rel {
+                                out.push(crate::kernel::inline::RetiredBraSpan {
+                                    open_owner: cb.open_owner,
+                                    open_ord: cb.open_ord,
+                                    close_owner: old_rec.owner_id,
+                                    end_owner: None,
+                                    state: cb.state,
+                                    fallback_span: open_rel..close_rel,
+                                });
+                            }
+                        }
+                    }
+                }
             }
         }
     }

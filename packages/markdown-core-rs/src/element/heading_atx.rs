@@ -9,7 +9,8 @@ use crate::kernel::probe::{
 use crate::text::TextStore;
 use crate::util::constant::TAB_SIZE;
 use crate::util::parts::{
-    scan_indent_at, skip_spaces_tabs, strip_line_end, trim_end_spaces_tabs, LinePos,
+    scan_indent_at, skip_spaces_tabs, strip_line_end, trim_end_char_code, trim_end_spaces_tabs,
+    LinePos,
 };
 
 #[allow(clippy::cast_possible_truncation)]
@@ -57,16 +58,30 @@ pub const SPEC: ElementSpec = ElementSpec {
     },
 };
 
-fn find_tail_close_start(store: &TextStore, from: usize, end: usize) -> Option<usize> {
-    let trim_e = trim_end_spaces_tabs(store, from, end);
-    let mut hash_s = trim_e;
-    while hash_s > from && store.byte_at(hash_s - 1) == Some(b'#') {
-        hash_s -= 1;
-    }
-    if hash_s < trim_e && hash_s > 0 && matches!(store.byte_at(hash_s - 1), Some(b' ' | b'\t')) {
-        return Some(trim_end_spaces_tabs(store, from, hash_s));
+fn locate_close_hashes(
+    store: &TextStore,
+    floor: usize,
+    end: usize,
+    allow_floor_start: bool,
+) -> Option<(usize, Bounds)> {
+    let trim_e = trim_end_spaces_tabs(store, floor, end);
+    let hash_s = trim_end_char_code(store, floor, trim_e, b'#');
+    if hash_s < trim_e {
+        if allow_floor_start && hash_s == floor {
+            return Some((floor, Bounds::new(hash_s, trim_e)));
+        }
+        if hash_s > 0 && matches!(store.byte_at(hash_s - 1), Some(b' ' | b'\t')) {
+            return Some((
+                trim_end_spaces_tabs(store, floor, hash_s),
+                Bounds::new(hash_s, trim_e),
+            ));
+        }
     }
     None
+}
+
+fn find_tail_close_start(store: &TextStore, from: usize, end: usize) -> Option<usize> {
+    locate_close_hashes(store, from, end, false).map(|(te, _)| te)
 }
 
 #[allow(clippy::cast_possible_truncation)]
@@ -138,24 +153,12 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
         || trim_end_spaces_tabs(probe.store, after_open, line_no_eol),
         |(te, _)| *te,
     );
-
-    let pre_close_end = text_end;
-    let mut close_hash_start = text_end;
-    while close_hash_start > after_open && probe.store.byte_at(close_hash_start - 1) == Some(b'#') {
-        close_hash_start -= 1;
-    }
     let mut close_seq: Option<Bounds> = None;
-    if close_hash_start < text_end {
-        if close_hash_start == after_open {
-            close_seq = Some(Bounds::new(close_hash_start, pre_close_end));
-            text_end = after_open;
-        } else if matches!(
-            probe.store.byte_at(close_hash_start - 1),
-            Some(b' ' | b'\t')
-        ) {
-            close_seq = Some(Bounds::new(close_hash_start, pre_close_end));
-            text_end = trim_end_spaces_tabs(probe.store, after_open, close_hash_start);
-        }
+    if let Some((trimmed_text_end, cs)) =
+        locate_close_hashes(probe.store, after_open, text_end, true)
+    {
+        text_end = trimmed_text_end;
+        close_seq = Some(cs);
     }
 
     probe.emit_delimiter(
@@ -213,21 +216,10 @@ fn step_slice(probe: &mut BlockProbe<'_, '_>, resume: SliceResume) -> SliceStepO
         || trim_end_spaces_tabs(probe.store, from, line_no_eol),
         |(te, _)| *te,
     );
-    let pre_close_end = text_end;
-    let mut close_hash_start = text_end;
-    while close_hash_start > from && probe.store.byte_at(close_hash_start - 1) == Some(b'#') {
-        close_hash_start -= 1;
-    }
     let mut close_seq: Option<Bounds> = None;
-    if close_hash_start < text_end
-        && close_hash_start > 0
-        && matches!(
-            probe.store.byte_at(close_hash_start - 1),
-            Some(b' ' | b'\t')
-        )
-    {
-        close_seq = Some(Bounds::new(close_hash_start, pre_close_end));
-        text_end = trim_end_spaces_tabs(probe.store, from, close_hash_start);
+    if let Some((trimmed_text_end, cs)) = locate_close_hashes(probe.store, from, text_end, false) {
+        text_end = trimmed_text_end;
+        close_seq = Some(cs);
     }
 
     probe.emit_linked_host(

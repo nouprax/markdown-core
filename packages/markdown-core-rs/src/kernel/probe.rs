@@ -1927,12 +1927,18 @@ impl BlockProbe<'_, '_> {
     ) -> Option<usize> {
         let limits = self.slice_limits?;
         let table = self.table_opt?;
+        let tail_open = if check_tail_finders {
+            self.barren
+                .find_tail_open_cached(table, self.store, from, line_no_eol, rule)
+        } else {
+            None
+        };
         let (cut_at, cut_read_to) = pick_prose_slice_cut(
             self.store,
             table,
             (from, line_no_eol),
             (limits.prose_span, limits.prior_cut),
-            check_tail_finders,
+            tail_open,
             rule,
         )?;
         self.sink.note_read(cut_read_to);
@@ -2012,7 +2018,7 @@ pub fn pick_prose_slice_cut(
     table: &super::table::PhaseTable,
     (from, line_no_eol): (usize, usize),
     (span, prior_cut): (usize, Option<PriorCutFn<'_>>),
-    check_tail_finders: bool,
+    tail_open: Option<usize>,
     rule: RuleId,
 ) -> Option<(usize, usize)> {
     let rule_veto = table
@@ -2026,13 +2032,11 @@ pub fn pick_prose_slice_cut(
             return None;
         }
         let mut tail_limit: Option<usize> = None;
-        if check_tail_finders {
-            if let Some(open_pos) = table.find_tail_open(store, from, line_no_eol, rule) {
-                if open_pos <= from {
-                    return None;
-                }
-                tail_limit = Some(open_pos);
+        if let Some(open_pos) = tail_open {
+            if open_pos <= from {
+                return None;
             }
+            tail_limit = Some(open_pos);
         }
         let hi_bound = tail_limit.map_or(line_no_eol, |tl| line_no_eol.min(tl));
         let mut cur_lo = from + 1;
@@ -2061,16 +2065,14 @@ pub fn pick_prose_slice_cut(
     let min_piece = span.saturating_add(1);
     let lo_win = from + min_piece;
     let mut tail_limit: Option<usize> = None;
-    if check_tail_finders {
-        if let Some(open_pos) = table.find_tail_open(store, from, line_no_eol, rule) {
-            if open_pos <= from {
-                return None;
-            }
-            if open_pos <= lo_win {
-                return Some((open_pos, line_no_eol));
-            }
-            tail_limit = Some(open_pos);
+    if let Some(open_pos) = tail_open {
+        if open_pos <= from {
+            return None;
         }
+        if open_pos <= lo_win {
+            return Some((open_pos, line_no_eol));
+        }
+        tail_limit = Some(open_pos);
     }
 
     let aim_win = (from + span + span / 2)
@@ -4124,6 +4126,7 @@ pub struct BarrenCache {
     entries: std::collections::HashMap<(u16, usize), BarrenHit, FastBuild>,
     modes: std::collections::HashMap<(u16, u8), (usize, usize), FastBuild>,
     spans: std::collections::HashMap<(u16, u8), (usize, usize, usize), FastBuild>,
+    line_tail: Option<((u16, usize, usize), Option<usize>)>,
 }
 
 impl BarrenCache {
@@ -4132,13 +4135,40 @@ impl BarrenCache {
     }
 
     pub fn clear(&mut self) {
+        self.clear_for_piece(false);
+    }
+
+    pub fn clear_for_piece(&mut self, keep_line_tail: bool) {
         self.entries.clear();
         self.modes.clear();
         self.spans.clear();
+        if !keep_line_tail {
+            self.line_tail = None;
+        }
     }
 
     pub fn clear_entries(&mut self) {
         self.entries.clear();
+    }
+
+    pub fn find_tail_open_cached(
+        &mut self,
+        table: &super::table::PhaseTable,
+        store: &TextStore,
+        from: usize,
+        line_no_eol: usize,
+        rule: RuleId,
+    ) -> Option<usize> {
+        let line_s = store.line_start_from(from);
+        let cache_id = (rule.0, line_s, line_no_eol);
+        if let Some((hit_id, cached)) = self.line_tail {
+            if hit_id == cache_id {
+                return cached;
+            }
+        }
+        let computed = table.find_tail_open(store, from, line_no_eol, rule);
+        self.line_tail = Some((cache_id, computed));
+        computed
     }
 
     pub fn lookup(&self, rule: RuleId, offset: usize) -> Option<(Miss, Option<(usize, bool)>)> {

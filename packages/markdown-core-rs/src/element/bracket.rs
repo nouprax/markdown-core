@@ -1837,8 +1837,8 @@ fn peel_embed_alt_dimensions(
     };
     let back_cur = view.text.cursor_in_with_holes(inner, view.holes);
     let slice_start = back_cur
-        .prev_pos_before(inner.start, from)
-        .map_or(from, |(p, _)| p);
+        .prev_char_pos_before(inner.start, from)
+        .unwrap_or(from);
     let tail_bounds = Bounds::new(slice_start, to);
     let tail_slice = view
         .text

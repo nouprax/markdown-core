@@ -398,7 +398,7 @@ fn find_row_cut(
                         table,
                         (cell_start.max(from), pos),
                         (0, Some(prior_fn)),
-                        false,
+                        None,
                         RuleId::TABLE_CELL,
                     ) {
                         if cut_at > from && cut_at < pos {
@@ -428,7 +428,7 @@ fn find_row_cut(
                 table,
                 (cell_start.max(from), line_no_eol),
                 (0, Some(prior_fn)),
-                false,
+                None,
                 RuleId::TABLE_CELL,
             ) {
                 if cut_at > from && cut_at < line_no_eol {
@@ -490,7 +490,7 @@ fn find_row_cut(
                     table,
                     (cell_start.max(from), line_no_eol),
                     (cell_span, limits.prior_cut),
-                    false,
+                    None,
                     RuleId::TABLE_CELL,
                 ) {
                     if cut_at > from && cut_at < line_no_eol {
@@ -533,7 +533,7 @@ fn find_row_cut(
                 table,
                 (cell_start.max(from), line_no_eol),
                 (cell_span, limits.prior_cut),
-                false,
+                None,
                 RuleId::TABLE_CELL,
             ) {
                 if cut_at > from && cut_at < line_no_eol {

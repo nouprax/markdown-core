@@ -1355,12 +1355,24 @@ fn find_span_loop_piece_calls(file: &str, clean_src: &str, bad: &mut Vec<String>
     }
 }
 
-/// Uncapped `O(log B)` tree-walk gate:
-/// - `SeamTreeCtx::holes_in_window` in `kernel/seam.rs` contains zero hardcoded byte/piece horizon caps.
+/// Uncapped `O(log B)` / `O(N)` gate:
+/// - `SeamTreeCtx::holes_in_window` in `kernel/seam.rs` and `PhaseTable::next_line_folds_prose`
+///   in `kernel/table.rs` contain zero hardcoded byte/piece horizon caps.
+/// - `element/*.rs` and `kernel/*.rs` contain zero fixed candidate-attempt counters (`attempts`),
+///   and `find_tail_*` hooks contain zero magic byte-horizon caps (`257`, `8192`, etc.) while
+///   sharing single-source locators with their corresponding `peel_*` hooks.
 /// - `session/{tree,part,driver,read}.rs` contain zero linear span-loops calling `.piece_item(` or `.tree.item(`.
 #[test]
 fn no_horizon_caps_or_piece_step_loops() {
-    const BANNED_WINDOW_CAPS: &[&str] = &["8192", "8_192", "+ 8", "saturating_add(8)"];
+    const BANNED_WINDOW_CAPS: &[&str] = &[
+        "8192",
+        "8_192",
+        "+ 8",
+        "saturating_add(8)",
+        "+ 64",
+        "saturating_add(64)",
+        "257",
+    ];
     const SESSION_TREE_USERS: &[&str] = &[
         "session/tree.rs",
         "session/part.rs",
@@ -1381,6 +1393,167 @@ fn no_horizon_caps_or_piece_step_loops() {
                 "kernel/seam.rs: `holes_in_window` contains hardcoded horizon cap `{cap}`"
             ));
         }
+    }
+
+    let (_, table_clean) = all_src
+        .iter()
+        .find(|(name, _)| name == "kernel/table.rs")
+        .expect("kernel/table.rs");
+    let prose_fn = extract_fn_block(non_test_code(table_clean), "fn next_line_folds_prose(");
+    for cap in BANNED_WINDOW_CAPS {
+        if prose_fn.contains(cap) {
+            bad.push(format!(
+                "kernel/table.rs: `next_line_folds_prose` contains hardcoded horizon cap `{cap}`"
+            ));
+        }
+    }
+
+    for (file, clean_src) in &all_src {
+        if file.starts_with("element/") || file.starts_with("kernel/") {
+            let non_test = non_test_code(clean_src);
+            for (line_num, word) in words(non_test) {
+                if word == "attempts" {
+                    bad.push(format!(
+                        "{file}:{line_num}: fixed candidate retry counter `attempts` is forbidden"
+                    ));
+                }
+            }
+        }
+        if file.starts_with("element/") {
+            let non_test = non_test_code(clean_src);
+            let mut rest = non_test;
+            while let Some(pos) = rest.find("fn find_tail_") {
+                let after = &rest[pos..];
+                let end_name = after.find('(').unwrap_or(after.len());
+                let full_header = &after[..=end_name.min(after.len() - 1)];
+                let tail_fn = extract_fn_block(after, full_header);
+                for cap in BANNED_WINDOW_CAPS {
+                    if tail_fn.contains(cap) {
+                        bad.push(format!(
+                            "{file}: `{full_header}` contains hardcoded horizon cap `{cap}`"
+                        ));
+                    }
+                }
+                if tail_fn.contains("saturating_sub(") {
+                    bad.push(format!(
+                        "{file}: `{full_header}` contains `saturating_sub(` horizon cap"
+                    ));
+                }
+                rest = &after[end_name..];
+            }
+        }
+    }
+
+    let (_, attr_clean) = all_src
+        .iter()
+        .find(|(name, _)| name == "element/attributes.rs")
+        .expect("element/attributes.rs");
+    let attr_non_test = non_test_code(attr_clean);
+    let find_attr_fn = extract_fn_block(attr_non_test, "fn find_tail_attr_open(");
+    let peel_attr_fn = extract_fn_block(attr_non_test, "fn peel_line_tail_attributes(");
+    if !find_attr_fn.contains("locate_tail_attributes(")
+        || !peel_attr_fn.contains("locate_tail_attributes(")
+    {
+        bad.push(
+            "element/attributes.rs: `find_tail_attr_open` and `peel_line_tail_attributes` must share `locate_tail_attributes`".to_string(),
+        );
+    }
+
+    let (_, bid_clean) = all_src
+        .iter()
+        .find(|(name, _)| name == "element/block_id.rs")
+        .expect("element/block_id.rs");
+    let bid_non_test = non_test_code(bid_clean);
+    let find_bid_fn = extract_fn_block(bid_non_test, "fn find_tail_block_id_open(");
+    let scan_bid_fn = extract_fn_block(bid_non_test, "fn scan_block_id_token(");
+    let peel_bid_fn = extract_fn_block(bid_non_test, "fn peel_prose_tail(");
+    if !find_bid_fn.contains("locate_tail_block_id(")
+        || !scan_bid_fn.contains("locate_tail_block_id(")
+        || !peel_bid_fn.contains("locate_tail_block_id(")
+    {
+        bad.push(
+            "element/block_id.rs: `find_tail_block_id_open`, `scan_block_id_token`, and `peel_prose_tail` must share `locate_tail_block_id`".to_string(),
+        );
+    }
+
+    let (_, atx_clean) = all_src
+        .iter()
+        .find(|(name, _)| name == "element/heading_atx.rs")
+        .expect("element/heading_atx.rs");
+    let atx_non_test = non_test_code(atx_clean);
+    let find_atx_fn = extract_fn_block(atx_non_test, "fn find_tail_close_start(");
+    let open_atx_fn = extract_fn_block(atx_non_test, "fn open(");
+    let step_atx_fn = extract_fn_block(atx_non_test, "fn step_slice(");
+    if !find_atx_fn.contains("locate_close_hashes(")
+        || !open_atx_fn.contains("locate_close_hashes(")
+        || !step_atx_fn.contains("locate_close_hashes(")
+    {
+        bad.push(
+            "element/heading_atx.rs: `find_tail_close_start`, `open`, and `step_slice` must share `locate_close_hashes`".to_string(),
+        );
+    }
+
+    let (_, parts_clean) = all_src
+        .iter()
+        .find(|(name, _)| name == "util/parts.rs")
+        .expect("util/parts.rs");
+    let parts_non_test = non_test_code(parts_clean);
+    let run_attr_fn = extract_fn_block(parts_non_test, "fn run_attributes_cur<");
+    let total_unq_hits = parts_non_test.matches("is_attr_unquoted_byte").count();
+    let inner_unq_hits = run_attr_fn.matches("is_attr_unquoted_byte").count();
+    if total_unq_hits != inner_unq_hits + 1 {
+        bad.push(format!(
+            "util/parts.rs: `is_attr_unquoted_byte` used outside single-source `run_attributes_cur` ({total_unq_hits} vs {})",
+            inner_unq_hits + 1
+        ));
+    }
+
+    let (_, text_clean) = all_src
+        .iter()
+        .find(|(name, _)| name == "text.rs")
+        .expect("text.rs");
+    for (line_num, word) in words(non_test_code(text_clean)) {
+        if word.contains("attr") {
+            bad.push(format!(
+                "text.rs:{line_num}: construct-specific identifier `{word}` in L0 text layer"
+            ));
+        }
+    }
+
+    let (_, bra_clean) = all_src
+        .iter()
+        .find(|(name, _)| name == "element/bracket.rs")
+        .expect("element/bracket.rs");
+    let bra_non_test = non_test_code(bra_clean);
+    let peel_alt_fn = extract_fn_block(bra_non_test, "fn peel_embed_alt_dimensions(");
+    if peel_alt_fn.contains("prev_pos_before(inner.start, from)")
+        || !peel_alt_fn.contains("prev_char_pos_before(inner.start, from)")
+    {
+        bad.push(
+            "element/bracket.rs: `peel_embed_alt_dimensions` must step by UTF-8 scalar via `prev_char_pos_before`".to_string(),
+        );
+    }
+
+    let (_, inline_clean) = all_src
+        .iter()
+        .find(|(name, _)| name == "kernel/inline.rs")
+        .expect("kernel/inline.rs");
+    let inline_non_test = non_test_code(inline_clean);
+    let lone_new_blk = extract_fn_block(inline_non_test, "impl LoneSpanAccess {");
+    let lone_access_blk =
+        extract_fn_block(inline_non_test, "impl HostPieceAccess for LoneSpanAccess {");
+    if lone_new_blk.contains("EmailStats::default()")
+        || lone_access_blk.contains("EmailStats::default()")
+        || !lone_new_blk.contains("slot_space_and_email_with_mask(")
+    {
+        bad.push(
+            "kernel/inline.rs: `LoneSpanAccess` must compute real `PieceSeam::slot_space_and_email_with_mask` rather than stubbing `EmailStats::default()`".to_string(),
+        );
+    }
+    if inline_non_test.contains("plan.init_unveiled") {
+        bad.push(
+            "kernel/inline.rs: `VeilFoldPlan` protection and emission must not branch on `plan.init_unveiled` mode flag".to_string(),
+        );
     }
 
     for &file in SESSION_TREE_USERS {

@@ -63,13 +63,22 @@ fn has_ord_bit(bits: &[bool], ord: u32) -> bool {
 struct LoneSpanAccess {
     owner: OwnerId,
     bounds: Bounds,
+    piece_mask: ByteMask,
     trim_outer_ws: bool,
+    has_word_space: bool,
+    raw_email: EmailStats,
     rel_holes: Vec<Bounds>,
     stale: core::ops::Range<usize>,
 }
 
 impl LoneSpanAccess {
-    fn new(owner: OwnerId, bounds: Bounds, trim_outer_ws: bool, holes: HoleSlice<'_>) -> Self {
+    fn new(
+        store: &TextStore,
+        owner: OwnerId,
+        bounds: Bounds,
+        trim_outer_ws: bool,
+        holes: HoleSlice<'_>,
+    ) -> Self {
         let mut rel_holes = Vec::new();
         for h in holes.iter_bounds() {
             let hs = h.start.max(bounds.start);
@@ -78,10 +87,22 @@ impl LoneSpanAccess {
                 rel_holes.push(Bounds::new(hs - bounds.start, he - bounds.start));
             }
         }
+        let mut piece_mask = ByteMask::NONE;
+        let mut cur = store.cursor_in_with_holes(bounds, holes);
+        while let Some(b) = cur.peek() {
+            piece_mask.0[usize::from(b) >> 6] |= 1u64 << (b & 63);
+            cur.step(1);
+        }
+        let (has_word_space, raw_email) = super::seam::PieceSeam::slot_space_and_email_with_mask(
+            store, bounds, &rel_holes, piece_mask,
+        );
         Self {
             owner,
             bounds,
+            piece_mask,
             trim_outer_ws,
+            has_word_space,
+            raw_email,
             rel_holes,
             stale: 0..1,
         }
@@ -97,13 +118,13 @@ impl HostPieceAccess for LoneSpanAccess {
         HostPieceRef {
             owner: self.owner,
             bounds: self.bounds,
-            piece_mask: ByteMask::ALL,
+            piece_mask: self.piece_mask,
             at_line_start: self.trim_outer_ws,
             trim_outer_ws: self.trim_outer_ws,
             is_pure_plain: false,
-            has_word_space: false,
+            has_word_space: self.has_word_space,
             has_veiled_tag: false,
-            raw_email: EmailStats::default(),
+            raw_email: self.raw_email,
             rel_holes: self.rel_holes.clone(),
             prior: None,
         }
@@ -128,10 +149,10 @@ impl HostPieceAccess for LoneSpanAccess {
     fn collect_token_pieces(
         &self,
         span: core::ops::Range<usize>,
-        _mask: ByteMask,
+        mask: ByteMask,
         out: &mut Vec<usize>,
     ) {
-        if span.start == 0 && span.end > 0 {
+        if span.start == 0 && span.end > 0 && self.piece_mask.overlaps(mask) {
             out.push(0);
         }
     }
@@ -211,7 +232,7 @@ pub(super) fn run_lone_inline_events(
     table: &PhaseTable,
     host: Bounds,
 ) -> Vec<DraftEvent> {
-    let access = LoneSpanAccess::new(OwnerId(1), host, true, HoleSlice::NONE);
+    let access = LoneSpanAccess::new(text, OwnerId(1), host, true, HoleSlice::NONE);
     let store_ahead = StoreAhead::new(text);
     let mut external_owners = Vec::new();
     match update_inline_host_pieces(
@@ -251,7 +272,7 @@ pub fn inline_crosses_cut(
         return false;
     }
     let rel_cut = cut - host.start;
-    let access = LoneSpanAccess::new(OwnerId(1), host, true, holes);
+    let access = LoneSpanAccess::new(text, OwnerId(1), host, true, holes);
     let store_ahead = StoreAhead::with_holes(text, holes);
     let mut external_owners = Vec::new();
     let InlineHostUpdate::Done { caches, .. } = update_inline_host_pieces(
@@ -858,7 +879,7 @@ fn trim_inline_whitespace(
 }
 
 #[inline]
-fn state_post_text_mode(table: &PhaseTable, state: ElemState) -> PostTextMode {
+pub(crate) fn state_post_text_mode(table: &PhaseTable, state: ElemState) -> PostTextMode {
     table
         .spec_of(state.rule)
         .and_then(|sp| sp.inline)
@@ -2108,10 +2129,12 @@ pub struct PieceInlineLex {
     pub exit_bras: BraState,
     pub entry_fusable_atom: u8,
     pub entry_attr_base: Option<ElemState>,
+    pub lead_plain_run: (u8, usize),
     pub rel_max_read_to: usize,
     pub exhausted_to_end: bool,
     pub ends_with_fusable_atom: u8,
     pub ends_with_attr_base: Option<ElemState>,
+    pub ends_with_plain_run: (u8, usize),
     pub veiled_to_rel: usize,
     pub veiled_owner: Option<OwnerId>,
     pub veil_source_owner: Option<OwnerId>,
@@ -2382,6 +2405,18 @@ pub fn build_veiled_mid_piece_cache(
     }
 }
 
+/// Retired cross-piece non-`DecodedInline` bracket partnership from pre-edit pieces whose
+/// inline caches were replaced or removed by a block splice window.
+#[derive(Clone, Debug)]
+pub struct RetiredBraSpan {
+    pub open_owner: OwnerId,
+    pub open_ord: u32,
+    pub close_owner: OwnerId,
+    pub end_owner: Option<OwnerId>,
+    pub state: ElemState,
+    pub fallback_span: core::ops::Range<usize>,
+}
+
 /// Random-access `O(log B)` host piece adapter implemented over `TileTree` (`L4`) so
 /// [`update_inline_host_pieces`] never materializes an `O(P)` piece vector.
 pub trait HostPieceAccess {
@@ -2395,6 +2430,7 @@ pub trait HostPieceAccess {
         false
     }
     fn collect_prior_cross_delim_openers(&self, _rel_idx: usize, _out: &mut Vec<OwnerId>) {}
+    fn collect_retired_bra_spans(&self, _out: &mut Vec<RetiredBraSpan>) {}
     fn all_veiled_in(&self, span: core::ops::Range<usize>) -> bool {
         let mut idx = span.start;
         while idx < span.end {
@@ -3217,7 +3253,7 @@ pub fn update_inline_host_pieces(
             continue;
         }
         let hole_slice = sub_holes.as_slice();
-        let sub_access = LoneSpanAccess::new(OwnerId(1), sub_span, false, hole_slice);
+        let sub_access = LoneSpanAccess::new(text, OwnerId(1), sub_span, false, hole_slice);
         let sub_store_ahead = StoreAhead::with_holes(text, hole_slice);
         let mut sub_ext = Vec::new();
         let mut child_needed = Vec::new();
@@ -3997,16 +4033,24 @@ fn update_inline_host_pieces_core(
         let b_lo = info.bounds.start;
         let b_hi = info.bounds.end;
         let p_len = b_hi.saturating_sub(b_lo);
-        let (cur_entry_fusable, cur_entry_attr) = if p_idx > 0 {
+        let (cur_entry_fusable, cur_entry_attr, cur_lead_plain_run) = if p_idx > 0 {
             if let Some(lx) = lexed.get(&(p_idx - 1)) {
-                (lx.ends_with_fusable_atom, lx.ends_with_attr_base)
+                (
+                    lx.ends_with_fusable_atom,
+                    lx.ends_with_attr_base,
+                    lx.ends_with_plain_run,
+                )
             } else if let Some(ref pr) = pieces.piece_at(p_idx - 1).prior {
-                (pr.lex.ends_with_fusable_atom, pr.lex.ends_with_attr_base)
+                (
+                    pr.lex.ends_with_fusable_atom,
+                    pr.lex.ends_with_attr_base,
+                    pr.lex.ends_with_plain_run,
+                )
             } else {
-                (0, None)
+                (0, None, (0, 0))
             }
         } else {
-            (0, None)
+            (0, None, (0, 0))
         };
 
         if let Some((v_owner, v_src, v_tag, v_flag, v_rule, v_mid_rule)) =
@@ -4051,6 +4095,8 @@ fn update_inline_host_pieces_core(
                 pl.entry_fusable_atom = cur_entry_fusable;
                 pl.ends_with_fusable_atom = mid_out_fusable;
                 pl.entry_attr_base = cur_entry_attr;
+                pl.lead_plain_run = cur_lead_plain_run;
+                pl.ends_with_plain_run = (0, 0);
                 lexed.insert(p_idx, std::sync::Arc::new(pl));
             } else {
                 let mut v_lex = PieceInlineLex {
@@ -4075,6 +4121,7 @@ fn update_inline_host_pieces_core(
                     entry_fusable_atom: cur_entry_fusable,
                     ends_with_fusable_atom: mid_out_fusable,
                     entry_attr_base: cur_entry_attr,
+                    lead_plain_run: cur_lead_plain_run,
                     rel_max_read_to: p_len,
                     ..PieceInlineLex::default()
                 };
@@ -4090,6 +4137,7 @@ fn update_inline_host_pieces_core(
                 if let Some(ref next_pr) = pieces.piece_at(p_idx + 1).prior {
                     if next_pr.lex.entry_fusable_atom != mid_out_fusable
                         || next_pr.lex.entry_attr_base.is_some()
+                        || next_pr.lex.lead_plain_run != (0, 0)
                     {
                         woken_a.insert(p_idx + 1);
                     }
@@ -4138,11 +4186,18 @@ fn update_inline_host_pieces_core(
             pl.entry_fusable_atom = cur_entry_fusable;
             pl.ends_with_fusable_atom = if p_len == 0 { cur_entry_fusable } else { 0 };
             pl.entry_attr_base = cur_entry_attr;
+            pl.lead_plain_run = cur_lead_plain_run;
+            pl.ends_with_plain_run = if p_len == 0 {
+                cur_lead_plain_run
+            } else {
+                (0, 0)
+            };
             wake_top_open_closer(p_idx, info.owner, &bra_state, &mut woken_a);
             if p_idx + 1 < count {
                 if let Some(ref next_pr) = pieces.piece_at(p_idx + 1).prior {
                     if next_pr.lex.entry_fusable_atom != pl.ends_with_fusable_atom
                         || next_pr.lex.entry_attr_base.is_some()
+                        || next_pr.lex.lead_plain_run != pl.ends_with_plain_run
                     {
                         woken_a.insert(p_idx + 1);
                     }
@@ -4320,7 +4375,11 @@ fn update_inline_host_pieces_core(
         let mut veiled_to_rel = p_len;
         let mut max_read_to = b_hi;
         let mut exhausted_to_end = false;
-        let mut plain_run = (0u8, 0usize);
+        let mut plain_run = if start_pos > b_lo {
+            (0u8, 0usize)
+        } else {
+            cur_lead_plain_run
+        };
         let mut next_ord = 0u32;
         let mut sink = InlineSink::default();
 
@@ -6389,11 +6448,21 @@ fn update_inline_host_pieces_core(
             };
             wake_unveiled_span(uncov_lo, old_end_idx, &mut woken_a);
         }
+        let ends_with_plain_run = if tail_veiled_events.is_empty()
+            && veiled_to_rel == p_len
+            && plain_run.1 > 0
+            && table.piece_has_inline_stops(ByteMask::of(core::slice::from_ref(&plain_run.0)))
+        {
+            plain_run
+        } else {
+            (0, 0)
+        };
         wake_top_open_closer(p_idx, info.owner, &next_bra_state, &mut woken_a);
         if p_idx + 1 < count {
             if let Some(ref next_pr) = pieces.piece_at(p_idx + 1).prior {
                 if next_pr.lex.entry_fusable_atom != ends_with_fusable_atom
                     || next_pr.lex.entry_attr_base != ends_with_attr_base
+                    || next_pr.lex.lead_plain_run != ends_with_plain_run
                 {
                     woken_a.insert(p_idx + 1);
                 }
@@ -6431,10 +6500,12 @@ fn update_inline_host_pieces_core(
             exit_bras: next_bra_state,
             entry_fusable_atom: cur_entry_fusable,
             entry_attr_base: cur_entry_attr,
+            lead_plain_run: cur_lead_plain_run,
             rel_max_read_to: max_read_to.saturating_sub(b_lo),
             exhausted_to_end: exhausted_to_end || max_read_to >= host.end,
             ends_with_fusable_atom,
             ends_with_attr_base,
+            ends_with_plain_run,
             veiled_to_rel,
             veiled_owner,
             veil_source_owner,
@@ -6468,6 +6539,13 @@ fn update_inline_host_pieces_core(
         relexed_owners.insert(pieces.piece_at(c_idx).owner);
     }
 
+    let mut post_wake_spans: Vec<core::ops::Range<usize>> = Vec::new();
+    let mut push_post_wake = |lo: usize, hi_excl: usize| {
+        let clamped_hi = hi_excl.min(count);
+        if lo < clamped_hi {
+            post_wake_spans.push(lo..clamped_hi);
+        }
+    };
     for (&c_idx, c_lex) in &lexed {
         let c_info = pieces.piece_at(c_idx);
         if let Some(ref prior) = c_info.prior {
@@ -6476,7 +6554,8 @@ fn update_inline_host_pieces_core(
             cross_unclosed_map.entry(c_idx).or_default();
             // Wake any opener piece that previously paired with `c_idx`!
             for old_cb in &prior.lex.cross_closes {
-                if let Some(o_idx) = pieces.piece_index_of_owner(old_cb.open_owner) {
+                let o_idx_opt = pieces.piece_index_of_owner(old_cb.open_owner);
+                if let Some(o_idx) = o_idx_opt {
                     cross_opens_map.entry(o_idx).or_insert_with(|| {
                         if lexed.contains_key(&o_idx) {
                             Vec::new()
@@ -6492,6 +6571,24 @@ fn update_inline_host_pieces_core(
                     });
                 } else {
                     push_external_owner(external_owners, old_cb.open_owner);
+                }
+                let old_mode = state_post_text_mode(table, old_cb.state);
+                if old_mode != PostTextMode::DecodedInline {
+                    let still_same = o_idx_opt.is_some()
+                        && c_lex.cross_closes.iter().any(|cb| {
+                            cb.open_owner == old_cb.open_owner
+                                && cb.open_ord == old_cb.open_ord
+                                && cb.suffix_end_rel == old_cb.suffix_end_rel
+                                && state_post_text_mode(table, cb.state) == old_mode
+                        });
+                    if !still_same {
+                        let wake_lo = o_idx_opt.map_or(0, |oi| oi + 1);
+                        let old_end_abs = (c_info.bounds.start + old_cb.suffix_end_rel)
+                            .saturating_sub(1)
+                            .min(host.end.saturating_sub(1));
+                        let end_i = c_idx.max(pieces.piece_index_of_offset(old_end_abs));
+                        push_post_wake(wake_lo, end_i + 1);
+                    }
                 }
             }
             for &(old_o_owner, _) in &prior.lex.cross_unres_aims {
@@ -6716,8 +6813,9 @@ fn update_inline_host_pieces_core(
         }
     }
 
-    let mut opaque_post_wakes: Vec<usize> = Vec::new();
-    let post_wake_mask = table.post_wake_mask();
+    let mut retired_bras: Vec<RetiredBraSpan> = Vec::new();
+    pieces.collect_retired_bra_spans(&mut retired_bras);
+
     for (&o_idx, opens) in &mut cross_opens_map {
         opens.sort_by_key(|x| x.local_ord);
         dedup_keep_last(opens, |x| x.local_ord);
@@ -6728,13 +6826,20 @@ fn update_inline_host_pieces_core(
             .map_or(&[][..], |pr| pr.cross_bra_opens.as_slice());
         let mut wake_span_end: Option<usize> = None;
         for co in opens.iter() {
-            if state_post_text_mode(table, co.state) == PostTextMode::Opaque {
-                let was_opaque = find_cross_open(old_opens, co.local_ord).is_some_and(|old| {
+            let co_mode = state_post_text_mode(table, co.state);
+            if co_mode != PostTextMode::DecodedInline {
+                let was_same_ctx = find_cross_open(old_opens, co.local_ord).is_some_and(|old| {
                     old.close_owner == co.close_owner
                         && old.end_owner == co.end_owner
-                        && state_post_text_mode(table, old.state) == PostTextMode::Opaque
+                        && state_post_text_mode(table, old.state) == co_mode
+                }) || retired_bras.iter().any(|r_item| {
+                    r_item.open_owner == o_info.owner
+                        && r_item.open_ord == co.local_ord
+                        && r_item.close_owner == co.close_owner
+                        && r_item.end_owner == co.end_owner
+                        && state_post_text_mode(table, r_item.state) == co_mode
                 });
-                if !was_opaque {
+                if !was_same_ctx {
                     let end_o = co.end_owner.unwrap_or(co.close_owner);
                     if let Some(end_i) = pieces.piece_index_of_owner(end_o) {
                         wake_span_end = Some(wake_span_end.map_or(end_i, |cur| cur.max(end_i)));
@@ -6743,13 +6848,14 @@ fn update_inline_host_pieces_core(
             }
         }
         for old in old_opens {
-            if state_post_text_mode(table, old.state) == PostTextMode::Opaque {
-                let still_opaque = find_cross_open(opens, old.local_ord).is_some_and(|co| {
+            let old_mode = state_post_text_mode(table, old.state);
+            if old_mode != PostTextMode::DecodedInline {
+                let still_same_ctx = find_cross_open(opens, old.local_ord).is_some_and(|co| {
                     co.close_owner == old.close_owner
                         && co.end_owner == old.end_owner
-                        && state_post_text_mode(table, co.state) == PostTextMode::Opaque
+                        && state_post_text_mode(table, co.state) == old_mode
                 });
-                if !still_opaque {
+                if !still_same_ctx {
                     let end_o = old.end_owner.unwrap_or(old.close_owner);
                     let end_i = pieces
                         .piece_index_of_owner(end_o)
@@ -6759,13 +6865,7 @@ fn update_inline_host_pieces_core(
             }
         }
         if let Some(end_i) = wake_span_end {
-            if o_idx < end_i.min(count.saturating_sub(1)) {
-                pieces.collect_token_pieces(
-                    (o_idx + 1)..(end_i + 1).min(count),
-                    post_wake_mask,
-                    &mut opaque_post_wakes,
-                );
-            }
+            push_post_wake(o_idx + 1, end_i + 1);
         }
         if let std::collections::btree_map::Entry::Vacant(e) = lexed.entry(o_idx) {
             let same = o_info
@@ -6778,6 +6878,43 @@ fn update_inline_host_pieces_core(
                     woken_b.insert(o_idx);
                 }
             }
+        }
+    }
+    for r_item in &retired_bras {
+        let old_mode = state_post_text_mode(table, r_item.state);
+        if old_mode != PostTextMode::DecodedInline {
+            let still_same = pieces
+                .piece_index_of_owner(r_item.open_owner)
+                .and_then(|oi| cross_opens_map.get(&oi))
+                .and_then(|opens| find_cross_open(opens, r_item.open_ord))
+                .is_some_and(|co| {
+                    co.close_owner == r_item.close_owner
+                        && co.end_owner == r_item.end_owner
+                        && state_post_text_mode(table, co.state) == old_mode
+                });
+            if !still_same {
+                push_post_wake(r_item.fallback_span.start, r_item.fallback_span.end);
+            }
+        }
+    }
+
+    let mut opaque_post_wakes: Vec<usize> = Vec::new();
+    let post_wake_mask = table.post_wake_mask();
+    if !post_wake_spans.is_empty() {
+        post_wake_spans.sort_by_key(|sp| (sp.start, sp.end));
+        let mut coalesced_wakes: Vec<core::ops::Range<usize>> =
+            Vec::with_capacity(post_wake_spans.len());
+        for sp in post_wake_spans {
+            if let Some(last) = coalesced_wakes.last_mut() {
+                if sp.start <= last.end {
+                    last.end = last.end.max(sp.end);
+                    continue;
+                }
+            }
+            coalesced_wakes.push(sp);
+        }
+        for sp in coalesced_wakes {
+            pieces.collect_token_pieces(sp, post_wake_mask, &mut opaque_post_wakes);
         }
     }
     for (&o_idx, unres) in &mut cross_unres_map {
@@ -8567,8 +8704,7 @@ fn update_inline_host_pieces_core(
             let src_start = pieces.piece_at(src_idx).bounds.start;
             let veil_end = src_start + src_lx.veiled_to_rel;
             for plan in list {
-                if plan.init_unveiled
-                    && plan.rel_span.start < plan.rel_span.end
+                if plan.rel_span.start < plan.rel_span.end
                     && plan.rel_span.end < count
                     && pieces.piece_at(plan.rel_span.end).bounds.start <= veil_end
                 {
@@ -10223,11 +10359,10 @@ fn update_inline_host_pieces_core(
                 if plan.rel_span.end < count
                     && pieces.piece_at(plan.rel_span.end).bounds.start <= veil_end
                 {
-                    if final_indices.range(plan.rel_span.clone()).next().is_none() {
-                        folds.push(plan);
-                    } else if plan.init_unveiled {
-                        let mut sub_s = plan.rel_span.start;
-                        for &hit in final_indices.range(plan.rel_span.clone()) {
+                    let mut sub_s = plan.rel_span.start;
+                    for &hit in final_indices.range(plan.rel_span.clone()) {
+                        let stamped_mid = lexed.get(&hit).is_some_and(|lx| lx.is_veiled_middle);
+                        if stamped_mid {
                             if sub_s < hit {
                                 folds.push(VeilFoldPlan {
                                     rel_span: sub_s..hit,
@@ -10236,12 +10371,12 @@ fn update_inline_host_pieces_core(
                             }
                             sub_s = hit + 1;
                         }
-                        if sub_s < plan.rel_span.end {
-                            folds.push(VeilFoldPlan {
-                                rel_span: sub_s..plan.rel_span.end,
-                                ..plan
-                            });
-                        }
+                    }
+                    if sub_s < plan.rel_span.end {
+                        folds.push(VeilFoldPlan {
+                            rel_span: sub_s..plan.rel_span.end,
+                            ..plan
+                        });
                     }
                 }
             }

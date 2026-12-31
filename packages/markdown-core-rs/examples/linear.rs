@@ -79,6 +79,12 @@ const SHAPES: &[Shape] = &[
     ("titled-definitions", 1_000, |n| {
         "[a]: u \"t\" {.c}\n".repeat(n)
     }),
+    ("tail-attribute-braces", 2_000, |n| {
+        format!("# {} bad }}\n", "{a=\"x".repeat(n))
+    }),
+    ("tail-attribute-unquoted", 2_000, |n| {
+        format!("# {} bad }}\n", "{a={b=".repeat(n))
+    }),
 ];
 
 /// What is counted: `source` parsed and dropped.

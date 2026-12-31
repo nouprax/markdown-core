@@ -1431,35 +1431,46 @@ impl TextStore {
         (self.closer_stats(bounds).bits & CloserMask::QUOTE_CHAR) != 0
     }
 
-    /// Finds the rightmost `{` in `[floor, before)` in `O(log n)` by skipping
-    /// subtrees without `CloserMask::OPEN_BRACE`.
-    pub fn rfind_open_brace(&self, floor: usize, before: usize) -> Option<usize> {
+    /// Walks leaf byte slices intersecting `[floor, before)` right-to-left whose leaf holds at
+    /// least one bit of `need`, skipping `need`-free subtrees in `O(log n)` with zero heap
+    /// allocations while accumulating the [`CloserMask`] of all bytes in `(chunk_end, before)`.
+    pub fn walk_leaves_back(
+        &self,
+        floor: usize,
+        before: usize,
+        need: CloserMask,
+        mut on_chunk: impl FnMut(usize, &[u8], CloserMask) -> Walk,
+    ) {
         let end = before.min(self.len_bytes());
-        if floor >= end {
-            return None;
+        if floor >= end || need.0 == 0 {
+            return;
         }
-        let end_place = self
+        if self
             .tree
-            .seek(|sum: &OffsetSum| sum.0 >= end)
-            .map_or(self.tree.count(), |p| p.index + 1);
-        let prefix = self.tree.prefix(end_place);
-        if prefix
             .stats()
-            .is_none_or(|s| (s.closer.bits & CloserMask::OPEN_BRACE) == 0)
+            .is_none_or(|s| (s.closer.bits & need.0) == 0)
         {
-            return None;
+            return;
         }
-        let mut rem_end = prefix.stats().map_or(0, |s| s.bytes);
-        let mut found: Option<usize> = None;
-        prefix.walk_back(prefix.count(), &mut |visit| match visit {
+        let (end_place, mut rem_end) = match self.tree.seek(|sum: &OffsetSum| sum.0 >= end) {
+            Some(p) => (p.index + 1, p.before.0 + p.item.data.len()),
+            None => (self.tree.count(), self.len_bytes()),
+        };
+        let mut after_bits = 0u16;
+        self.tree.walk_back(end_place, &mut |visit| match visit {
             Visit::Tree { stats, .. } => {
                 let sub_start = rem_end.saturating_sub(stats.bytes);
                 if rem_end <= floor {
                     return Walk::Stop;
                 }
-                if (stats.closer.bits & CloserMask::OPEN_BRACE) != 0 {
+                if (stats.closer.bits & need.0) != 0 {
                     Walk::Open
                 } else {
+                    if sub_start >= floor && rem_end <= end {
+                        after_bits |= stats.closer.bits;
+                    } else if (stats.closer.bits & !after_bits) != 0 {
+                        return Walk::Open;
+                    }
                     rem_end = sub_start;
                     Walk::Pass
                 }
@@ -1469,20 +1480,45 @@ impl TextStore {
                 if rem_end <= floor {
                     return Walk::Stop;
                 }
-                if (item.stats.closer.bits & CloserMask::OPEN_BRACE) != 0 {
-                    let lo = floor.saturating_sub(item_start);
-                    let hi = end.saturating_sub(item_start).min(item.data.len());
-                    if lo < hi {
-                        if let Some(rel) = item.data[lo..hi].iter().rposition(|&b| b == b'{') {
-                            found = Some(item_start + lo + rel);
-                            return Walk::Stop;
-                        }
+                let lo = floor.saturating_sub(item_start).min(item.data.len());
+                let hi = end.saturating_sub(item_start).min(item.data.len());
+                if lo < hi {
+                    let slice = &item.data[lo..hi];
+                    let has_need = (item.stats.closer.bits & need.0) != 0;
+                    if has_need
+                        && on_chunk(item_start + lo, slice, CloserMask(after_bits)) == Walk::Stop
+                    {
+                        return Walk::Stop;
+                    }
+                    if lo == 0 && hi == item.data.len() {
+                        after_bits |= item.stats.closer.bits;
+                    } else if (item.stats.closer.bits & !after_bits) != 0 {
+                        after_bits |= scan_closer_bits_until(slice, slice.len());
                     }
                 }
                 rem_end = item_start;
                 Walk::Pass
             }
         });
+    }
+
+    /// Finds the rightmost `{` in `[floor, before)` in `O(log n)` by skipping
+    /// subtrees without `CloserMask::OPEN_BRACE` (`0` heap allocations).
+    pub fn rfind_open_brace(&self, floor: usize, before: usize) -> Option<usize> {
+        let mut found = None;
+        self.walk_leaves_back(
+            floor,
+            before,
+            CloserMask(CloserMask::OPEN_BRACE),
+            |base, slice, _| {
+                if let Some(rel) = slice.iter().rposition(|&b| b == b'{') {
+                    found = Some(base + rel);
+                    Walk::Stop
+                } else {
+                    Walk::Pass
+                }
+            },
+        );
         found
     }
 
@@ -2859,6 +2895,18 @@ impl<'a> RopeCursor<'a> {
         let back_pos = offset - 1;
         let found_byte = self.store.byte_at(back_pos)?;
         Some((back_pos, found_byte))
+    }
+
+    /// Returns the starting byte offset of the whole UTF-8 scalar immediately preceding `offset`
+    /// across any intervening holes, provided the full scalar lies at or after `floor`.
+    pub fn prev_char_pos_before(&self, floor: usize, offset: usize) -> Option<usize> {
+        let (mut pos, mut b) = self.prev_pos_before(floor, offset)?;
+        while (b & 0xC0) == 0x80 {
+            let (prev_p, prev_b) = self.prev_pos_before(floor, pos)?;
+            pos = prev_p;
+            b = prev_b;
+        }
+        Some(pos)
     }
 
     pub fn prev_char_at(&self, floor: usize, mut offset: usize) -> Option<char> {

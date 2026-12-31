@@ -528,19 +528,19 @@ impl PhaseTable {
             return false;
         }
         let doc_len = store.len_bytes();
-        let mut pos = store.next_line_end(line_no_eol);
+        let pos = store.next_line_end(line_no_eol);
         if pos >= doc_len {
             return false;
         }
-        let lim = (pos + 64).min(doc_len);
-        while pos < lim
-            && store
-                .byte_at(pos)
-                .is_some_and(|b| self.cont_prefix_mask.has(b))
-        {
-            pos += 1;
+        let next_end = store.next_line_end(pos).min(doc_len);
+        let mut cur = store.cursor_in(crate::ast::Bounds::new(pos, next_end));
+        while cur.peek().is_some_and(|b| self.cont_prefix_mask.has(b)) {
+            cur.step(1);
         }
-        self.prose_fold_checks.iter().any(|check| check(store, pos))
+        let check_pos = cur.pos();
+        self.prose_fold_checks
+            .iter()
+            .any(|check| check(store, check_pos))
     }
 
     #[must_use]

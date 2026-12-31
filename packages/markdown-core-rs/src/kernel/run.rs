@@ -265,7 +265,7 @@ type FinishedSkeleton = (
 
 impl<'a> Kernel<'a> {
     pub fn new(text: &'a TextStore, table: &'a PhaseTable, piece_bounds: Bounds) -> Self {
-        Self::from_mem(text, table, piece_bounds, KernelMem::default())
+        Self::from_mem(text, table, piece_bounds, KernelMem::default(), false)
     }
 
     fn from_mem(
@@ -273,6 +273,7 @@ impl<'a> Kernel<'a> {
         table: &'a PhaseTable,
         piece_bounds: Bounds,
         mut mem: KernelMem,
+        keep_line_tail: bool,
     ) -> Self {
         mem.stack.clear();
         mem.stack_flows.clear();
@@ -288,7 +289,7 @@ impl<'a> Kernel<'a> {
         mem.blank_at_depth.push(false);
         mem.headed_at_depth.clear();
         mem.headed_at_depth.push(false);
-        mem.barren.clear();
+        mem.barren.clear_for_piece(keep_line_tail);
         mem.tape.reset(piece_bounds, text.len_bytes());
         mem.emitted_defs.clear();
         mem.sink.clear();
@@ -3370,8 +3371,14 @@ impl<'a> Kernel<'a> {
                 let reaches_line_end = line0_no_eol.saturating_sub(cur_from) <= most_prose
                     || (has_tail_mark
                         && self
-                            .table
-                            .find_tail_open(self.text, cur_from, line0_no_eol, slice_st.rule)
+                            .barren
+                            .find_tail_open_cached(
+                                self.table,
+                                self.text,
+                                cur_from,
+                                line0_no_eol,
+                                slice_st.rule,
+                            )
                             .is_some_and(|open_pos| open_pos <= cur_from));
                 if has_tail_mark && reaches_line_end {
                     if let Some(ctx_fn) = prior_prose_ctx {
@@ -4079,12 +4086,14 @@ impl PieceScanner {
             table,
             Bounds::new(piece_start, doc_len),
             core::mem::take(&mut self.main_mem),
+            !entry.slice.is_line_start(),
         );
         let mut probe_kernel = Kernel::from_mem(
             text,
             table,
             Bounds::new(0, 0),
             core::mem::take(&mut self.probe_mem),
+            false,
         );
         main_kernel.set_slice_limits(Some(limits));
         if let Some(hook) = hooks.container_run_end {

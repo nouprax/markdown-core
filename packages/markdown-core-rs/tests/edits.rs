@@ -7719,3 +7719,200 @@ fn veiled_middle_piece_clears_prior_cross_delim_opener() {
         .unwrap();
     }
 }
+
+#[test]
+fn tail_attributes_and_block_ids_have_no_candidate_or_horizon_caps() {
+    let codex_doc = format!("# {{key=\"{}{}\"}}\n", "x{".repeat(4), "b".repeat(1200));
+    let wide_quoted = format!(
+        "# {} {{key=\"{}{}\" .cls #anc}}\n",
+        "word ".repeat(320),
+        "x{".repeat(40),
+        "b".repeat(1400)
+    );
+    let wide_squote = format!(
+        "# {} {{key='{}{}'}}\n",
+        "word ".repeat(300),
+        "x{".repeat(32),
+        "b".repeat(1200)
+    );
+    let wide_unquoted = format!(
+        "# {} {{key={}{}}}\n",
+        "word ".repeat(300),
+        "x{".repeat(32),
+        "b".repeat(1200)
+    );
+    let quote_alias = format!(
+        "# {} {{a=\" {{b='\"}}{}'}}\n",
+        "word ".repeat(300),
+        "b".repeat(1200)
+    );
+    let deep_setext = format!(
+        "{}{} {{key=\"{}{}\"}}\n{}===\n",
+        "> ".repeat(40),
+        "word ".repeat(300),
+        "x{".repeat(20),
+        "b".repeat(1200),
+        "> ".repeat(40),
+    );
+    let wide_block_id = format!("{} #{}#\n", "word ".repeat(320), "a".repeat(400));
+    let adv_dquote = format!("# {} bad }}\n", "{a=\"x".repeat(96));
+    let adv_unq = format!("# {} bad }}\n", "{a={b=".repeat(96));
+
+    for doc in [
+        &codex_doc,
+        &wide_quoted,
+        &wide_squote,
+        &wide_unquoted,
+        &quote_alias,
+        &deep_setext,
+        &wide_block_id,
+        &adv_dquote,
+        &adv_unq,
+    ] {
+        assert_eq!(markdown_core::parse(doc), baseline_parse(doc));
+        let session = Session::open(doc, DialectProfile::core()).expect("open tail doc");
+        let snap = session.snapshot();
+        assert_eq!(snap.materialize_ast(), baseline_parse(doc));
+        checks::check_nodes(doc, &snap);
+        checks::check_tokens(doc, &snap);
+    }
+
+    for doc in [&codex_doc, &wide_quoted, &wide_unquoted, &wide_block_id] {
+        let tail_close = doc.len() - 2;
+        let mid_pos = doc.len() / 2;
+        for short in [false, true] {
+            check_trace(
+                doc,
+                &[
+                    FuzzStep::Lone(Edit::delete(tail_close, tail_close + 1)),
+                    FuzzStep::Lone(Edit::insert(tail_close, &doc[tail_close..tail_close + 1])),
+                    FuzzStep::Lone(Edit::insert(mid_pos, "z")),
+                    FuzzStep::Lone(Edit::delete(mid_pos, mid_pos + 1)),
+                ],
+                short,
+            )
+            .unwrap();
+        }
+    }
+}
+
+#[test]
+fn unicode_label_subhost_email_and_link_wake_invariants() {
+    let wide_alt_doc = format!(
+        "{}![#标签 1](a.png) ![#标签 说明](a.png) ![😀 1](a.png)\n",
+        "word ".repeat(300)
+    );
+    let cases = [
+        "![#标签 1](a.png)\n",
+        "![#标签 说明](a.png)\n",
+        "![#标签|100x200](a.png)\n",
+        "![😀 1](a.png)\n",
+        "![😀|80](a.png)\n",
+        "![*标签*100](a.png)\n",
+        "![*标签*|100](a.png)\n",
+        ":x[me@example.com]\n",
+        ":x[mail me@example.com]\n",
+        ":^[me@example.com]\n",
+        ":x[$a$ me@example.com]\n",
+        wide_alt_doc.as_str(),
+    ];
+    for case in cases {
+        assert_eq!(markdown_core::parse(case), baseline_parse(case));
+        let session = Session::open(case, DialectProfile::core()).expect("open case");
+        let snap = session.snapshot();
+        assert_eq!(snap.materialize_ast(), baseline_parse(case));
+        checks::check_nodes(case, &snap);
+        checks::check_tokens(case, &snap);
+    }
+
+    let link_doc = "[contact\nme@example.com\n](/u)";
+    let close_at = link_doc.find("](/u)").expect("close bracket");
+    let dual_doc = "lead\n[\nme@example.com\n](/u)";
+    let open_line_at = dual_doc.find("[\n").expect("open line");
+    let close_line_at = dual_doc.find("](/u)").expect("close line");
+    let ref_doc = "[contact\nme@example.com\n][ref]\n\n[ref]: /u\n";
+    let def_at = ref_doc.find("[ref]: /u\n").expect("def line");
+    for short in [false, true] {
+        check_trace(
+            link_doc,
+            &[
+                FuzzStep::Lone(Edit::delete(0, 1)),
+                FuzzStep::Lone(Edit::insert(0, "[")),
+                FuzzStep::Lone(Edit::insert(1, "\n\n")),
+                FuzzStep::Lone(Edit::delete(1, 3)),
+                FuzzStep::Lone(Edit::delete(close_at, close_at + 1)),
+                FuzzStep::Lone(Edit::insert(close_at, "]")),
+                FuzzStep::Dual(Edit::delete(0, 1), Edit::delete(close_at, close_at + 1)),
+                FuzzStep::Dual(Edit::insert(0, "["), Edit::insert(close_at - 1, "]")),
+            ],
+            short,
+        )
+        .unwrap();
+        check_trace(
+            dual_doc,
+            &[
+                FuzzStep::Dual(
+                    Edit::delete(open_line_at, open_line_at + 2),
+                    Edit::delete(close_line_at, dual_doc.len()),
+                ),
+                FuzzStep::Dual(
+                    Edit::insert(open_line_at, "[\n"),
+                    Edit::insert(close_line_at - 2, "](/u)"),
+                ),
+            ],
+            short,
+        )
+        .unwrap();
+        check_trace(
+            ref_doc,
+            &[
+                FuzzStep::Lone(Edit::delete(def_at, ref_doc.len())),
+                FuzzStep::Lone(Edit::insert(def_at, "[ref]: /u\n")),
+            ],
+            short,
+        )
+        .unwrap();
+        check_trace(
+            &wide_alt_doc,
+            &[
+                FuzzStep::Lone(Edit::insert(10, "x")),
+                FuzzStep::Lone(Edit::delete(10, 11)),
+            ],
+            short,
+        )
+        .unwrap();
+    }
+
+    let short_open_doc = "[😀😀]=$$$1$";
+    for short in [false, true] {
+        let short_session = open(short_open_doc, DialectProfile::core(), short);
+        let short_snap = short_session.snapshot();
+        assert_eq!(short_snap.materialize_ast(), baseline_parse(short_open_doc));
+        checks::check_nodes(short_open_doc, &short_snap);
+        checks::check_tokens(short_open_doc, &short_snap);
+    }
+
+    let list_atx_doc = "-\n\n#i";
+    let cite_doc = "k [@ko Deep \\| a| b || d \\| e 👦o]()t+1$` ";
+    let after_ko = cite_doc.find("@ko").expect("ko") + 3;
+    for short in [false, true] {
+        check_trace(
+            list_atx_doc,
+            &[
+                FuzzStep::Lone(Edit::insert(list_atx_doc.len(), "# ")),
+                FuzzStep::Lone(Edit::delete(list_atx_doc.len(), list_atx_doc.len() + 2)),
+            ],
+            short,
+        )
+        .unwrap();
+        check_trace(
+            cite_doc,
+            &[
+                FuzzStep::Lone(Edit::insert(after_ko, "`")),
+                FuzzStep::Lone(Edit::delete(after_ko, after_ko + 1)),
+            ],
+            short,
+        )
+        .unwrap();
+    }
+}

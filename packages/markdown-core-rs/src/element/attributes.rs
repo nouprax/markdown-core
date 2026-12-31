@@ -7,7 +7,9 @@ use crate::kernel::probe::{
     InlineOutcome, InlineProbe, LowerView, SemanticHooks,
 };
 use crate::text::TextStore;
-use crate::util::parts::{scan_attributes, scan_attributes_cur, trim_end_spaces_tabs, ParsedAttrs};
+use crate::util::parts::{
+    locate_tail_attributes, scan_attributes, scan_attributes_cur, trim_end_spaces_tabs, ParsedAttrs,
+};
 
 pub const SPEC: ElementSpec = ElementSpec {
     id: RuleId::ATTRIBUTES_INLINE,
@@ -49,53 +51,8 @@ const fn veto_attr_cut(
 }
 
 fn find_tail_attr_open(store: &TextStore, from: usize, line_no_eol: usize) -> Option<usize> {
-    let trim_e = trim_end_spaces_tabs(store, from, line_no_eol);
-    if trim_e <= from || store.byte_at(trim_e - 1) != Some(b'}') {
-        return None;
-    }
-    if has_odd_prior_slashes(store, from, trim_e - 1) {
-        return None;
-    }
-
     let line_s = store.line_start_from(from);
-    let mut search_hi = trim_e - 1;
-    let has_quotes = store.has_quote_in(Bounds::new(line_s, trim_e));
-    let mut cand_open: Option<usize> = None;
-    let mut attempts = 0usize;
-
-    while let Some(brace_at) = store.rfind_open_brace(line_s, search_hi) {
-        if !has_odd_prior_slashes(store, line_s, brace_at) {
-            if cand_open.is_none() {
-                cand_open = Some(brace_at);
-            }
-            if !has_quotes {
-                return Some(brace_at);
-            }
-            let cur = store.cursor_in(Bounds::new(brace_at, trim_e));
-            if scan_attributes_cur(&cur, brace_at, trim_e, false).is_ok_and(|p| p.end_pos == trim_e)
-            {
-                return Some(brace_at);
-            }
-            attempts += 1;
-            if attempts >= 4 {
-                break;
-            }
-        }
-        if brace_at <= line_s {
-            break;
-        }
-        search_hi = brace_at;
-    }
-    cand_open
-}
-
-fn has_odd_prior_slashes(store: &TextStore, floor: usize, mut pos: usize) -> bool {
-    let mut slashes = 0usize;
-    while pos > floor && store.byte_at(pos - 1) == Some(b'\\') {
-        slashes += 1;
-        pos -= 1;
-    }
-    slashes % 2 == 1
+    locate_tail_attributes(store, line_s, line_no_eol).map(|(brace_pos, _)| brace_pos)
 }
 
 fn peel_line_tail_attributes(
@@ -103,36 +60,13 @@ fn peel_line_tail_attributes(
     content_start: usize,
     line_end_no_eol: usize,
 ) -> Option<(usize, usize, ParsedAttrs)> {
-    let trimmed_end = trim_end_spaces_tabs(store, content_start, line_end_no_eol);
-    if trimmed_end <= content_start || store.byte_at(trimmed_end - 1) != Some(b'}') {
+    let (brace_pos, trimmed_end) = locate_tail_attributes(store, content_start, line_end_no_eol)?;
+    let parsed = scan_attributes(store, brace_pos, trimmed_end, true).ok()?;
+    if parsed.end_pos != trimmed_end {
         return None;
     }
-    let mut candidates: Vec<usize> = Vec::new();
-    let mut search_before = trimmed_end - 1;
-    while let Some(brace_pos) = store.rfind_open_brace(content_start, search_before) {
-        if !has_odd_prior_slashes(store, content_start, brace_pos) {
-            candidates.push(brace_pos);
-            let after_ws_or_start = brace_pos == content_start
-                || matches!(store.byte_at(brace_pos - 1), Some(b' ' | b'\t'));
-            if after_ws_or_start && !store.has_quote_in(Bounds::new(brace_pos + 1, trimmed_end - 1))
-            {
-                break;
-            }
-        }
-        if brace_pos <= content_start {
-            break;
-        }
-        search_before = brace_pos;
-    }
-    for &pos in candidates.iter().rev() {
-        if let Ok(parsed) = scan_attributes(store, pos, trimmed_end, true) {
-            if parsed.end_pos == trimmed_end {
-                let text_end = trim_end_spaces_tabs(store, content_start, pos);
-                return Some((text_end, pos, parsed));
-            }
-        }
-    }
-    None
+    let text_end = trim_end_spaces_tabs(store, content_start, brace_pos);
+    Some((text_end, brace_pos, parsed))
 }
 
 fn peel_line_tail(
