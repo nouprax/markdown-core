@@ -523,13 +523,16 @@ fn run_attributes_cur<S: AttrScanSink>(
     start: usize,
     limit: usize,
     one_line: bool,
+    require_close_brace: bool,
     sink: &mut S,
 ) -> Result<usize, Miss> {
     let mut cur = base_cur.with_bounds(Bounds::new(start, limit));
-    if cur.peek() != Some(b'{') {
-        return Err(Miss::Refused { at: start });
+    if require_close_brace {
+        if cur.peek() != Some(b'{') {
+            return Err(Miss::Refused { at: start });
+        }
+        cur.step(1);
     }
-    cur.step(1);
 
     loop {
         if !sink.enter_top(cur.pos()) {
@@ -553,10 +556,18 @@ fn run_attributes_cur<S: AttrScanSink>(
         }
 
         let Some(byte) = cur.peek() else {
-            return Err(Miss::Exhausted { read_to: cur.pos() });
+            return if require_close_brace {
+                Err(Miss::Exhausted { read_to: cur.pos() })
+            } else {
+                Ok(cur.pos())
+            };
         };
         if byte == b'}' {
-            return Ok(cur.pos() + 1);
+            return Ok(if require_close_brace {
+                cur.pos() + 1
+            } else {
+                cur.pos()
+            });
         }
 
         if byte == b'#' || byte == b'.' {
@@ -601,6 +612,13 @@ fn run_attributes_cur<S: AttrScanSink>(
         };
 
         let val = match cur.peek() {
+            None if !require_close_brace => {
+                if S::COLLECT {
+                    "true".to_string()
+                } else {
+                    String::new()
+                }
+            }
             None => return Err(Miss::Exhausted { read_to: cur.pos() }),
             Some(b'=') => {
                 if S::COLLECT {
@@ -750,7 +768,24 @@ pub fn scan_attributes_cur(
     one_line: bool,
 ) -> Result<ParsedAttrs, Miss> {
     let mut sink = BuildAttrsSink::default();
-    let end_pos = run_attributes_cur(base_cur, start, limit, one_line, &mut sink)?;
+    let end_pos = run_attributes_cur(base_cur, start, limit, one_line, true, &mut sink)?;
+    Ok(sink.into_parsed(end_pos))
+}
+
+/// Scans a token-aligned interior slice `[start, limit)` of an attribute body without requiring
+/// enclosing `{` / `}` braces, sharing the single [`run_attributes_cur`] parser.
+///
+/// # Errors
+///
+/// Returns [`Miss`] if any token in `[start, limit)` is malformed.
+pub fn scan_attributes_slice_cur(
+    base_cur: &RopeCursor<'_>,
+    start: usize,
+    limit: usize,
+    one_line: bool,
+) -> Result<ParsedAttrs, Miss> {
+    let mut sink = BuildAttrsSink::default();
+    let end_pos = run_attributes_cur(base_cur, start, limit, one_line, false, &mut sink)?;
     Ok(sink.into_parsed(end_pos))
 }
 
@@ -839,7 +874,7 @@ impl TailAttrMemo {
     fn reaches_end(&mut self, base_cur: &RopeCursor<'_>, start: usize) -> bool {
         self.seen_top.clear();
         self.seen_unq.clear();
-        if run_attributes_cur(base_cur, start, self.trim_e, true, self)
+        if run_attributes_cur(base_cur, start, self.trim_e, true, true, self)
             .is_ok_and(|end_pos| end_pos == self.trim_e)
         {
             return true;
@@ -1667,7 +1702,8 @@ pub fn scan_autolink_inner_cur(
     }
 }
 
-/// True when `pos` lies inside a `<![CDATA[` opener prefix or `</name>` HTML closing marker.
+/// True when `pos` lies inside a multi-byte HTML opener or closer (`<!--`, `-->`, `<?`, `?>`,
+/// `<![CDATA[`, `]]>`, or `</name>`).
 #[must_use]
 pub fn veto_html_cut_at(store: &TextStore, from: usize, line_no_eol: usize, pos: usize) -> bool {
     if pos <= from || pos >= line_no_eol {
@@ -1694,7 +1730,26 @@ pub fn veto_html_cut_at(store: &TextStore, from: usize, line_no_eol: usize, pos:
     if rel_pos == 0 || rel_pos >= slice.len() {
         return false;
     }
+    let prev1 = slice[rel_pos - 1];
     let cur_b = slice[rel_pos];
+    let prev2 = if rel_pos >= 2 { slice[rel_pos - 2] } else { 0 };
+    let prev3 = if rel_pos >= 3 { slice[rel_pos - 3] } else { 0 };
+    let next1 = if rel_pos + 1 < slice.len() {
+        slice[rel_pos + 1]
+    } else {
+        0
+    };
+    if (prev1 == b'<' && matches!(cur_b, b'!' | b'?' | b'/'))
+        || (prev1 == b'?' && cur_b == b'>')
+        || (cur_b == b'-'
+            && ((prev2 == b'<' && prev1 == b'!' && next1 == b'-')
+                || (prev3 == b'<' && prev2 == b'!' && prev1 == b'-')
+                || (prev1 == b'-' && next1 == b'>')))
+        || (cur_b == b'>' && ((prev2 == b'-' && prev1 == b'-') || (prev2 == b']' && prev1 == b']')))
+        || (prev1 == b']' && cur_b == b']' && next1 == b'>')
+    {
+        return true;
+    }
     let want_cdata = matches!(cur_b, b'!' | b'[' | b'C' | b'D' | b'A' | b'T');
     let want_close = cur_b.is_ascii_alphabetic() || cur_b == b'>';
     if (!want_cdata && !want_close) || !slice[..rel_pos].contains(&b'<') {

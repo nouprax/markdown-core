@@ -1538,10 +1538,9 @@ fn no_horizon_caps_or_piece_step_loops() {
         .iter()
         .find(|(name, _)| name == "kernel/inline.rs")
         .expect("kernel/inline.rs");
-    let inline_non_test = non_test_code(inline_clean);
-    let lone_new_blk = extract_fn_block(inline_non_test, "impl LoneSpanAccess {");
+    let lone_new_blk = extract_fn_block(inline_clean, "impl LoneSpanAccess {");
     let lone_access_blk =
-        extract_fn_block(inline_non_test, "impl HostPieceAccess for LoneSpanAccess {");
+        extract_fn_block(inline_clean, "impl HostPieceAccess for LoneSpanAccess {");
     if lone_new_blk.contains("EmailStats::default()")
         || lone_access_blk.contains("EmailStats::default()")
         || !lone_new_blk.contains("slot_space_and_email_with_mask(")
@@ -1550,9 +1549,32 @@ fn no_horizon_caps_or_piece_step_loops() {
             "kernel/inline.rs: `LoneSpanAccess` must compute real `PieceSeam::slot_space_and_email_with_mask` rather than stubbing `EmailStats::default()`".to_string(),
         );
     }
-    if inline_non_test.contains("plan.init_unveiled") {
+    if inline_clean.contains("plan.init_unveiled") {
         bad.push(
             "kernel/inline.rs: `VeilFoldPlan` protection and emission must not branch on `plan.init_unveiled` mode flag".to_string(),
+        );
+    }
+    if inline_clean.contains("unwrap_or(RuleId(0))")
+        || inline_clean.contains("veiled_mid_rule")
+        || inline_clean.contains("unmatched_exits")
+        || !inline_clean.contains("first_lex.lead_veil_opaque.as_slice()")
+    {
+        bad.push(
+            "kernel/inline.rs: `entry_opaque_for_piece` must read exact `lead_veil_opaque` rather than `RuleId(0)` or `unmatched_exits` heuristics".to_string(),
+        );
+    }
+
+    let (_, attr_clean) = all_src
+        .iter()
+        .find(|(name, _)| name == "element/attributes.rs")
+        .expect("element/attributes.rs");
+    let attr_lower_fn = extract_fn_block(non_test_code(attr_clean), "fn lower_inline(");
+    if attr_lower_fn.contains("slice_in(")
+        || !attr_lower_fn.contains("scan_attributes_slice_cur(")
+        || !attr_lower_fn.contains("last_attr_anchor_span(")
+    {
+        bad.push(
+            "element/attributes.rs: `lower_inline` must parse windowed attributes via `scan_attributes_slice_cur` and `last_attr_anchor_span`, never raw `slice_in` strings".to_string(),
         );
     }
 

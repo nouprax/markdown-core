@@ -7916,3 +7916,146 @@ fn unicode_label_subhost_email_and_link_wake_invariants() {
         .unwrap();
     }
 }
+
+#[test]
+fn split_veiled_suffix_and_atom_opaque_balance_invariants() {
+    for pad_len in [
+        16usize, 100, 300, 600, 1100, 2050, 3200, 4093, 4300, 5500, 7200, 9000,
+    ] {
+        let pad_a = "a".repeat(pad_len);
+        let pad_b = "b".repeat(pad_len.min(1600));
+        let cases = [
+            format!("[]{{{pad_a} }}x@y.com"),
+            format!("[]{{.{pad_a}}}x@y.com"),
+            format!("[]{{k=\"{pad_a} in@side.com \"}}x@y.com"),
+            format!("[a](/u \"{pad_a}\") me@example.com"),
+            format!("[a](<https://example.com/{pad_a}>) me@example.com"),
+            format!("[a](/{pad_a}) me@example.com"),
+            format!("![a](/u \"{pad_a}\") me@example.com"),
+            format!("![a](<https://example.com/{pad_a}>) me@example.com"),
+            format!("![a](/{pad_a}) me@example.com"),
+            format!("[](/{pad_a})x@y.com"),
+            format!("[](/u \"{pad_a} in@side.com \")x@y.com"),
+            format!("![](/{pad_a})x@y.com"),
+            format!("![](/u \"{pad_a} in@side.com \")x@y.com"),
+            format!(":x[{pad_b}]{{.{pad_a} }}x@y.com"),
+            format!(":x{{.{pad_a} }}x@y.com"),
+        ];
+        for doc in &cases {
+            let expected = baseline_parse(doc);
+            for short in [false, true] {
+                if short && pad_len > 2050 {
+                    continue;
+                }
+                let session = open(doc, DialectProfile::core(), short);
+                let snap = session.snapshot();
+                assert_eq!(
+                    snap.materialize_ast(),
+                    expected,
+                    "len={pad_len} short={short}"
+                );
+                checks::check_nodes(doc, &snap);
+                checks::check_tokens(doc, &snap);
+            }
+        }
+    }
+
+    for doc in [
+        "[a]{id}".to_string(),
+        "[a]{idx}".to_string(),
+        "[a]{.cls id}".to_string(),
+        "[a]{id .cls}".to_string(),
+        "[a]{#anc}".to_string(),
+        format!("[a]{{{} id {} }}", ".c ".repeat(400), ".d ".repeat(400)),
+        "*a*{id}".to_string(),
+        "*a*{idx}".to_string(),
+        ":x[a]{id}".to_string(),
+    ] {
+        for short in [false, true] {
+            let session = open(&doc, DialectProfile::core(), short);
+            let snap = session.snapshot();
+            assert_eq!(snap.materialize_ast(), baseline_parse(&doc));
+            checks::check_nodes(&doc, &snap);
+            checks::check_tokens(&doc, &snap);
+        }
+    }
+
+    for short in [false, true] {
+        let char_ref_doc = "&amp; x@y.com";
+        let session = open(char_ref_doc, DialectProfile::core(), short);
+        let snap = session.snapshot();
+        assert_eq!(snap.materialize_ast(), baseline_parse(char_ref_doc));
+        checks::check_nodes(char_ref_doc, &snap);
+        checks::check_tokens(char_ref_doc, &snap);
+    }
+
+    for short in [false, true] {
+        for base in ["-->", "--->", "!--->", "--!--->"] {
+            check_trace(
+                base,
+                &[
+                    FuzzStep::Lone(Edit::insert(0, "<!--")),
+                    FuzzStep::Lone(Edit::delete(0, 4)),
+                ],
+                short,
+            )
+            .unwrap();
+        }
+    }
+
+    let pad_a = "a".repeat(4500);
+    let flip_doc = format!("[label](/{{{pad_a} }})x@y.com");
+    let open_sfx_at = flip_doc.find("(/{").expect("open suffix");
+    check_trace(
+        &flip_doc,
+        &[
+            FuzzStep::Dual(
+                Edit::delete(open_sfx_at, open_sfx_at + 2),
+                Edit::delete(flip_doc.len() - 8, flip_doc.len() - 7),
+            ),
+            FuzzStep::Dual(
+                Edit::insert(open_sfx_at, "(/"),
+                Edit::insert(flip_doc.len() - 10, ")"),
+            ),
+        ],
+        false,
+    )
+    .unwrap();
+
+    let split_plus_lead = format!("{} [{}", "a-b ".repeat(27), "+".repeat(2258));
+    let split_plus_at = split_plus_lead.len();
+    let split_plus_doc = format!("{split_plus_lead}{}}}é", "+".repeat(1737));
+    check_trace(
+        &split_plus_doc,
+        &[
+            FuzzStep::Lone(Edit::insert(split_plus_at, "[")),
+            FuzzStep::Lone(Edit::delete(split_plus_at, split_plus_at + 1)),
+        ],
+        false,
+    )
+    .unwrap();
+
+    let dir_doc = format!("$:x[k=v {}{}]", "k=v ".repeat(128), "+".repeat(1016));
+    check_trace(
+        &dir_doc,
+        &[
+            FuzzStep::Lone(Edit::replace(7, 8, "@k")),
+            FuzzStep::Lone(Edit::replace(7, 9, " ")),
+        ],
+        false,
+    )
+    .unwrap();
+
+    let id_lead = format!("[]{{{}", "#i ".repeat(111));
+    let id_at = id_lead.len();
+    let id_doc = format!("{id_lead}#i{} }}x@y", " #i".repeat(398));
+    check_trace(
+        &id_doc,
+        &[
+            FuzzStep::Lone(Edit::replace(id_at, id_at + 2, "#t")),
+            FuzzStep::Lone(Edit::replace(id_at, id_at + 2, "#i")),
+        ],
+        false,
+    )
+    .unwrap();
+}

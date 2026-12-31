@@ -7185,6 +7185,24 @@ fn borders_of_peer(
     }
 }
 
+impl TileTree {
+    pub(crate) fn last_attr_anchor_span(
+        &self,
+        store: &TextStore,
+        after_open: usize,
+        close_end: usize,
+    ) -> Option<Bounds> {
+        let ctx = SeamTreeCtx {
+            store,
+            holes: HoleSlice::NONE,
+            base: 0,
+            tree: &self.tree,
+            wide_ticks: &self.wide_ticks,
+        };
+        ctx.last_attr_anchor_span(after_open, close_end)
+    }
+}
+
 /// `O(log B)` [`SpanOps`] implementation backed directly by [`TileTree`] + [`RelationIndex`].
 pub struct TileAhead<'a> {
     pub store: &'a TextStore,
@@ -7785,7 +7803,7 @@ impl HostPieceAccess for TreeHostAccess<'_> {
                     spec.veiled_owner,
                     spec.source_owner,
                     (spec.tag, spec.flag, spec.rule_or_depth),
-                    spec.mid_rule,
+                    spec.veil_opaque,
                 )));
             }
         }

@@ -446,6 +446,7 @@ pub struct BraFlow {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct DelimFlow {
     pub popped_delims: u32,
+    pub probes_top_delim: bool,
     pub exposed_delim_close_mask: u32,
     pub exposed_word_close_mask: u32,
     pub past_popped_delim_close_mask: u32,
@@ -1199,7 +1200,7 @@ impl ClaimSink {
             ElemState {
                 rule: attr_rule,
                 flag,
-                word_a: 0,
+                word_a: u32::from(anc_slot != NONE_LINK),
                 word_b: 0,
                 aux: (1u32 << 31) | attr_slot,
             },
@@ -2586,7 +2587,7 @@ impl InlineSink {
             state: ElemState {
                 rule: attr_rule,
                 flag,
-                word_a: 0,
+                word_a: u32::from(anc_slot != NONE_LINK),
                 word_b: 0,
                 aux: (1u32 << 31) | attr_slot,
             },
@@ -2880,9 +2881,10 @@ pub enum PairVerdict {
 }
 
 /// Stage-C `Phase::PostText` visibility declared by an [`ElementSpec`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum PostTextMode {
     /// Post-text scanning skips the entire construct.
+    #[default]
     Opaque,
     /// Post-text scanning traverses inside the construct's prose children.
     Transparent,
@@ -2890,6 +2892,63 @@ pub enum PostTextMode {
     OpaqueAfterInner,
     /// Decoded into the post-text prose stream via [`InlineHooks::decode_for_post_text`].
     DecodedInline,
+}
+
+/// Active `(rule, mode, is_opaque)` frame carried across `Phase::PostText` piece boundaries.
+pub type OpaqueItem = (RuleId, PostTextMode, bool);
+
+/// Inline stack of cross-piece veiled frames open at a veiled piece's entry boundary.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct VeilOpaque {
+    items: [OpaqueItem; 4],
+    len: u8,
+}
+
+impl VeilOpaque {
+    pub const NONE: Self = Self {
+        items: [(RuleId(0), PostTextMode::Opaque, false); 4],
+        len: 0,
+    };
+
+    #[inline]
+    #[must_use]
+    pub fn from_slice(src: &[OpaqueItem]) -> Self {
+        debug_assert!(src.len() <= 4);
+        let mut out = Self::NONE;
+        let take = src.len().min(4);
+        out.items[..take].copy_from_slice(&src[..take]);
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            out.len = take as u8;
+        }
+        out
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[OpaqueItem] {
+        &self.items[..usize::from(self.len)]
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn outer_rule(&self) -> Option<RuleId> {
+        self.as_slice().first().map(|&(rule, _, _)| rule)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn has_decoded_inline(&self) -> bool {
+        self.as_slice()
+            .iter()
+            .any(|&(_, mode, _)| mode == PostTextMode::DecodedInline)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn has_opaque(&self) -> bool {
+        self.as_slice().iter().any(|&(_, _, is_op)| is_op)
+    }
 }
 
 const fn default_post_text_mode(_: ElemState) -> PostTextMode {
@@ -3425,6 +3484,10 @@ pub trait WindowTapeAccess {
     ) -> usize {
         let _ = (limit_piece, stop_mask);
         from_piece
+    }
+    fn last_attr_anchor_span(&self, after_open: usize, close_end: usize) -> Option<Bounds> {
+        let _ = (after_open, close_end);
+        None
     }
 }
 

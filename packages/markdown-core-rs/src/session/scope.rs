@@ -12,8 +12,8 @@
 //! lookaheads and `O(log B)` tile/block/container/token/unresolved queries.
 
 use crate::ast::{Bounds, Kind, Node};
-use crate::contract::{OwnerId, RecTag, RuleId};
-use crate::kernel::probe::SPLIT_CONT_LEAF;
+use crate::contract::{OwnerId, RecTag};
+use crate::kernel::probe::{VeilOpaque, SPLIT_CONT_LEAF};
 #[cfg(test)]
 pub use crate::kernel::seam::{
     AutolinkClose, BraTransfer, DelimTransfer, EscCloseStats, PeerTail, RawDestStats,
@@ -32,7 +32,7 @@ pub struct VeilSpec {
     pub tag: RecTag,
     pub flag: u8,
     pub rule_or_depth: u16,
-    pub mid_rule: Option<RuleId>,
+    pub veil_opaque: VeilOpaque,
 }
 
 /// Lazy range tag stored on [`crate::sum::TreeNode`]s in `TileTree`.

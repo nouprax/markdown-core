@@ -631,7 +631,7 @@ fn emit_comment_close_in_slice(
     let mut tail_read_to = slice_hi;
     if let Some(close_at) = find_first_bytes(probe.store, scan_lo, slice_hi, b"-->") {
         let close_end = close_at + 3;
-        if close_at >= from {
+        if close_end > from {
             let (is_blank, rt) = check_blank_tail(probe.store, close_end, line_no_eol);
             tail_read_to = tail_read_to.max(rt);
             if is_blank {
@@ -639,16 +639,17 @@ fn emit_comment_close_in_slice(
                     let s = " ".repeat(usize::from(virt_spaces));
                     probe.emit_decoded(Bounds::new(from, from), s, false, RuleId::HTML_FLOW);
                 }
-                if from < close_at {
+                let close_start = close_at.max(from);
+                if from < close_start {
                     probe.emit_leaf(
-                        Bounds::new(from, close_at),
+                        Bounds::new(from, close_start),
                         RecTag::CONTENT,
                         0,
                         RuleId::HTML_FLOW.0,
                     );
                 }
                 probe.emit_delimiter(
-                    Bounds::new(close_at, close_end),
+                    Bounds::new(close_start, close_end),
                     MarkRole::Close,
                     MarkState::Paired,
                     RuleId::HTML_FLOW,

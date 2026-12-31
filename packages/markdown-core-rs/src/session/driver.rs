@@ -1042,7 +1042,7 @@ fn run_multi_piece_chain(
             tag: fold.tag,
             flag: fold.flag,
             rule_or_depth: fold.rule_or_depth,
-            mid_rule: fold.mid_rule,
+            veil_opaque: fold.veil_opaque,
         };
         if fold.init_unveiled {
             init_unveiled_fold_span(
@@ -1182,7 +1182,7 @@ fn init_unveiled_fold_span(
                     veil_spec.veiled_owner,
                     veil_spec.source_owner,
                     (veil_spec.tag, veil_spec.flag, veil_spec.rule_or_depth),
-                    veil_spec.mid_rule,
+                    veil_spec.veil_opaque,
                 ));
                 let mut v_hosts = rec.hosts.to_vec();
                 if let Some(h0) = v_hosts.first_mut() {
@@ -1234,7 +1234,7 @@ fn init_unveiled_fold_span(
             veil_spec.veiled_owner,
             veil_spec.source_owner,
             (veil_spec.tag, veil_spec.flag, veil_spec.rule_or_depth),
-            veil_spec.mid_rule,
+            veil_spec.veil_opaque,
         ));
         let mut s_hosts = s_rec.hosts.to_vec();
         if let Some(h0) = s_hosts.first_mut() {
@@ -2978,7 +2978,7 @@ pub(crate) fn commit_transaction(
                             veil_spec.veiled_owner,
                             veil_spec.source_owner,
                             (veil_spec.tag, veil_spec.flag, veil_spec.rule_or_depth),
-                            veil_spec.mid_rule,
+                            veil_spec.veil_opaque,
                         ));
                         let mut v_hosts = p_rec.hosts.to_vec();
                         if let Some(h0) = v_hosts.first_mut() {

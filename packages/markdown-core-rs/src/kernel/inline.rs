@@ -15,8 +15,8 @@ use super::pair::{
 use super::probe::{
     BarrenCache, BraFlow, BraItemInfo, BraSpan, BraState, ByteMask, CiteScan, DefLookup,
     DelimEntry, DelimFlow, DelimState, DraftEvent, ElemState, EmailStats, InlineOutcome,
-    InlineProbe, InlineSink, Miss, PairCheck, PairToken, PairVerdict, PostTextHit, PostTextMode,
-    SettledBra, SpanAhead, SpanOps, StackBra, StackDelim, UrlExtent,
+    InlineProbe, InlineSink, Miss, OpaqueItem, PairCheck, PairToken, PairVerdict, PostTextHit,
+    PostTextMode, SettledBra, SpanAhead, SpanOps, StackBra, StackDelim, UrlExtent, VeilOpaque,
 };
 use super::seam::{delim_prefix_item_count, BraTransfer, DelimTransfer};
 pub use super::seam::{
@@ -916,10 +916,7 @@ fn lex_decoded_email_shape(table: &PhaseTable, lx: &PieceInlineLex) -> DecodedEm
                 if state_post_text_mode(table, *state) == PostTextMode::DecodedInline
         )
     });
-    let is_mid = lx.is_veiled_middle
-        && lx
-            .veiled_mid_rule
-            .is_some_and(|r| is_decoded_inline_rule(table, r));
+    let is_mid = lx.is_veiled_middle && lx.lead_veil_opaque.has_decoded_inline();
     let can_lead = veils_prev
         || matches!(
             lx.items.first(),
@@ -1192,16 +1189,17 @@ struct PostTextPiece {
     is_plain_data: bool,
 }
 
-fn step_opaque_event(
+fn step_opaque_event_mode(
     table: &PhaseTable,
-    opaque_stack: &mut Vec<(RuleId, PostTextMode, bool)>,
+    opaque_stack: &mut Vec<OpaqueItem>,
     opaque_depth: &mut usize,
+    include_decoded: bool,
     ev: &DraftEvent,
 ) -> bool {
     match ev {
         DraftEvent::Enter { state, .. } => {
             let mode = state_post_text_mode(table, *state);
-            if mode != PostTextMode::DecodedInline {
+            if include_decoded || mode != PostTextMode::DecodedInline {
                 let is_opaque = mode == PostTextMode::Opaque;
                 if is_opaque {
                     *opaque_depth += 1;
@@ -1210,7 +1208,9 @@ fn step_opaque_event(
                 return true;
             }
         }
-        DraftEvent::Exit { rule, .. } if !is_decoded_inline_rule(table, *rule) => {
+        DraftEvent::Exit { rule, .. }
+            if include_decoded || !is_decoded_inline_rule(table, *rule) =>
+        {
             let popped = if opaque_stack.last().is_some_and(|(r, _, _)| r == rule) {
                 opaque_stack.pop()
             } else {
@@ -1230,7 +1230,7 @@ fn step_opaque_event(
             rule_or_depth,
             ..
         } if tag.as_delimiter().is_some_and(|(role, st)| {
-            st == MarkState::Paired && (*flag == 1 || role == MarkRole::Close)
+            st == MarkState::Paired && ((*flag & 1) != 0 || role == MarkRole::Close)
         }) && opaque_stack.last().is_some_and(|(r, mode, _)| {
             r.0 == *rule_or_depth && *mode == PostTextMode::OpaqueAfterInner
         }) =>
@@ -1248,14 +1248,35 @@ fn step_opaque_event(
     false
 }
 
+#[inline]
+fn step_opaque_event(
+    table: &PhaseTable,
+    opaque_stack: &mut Vec<OpaqueItem>,
+    opaque_depth: &mut usize,
+    ev: &DraftEvent,
+) -> bool {
+    step_opaque_event_mode(table, opaque_stack, opaque_depth, false, ev)
+}
+
 fn advance_opaque_stack(
     table: &PhaseTable,
-    opaque_stack: &mut Vec<(RuleId, PostTextMode, bool)>,
+    opaque_stack: &mut Vec<OpaqueItem>,
     events: &[DraftEvent],
 ) {
     let mut opaque_depth = opaque_stack.iter().filter(|&&(_, _, o)| o).count();
     for ev in events {
-        let _ = step_opaque_event(table, opaque_stack, &mut opaque_depth, ev);
+        let _ = step_opaque_event_mode(table, opaque_stack, &mut opaque_depth, false, ev);
+    }
+}
+
+fn advance_veil_opaque(
+    table: &PhaseTable,
+    opaque_stack: &mut Vec<OpaqueItem>,
+    events: &[DraftEvent],
+) {
+    let mut opaque_depth = opaque_stack.iter().filter(|&&(_, _, o)| o).count();
+    for ev in events {
+        let _ = step_opaque_event_mode(table, opaque_stack, &mut opaque_depth, true, ev);
     }
 }
 
@@ -2142,7 +2163,7 @@ pub struct PieceInlineLex {
     pub veiled_skips_mid: bool,
     pub veiled_peers: Vec<(usize, OwnerId, bool, u16)>,
     pub is_veiled_middle: bool,
-    pub veiled_mid_rule: Option<RuleId>,
+    pub lead_veil_opaque: VeilOpaque,
     pub has_non_content_veil: bool,
     pub lead_veiled_events: Vec<DraftEvent>,
     pub tail_veiled_events: Vec<DraftEvent>,
@@ -2335,7 +2356,7 @@ pub struct VeilFoldPlan {
     pub tag: RecTag,
     pub flag: u8,
     pub rule_or_depth: u16,
-    pub mid_rule: Option<RuleId>,
+    pub veil_opaque: VeilOpaque,
     pub init_unveiled: bool,
 }
 
@@ -2359,7 +2380,7 @@ pub fn build_veiled_mid_piece_cache(
     veiled_owner: OwnerId,
     source_owner: OwnerId,
     (tag, flag, rule_or_depth): (RecTag, u8, u16),
-    mid_rule: Option<RuleId>,
+    veil_opaque: VeilOpaque,
 ) -> PieceInlineCache {
     let rel_bounds = Bounds::new(0, piece_len);
     let lex = PieceInlineLex {
@@ -2378,7 +2399,7 @@ pub fn build_veiled_mid_piece_cache(
         veiled_owner: Some(veiled_owner),
         veil_source_owner: Some(source_owner),
         is_veiled_middle: true,
-        veiled_mid_rule: mid_rule,
+        lead_veil_opaque: veil_opaque,
         has_non_content_veil: tag != RecTag::CONTENT,
         bra_transfer: veiled_mid_bra_transfer(),
         rel_max_read_to: piece_len,
@@ -2738,7 +2759,10 @@ fn shift_draft_event_rel(ev: &DraftEvent, base: usize, piece_len: usize) -> Opti
                     }
                 } else {
                     let mut f = flag;
-                    if bounds.start < base && (tag.as_delimiter().is_some() || tag == RecTag::SPACE)
+                    if bounds.start < base
+                        && (tag.as_delimiter().is_some()
+                            || tag == RecTag::SPACE
+                            || tag == RecTag::LITERAL)
                     {
                         f |= super::probe::SPLIT_CONT_LEAF;
                     }
@@ -2951,6 +2975,7 @@ type QueuedVeiledLead = (
     OwnerId,
     OwnerId,
     Option<ElemState>,
+    VeilOpaque,
     Vec<DraftEvent>,
     Vec<Box<str>>,
     Vec<Attributes>,
@@ -3051,7 +3076,7 @@ fn has_direct_suffix_delim(events: &[DraftEvent]) -> bool {
     })
 }
 
-type ForcedVeiledMid = (OwnerId, OwnerId, RecTag, u8, u16, Option<RuleId>);
+type ForcedVeiledMid = (OwnerId, OwnerId, RecTag, u8, u16, VeilOpaque);
 
 fn collect_queued_in<A, B, C>(
     span: core::ops::Range<usize>,
@@ -3093,7 +3118,7 @@ fn plan_veiled_middle_pieces(
     mid_range: core::ops::Range<usize>,
     (veiled_owner, source_owner): (OwnerId, OwnerId),
     (v_start, v_tag, v_flag, v_rule): (usize, RecTag, u8, u16),
-    mid_rule: Option<RuleId>,
+    veil_opaque: VeilOpaque,
     queued_hits: &[usize],
 ) {
     if mid_range.start >= mid_range.end {
@@ -3111,7 +3136,7 @@ fn plan_veiled_middle_pieces(
             };
         let same_veiled_mid = mid_p.prior.as_ref().is_some_and(|pr| {
             pr.lex.is_veiled_middle
-                && pr.lex.veiled_mid_rule == mid_rule
+                && pr.lex.lead_veil_opaque == veil_opaque
                 && pr.lex.has_non_content_veil == (v_tag != RecTag::CONTENT)
                 && pr.lex.veiled_owner == Some(veiled_owner)
                 && pr.lex.veil_source_owner == Some(source_owner)
@@ -3119,7 +3144,14 @@ fn plan_veiled_middle_pieces(
         if !same_veiled_mid {
             forced.insert(
                 mid_idx,
-                (veiled_owner, source_owner, v_tag, mid_f, v_rule, mid_rule),
+                (
+                    veiled_owner,
+                    source_owner,
+                    v_tag,
+                    mid_f,
+                    v_rule,
+                    veil_opaque,
+                ),
             );
             woken.insert(mid_idx);
         }
@@ -3157,7 +3189,7 @@ fn plan_veiled_middle_pieces(
                     tag: v_tag,
                     flag: fold_flag,
                     rule_or_depth: v_rule,
-                    mid_rule,
+                    veil_opaque,
                     init_unveiled: true,
                 });
             }
@@ -3172,7 +3204,7 @@ fn plan_veiled_middle_pieces(
                 tag: v_tag,
                 flag: fold_flag,
                 rule_or_depth: v_rule,
-                mid_rule,
+                veil_opaque,
                 init_unveiled: true,
             });
         }
@@ -3209,13 +3241,11 @@ fn plan_veiled_middle_pieces(
             tag: v_tag,
             flag: fold_flag,
             rule_or_depth: v_rule,
-            mid_rule,
+            veil_opaque,
             init_unveiled: false,
         });
     }
 }
-
-type OpaqueItem = (RuleId, PostTextMode, bool);
 
 /// Incrementally updates an inline host spanning `0..pieces.piece_count()` in
 /// `O(log P + |Δpieces|)`, returning [`InlineHostUpdate`].
@@ -4053,7 +4083,7 @@ fn update_inline_host_pieces_core(
             (0, None, (0, 0))
         };
 
-        if let Some((v_owner, v_src, v_tag, v_flag, v_rule, v_mid_rule)) =
+        if let Some((v_owner, v_src, v_tag, v_flag, v_rule, v_veil_opaque)) =
             forced_veiled_mids.remove(&p_idx)
         {
             active_split_delim = None;
@@ -4069,7 +4099,8 @@ fn update_inline_host_pieces_core(
             if let Some(old_end_idx) = old_veiled_end {
                 wake_unveiled_span(p_idx + 1, old_end_idx, &mut woken_a);
             }
-            let mid_out_fusable = if v_mid_rule
+            let mid_out_fusable = if v_veil_opaque
+                .outer_rule()
                 .and_then(|r| table.spec_of(r))
                 .and_then(|s| s.inline)
                 .is_some_and(|ih| ih.is_tail_space_break)
@@ -4089,7 +4120,7 @@ fn update_inline_host_pieces_core(
                 pl.veiled_peers = carried_vp;
                 pl.forced_mark_source_owners = fm_sources;
                 pl.is_veiled_middle = true;
-                pl.veiled_mid_rule = v_mid_rule;
+                pl.lead_veil_opaque = v_veil_opaque;
                 pl.entry_bras = bra_state.clone();
                 pl.exit_bras = bra_state.clone();
                 pl.entry_fusable_atom = cur_entry_fusable;
@@ -4113,7 +4144,7 @@ fn update_inline_host_pieces_core(
                     veiled_peers: carried_vp,
                     forced_mark_source_owners: fm_sources,
                     is_veiled_middle: true,
-                    veiled_mid_rule: v_mid_rule,
+                    lead_veil_opaque: v_veil_opaque,
                     has_non_content_veil: v_tag != RecTag::CONTENT,
                     bra_transfer: veiled_mid_bra_transfer(),
                     entry_bras: bra_state.clone(),
@@ -4135,9 +4166,15 @@ fn update_inline_host_pieces_core(
             }
             if p_idx + 1 < count {
                 if let Some(ref next_pr) = pieces.piece_at(p_idx + 1).prior {
+                    let next_had_cont_delim = matches!(
+                        next_pr.lex.items.first(),
+                        Some(RelLexItem::DelimRun { rel, token, .. })
+                            if rel.start == 0 && (token.flag & DELIM_CONT_RUN) != 0
+                    );
                     if next_pr.lex.entry_fusable_atom != mid_out_fusable
                         || next_pr.lex.entry_attr_base.is_some()
                         || next_pr.lex.lead_plain_run != (0, 0)
+                        || next_had_cont_delim
                     {
                         woken_a.insert(p_idx + 1);
                     }
@@ -4195,9 +4232,15 @@ fn update_inline_host_pieces_core(
             wake_top_open_closer(p_idx, info.owner, &bra_state, &mut woken_a);
             if p_idx + 1 < count {
                 if let Some(ref next_pr) = pieces.piece_at(p_idx + 1).prior {
+                    let next_had_cont_delim = matches!(
+                        next_pr.lex.items.first(),
+                        Some(RelLexItem::DelimRun { rel, token, .. })
+                            if rel.start == 0 && (token.flag & DELIM_CONT_RUN) != 0
+                    );
                     if next_pr.lex.entry_fusable_atom != pl.ends_with_fusable_atom
                         || next_pr.lex.entry_attr_base.is_some()
                         || next_pr.lex.lead_plain_run != pl.ends_with_plain_run
+                        || next_had_cont_delim
                     {
                         woken_a.insert(p_idx + 1);
                     }
@@ -4220,6 +4263,7 @@ fn update_inline_host_pieces_core(
         let mut p_attrs: Vec<Attributes> = Vec::new();
         let mut lead_veiled_events: Vec<DraftEvent> = Vec::new();
         let mut lead_veiled_state: Option<ElemState> = None;
+        let mut lead_veil_opaque = VeilOpaque::NONE;
         let mut veiled_owner: Option<OwnerId> = None;
         let mut veil_source_owner: Option<OwnerId> = None;
         let mut veiled_end_owner: Option<OwnerId> = None;
@@ -4228,7 +4272,7 @@ fn update_inline_host_pieces_core(
             queued_veiled_peers.remove(&p_idx).unwrap_or_default();
         let mut start_pos = b_lo;
         let mut text_entry = true;
-        if let Some((resume_at, v_owner, v_src, l_st, mut l_evs, mut l_txts, mut l_ats)) =
+        if let Some((resume_at, v_owner, v_src, l_st, l_vo, mut l_evs, mut l_txts, mut l_ats)) =
             queued_veiled_leads.remove(&p_idx)
         {
             start_pos = resume_at.max(b_lo);
@@ -4236,6 +4280,7 @@ fn update_inline_host_pieces_core(
             veiled_owner = Some(v_owner);
             veil_source_owner = Some(v_src);
             lead_veiled_state = l_st;
+            lead_veil_opaque = l_vo;
             p_texts.append(&mut l_txts);
             p_attrs.append(&mut l_ats);
             lead_veiled_events.append(&mut l_evs);
@@ -5066,6 +5111,9 @@ fn update_inline_host_pieces_core(
                                 });
                                 tail_veiled_events
                                     .extend(slice_draft_events_for_piece(&abs_head, b_lo, p_len));
+                                let mut veil_stack: Vec<OpaqueItem> = Vec::new();
+                                advance_veil_opaque(table, &mut veil_stack, &tail_veiled_events);
+                                let base_veil_opaque = VeilOpaque::from_slice(&veil_stack);
 
                                 for (oi, o_rel, o_ow, ci, c_rel, c_ow, pair_ord) in
                                     collect_cross_veiled_pairs(None, &raw_sink_events)
@@ -5113,15 +5161,21 @@ fn update_inline_host_pieces_core(
                                     .is_some_and(|epr| {
                                         epr.lex.veil_source_owner == Some(info.owner)
                                             && epr.lex.veiled_owner == Some(info.owner)
+                                            && epr.lex.lead_veil_opaque == base_veil_opaque
                                             && matches!(
                                                 epr.lex.lead_veiled_events.last(),
                                                 Some(DraftEvent::Exit { rule, .. })
                                                     if *rule == state.rule
                                             )
                                     });
+                                let mid_opaque_ok = p_idx + 1 >= end_idx
+                                    || pieces.piece_at(p_idx + 1).prior.as_ref().is_some_and(
+                                        |mpr| mpr.lex.lead_veil_opaque == base_veil_opaque,
+                                    );
                                 let reuse_veiled_mids = whole_mid_leaf.is_some()
                                     && old_veiled_end == Some(end_idx)
                                     && (opener_kept || closer_kept)
+                                    && mid_opaque_ok
                                     && pieces.all_veiled_in((p_idx + 1)..end_idx);
                                 let can_fold_mids = matches!(
                                     whole_mid_leaf,
@@ -5131,8 +5185,7 @@ fn update_inline_host_pieces_core(
                                         _,
                                         _
                                     ))
-                                ) && state_post_text_mode(table, state)
-                                    == PostTextMode::Opaque
+                                ) && base_veil_opaque.has_opaque()
                                     && atom_span == BraSpan::INK
                                     && fusable_ws == 0;
                                 if let (true, Some((v_start, v_tag, v_flag, v_rule))) =
@@ -5161,7 +5214,7 @@ fn update_inline_host_pieces_core(
                                                 v_tag,
                                                 mid_f,
                                                 v_rule,
-                                                Some(state.rule),
+                                                base_veil_opaque,
                                             ),
                                         );
                                         woken_a.insert(s_mid);
@@ -5191,11 +5244,12 @@ fn update_inline_host_pieces_core(
                                         (p_idx + 1)..end_idx,
                                         (end_owner, info.owner),
                                         mid_leaf,
-                                        Some(state.rule),
+                                        base_veil_opaque,
                                         &queued_hits,
                                     );
                                 } else {
                                     for mid_idx in (p_idx + 1)..end_idx {
+                                        let cur_mid_vo = VeilOpaque::from_slice(&veil_stack);
                                         let mid_p = pieces.piece_at(mid_idx);
                                         let one_leaf = whole_mid_leaf.or_else(|| {
                                             bare_mid_leaf_in(
@@ -5214,8 +5268,7 @@ fn update_inline_host_pieces_core(
                                             let same_veiled_mid =
                                                 mid_p.prior.as_ref().is_some_and(|pr| {
                                                     pr.lex.is_veiled_middle
-                                                        && pr.lex.veiled_mid_rule
-                                                            == Some(state.rule)
+                                                        && pr.lex.lead_veil_opaque == cur_mid_vo
                                                         && pr.lex.has_non_content_veil
                                                             == (v_tag != RecTag::CONTENT)
                                                         && pr.lex.veiled_owner == Some(end_owner)
@@ -5232,12 +5285,8 @@ fn update_inline_host_pieces_core(
                                             forced_veiled_mids.insert(
                                                 mid_idx,
                                                 (
-                                                    end_owner,
-                                                    info.owner,
-                                                    v_tag,
-                                                    mid_f,
-                                                    v_rule,
-                                                    Some(state.rule),
+                                                    end_owner, info.owner, v_tag, mid_f, v_rule,
+                                                    cur_mid_vo,
                                                 ),
                                             );
                                             woken_a.insert(mid_idx);
@@ -5249,6 +5298,7 @@ fn update_inline_host_pieces_core(
                                                 mid_p.bounds.start,
                                                 mid_len,
                                             );
+                                            advance_veil_opaque(table, &mut veil_stack, &mid_evs);
                                             queued_veiled_leads.insert(
                                                 mid_idx,
                                                 (
@@ -5256,6 +5306,7 @@ fn update_inline_host_pieces_core(
                                                     end_owner,
                                                     info.owner,
                                                     None,
+                                                    cur_mid_vo,
                                                     core::mem::take(&mut mid_evs),
                                                     raw_sink_texts.clone(),
                                                     raw_sink_attrs.clone(),
@@ -5267,6 +5318,7 @@ fn update_inline_host_pieces_core(
                                 }
 
                                 if let Some(end_p) = end_p_opt {
+                                    let end_vo = VeilOpaque::from_slice(&veil_stack);
                                     let end_len =
                                         end_p.bounds.end.saturating_sub(end_p.bounds.start);
                                     let mut end_evs = slice_draft_events_for_piece(
@@ -5290,6 +5342,7 @@ fn update_inline_host_pieces_core(
                                                 aux: NONE_LINK,
                                                 ..state
                                             }),
+                                            end_vo,
                                             end_evs,
                                             raw_sink_texts,
                                             raw_sink_attrs,
@@ -5644,6 +5697,56 @@ fn update_inline_host_pieces_core(
 
                                                 if resume_at > b_hi {
                                                     veiled_to_rel = resume_at - b_lo;
+                                                    let mut veil_stack: Vec<OpaqueItem> =
+                                                        Vec::new();
+                                                    let mut veil_depth = 0usize;
+                                                    let _ = step_opaque_event_mode(
+                                                        table,
+                                                        &mut veil_stack,
+                                                        &mut veil_depth,
+                                                        true,
+                                                        &DraftEvent::Enter { start: 0, state },
+                                                    );
+                                                    let _ = step_opaque_event_mode(
+                                                        table,
+                                                        &mut veil_stack,
+                                                        &mut veil_depth,
+                                                        true,
+                                                        &DraftEvent::Leaf {
+                                                            bounds: Bounds::new(0, 0),
+                                                            tag: RecTag::delimiter(
+                                                                MarkRole::Close,
+                                                                MarkState::Paired,
+                                                            ),
+                                                            flag: 1,
+                                                            rule_or_depth: state.rule.0,
+                                                            text_slot: NONE_LINK,
+                                                        },
+                                                    );
+                                                    let head_sfx_slice =
+                                                        if open.piece_owner == info.owner {
+                                                            local_formed
+                                                                .last()
+                                                                .filter(|fb| fb.close_ord == ord)
+                                                                .map_or(&[][..], |fb| {
+                                                                    fb.rel_suffix_events.as_slice()
+                                                                })
+                                                        } else {
+                                                            cross_closes
+                                                                .last()
+                                                                .filter(|cc| cc.close_ord == ord)
+                                                                .map_or(&[][..], |cc| {
+                                                                    cc.rel_suffix_events.as_slice()
+                                                                })
+                                                        };
+                                                    advance_veil_opaque(
+                                                        table,
+                                                        &mut veil_stack,
+                                                        head_sfx_slice,
+                                                    );
+                                                    let base_veil_opaque =
+                                                        VeilOpaque::from_slice(&veil_stack);
+
                                                     let init_open = if direct_sfx && !lone_close {
                                                         open_bounds.map(|ob| {
                                                             let open_prefix = table
@@ -5745,11 +5848,23 @@ fn update_inline_host_pieces_core(
                                                                 == Some(info.owner)
                                                                 && epr.lex.veiled_owner
                                                                     == Some(open.piece_owner)
+                                                                && epr.lex.lead_veil_opaque
+                                                                    == base_veil_opaque
                                                         });
+                                                    let mid_opaque_ok = p_idx + 1 >= end_idx
+                                                        || pieces
+                                                            .piece_at(p_idx + 1)
+                                                            .prior
+                                                            .as_ref()
+                                                            .is_some_and(|mpr| {
+                                                                mpr.lex.lead_veil_opaque
+                                                                    == base_veil_opaque
+                                                            });
                                                     let reuse_veiled_mids = whole_mid_leaf
                                                         .is_some()
                                                         && old_veiled_end == Some(end_idx)
                                                         && (sfx_opener_kept || sfx_closer_kept)
+                                                        && mid_opaque_ok
                                                         && pieces
                                                             .all_veiled_in((p_idx + 1)..end_idx);
                                                     let can_fold_sfx_mids = matches!(
@@ -5762,7 +5877,8 @@ fn update_inline_host_pieces_core(
                                                             _,
                                                             _
                                                         ))
-                                                    );
+                                                    ) && base_veil_opaque
+                                                        .has_opaque();
                                                     if let (
                                                         true,
                                                         Some((v_start, v_tag, v_flag, v_rule)),
@@ -5794,7 +5910,7 @@ fn update_inline_host_pieces_core(
                                                                     v_tag,
                                                                     mid_f,
                                                                     v_rule,
-                                                                    None,
+                                                                    base_veil_opaque,
                                                                 ),
                                                             );
                                                             woken_a.insert(s_mid);
@@ -5829,11 +5945,13 @@ fn update_inline_host_pieces_core(
                                                             (p_idx + 1)..end_idx,
                                                             (open.piece_owner, info.owner),
                                                             mid_leaf,
-                                                            None,
+                                                            base_veil_opaque,
                                                             &queued_hits,
                                                         );
                                                     } else {
                                                         for mid_idx in (p_idx + 1)..end_idx {
+                                                            let cur_mid_vo =
+                                                                VeilOpaque::from_slice(&veil_stack);
                                                             let mid_p = pieces.piece_at(mid_idx);
                                                             let one_leaf =
                                                                 whole_mid_leaf.or_else(|| {
@@ -5865,8 +5983,8 @@ fn update_inline_host_pieces_core(
                                                                         pr.lex.is_veiled_middle
                                                                             && pr
                                                                                 .lex
-                                                                                .veiled_mid_rule
-                                                                                .is_none()
+                                                                                .lead_veil_opaque
+                                                                                == cur_mid_vo
                                                                             && pr
                                                                                 .lex
                                                                                 .has_non_content_veil
@@ -5897,7 +6015,7 @@ fn update_inline_host_pieces_core(
                                                                         v_tag,
                                                                         mid_f,
                                                                         v_rule,
-                                                                        None,
+                                                                        cur_mid_vo,
                                                                     ),
                                                                 );
                                                                 woken_a.insert(mid_idx);
@@ -5914,6 +6032,11 @@ fn update_inline_host_pieces_core(
                                                                         mid_p.bounds.start,
                                                                         mid_len,
                                                                     );
+                                                                advance_veil_opaque(
+                                                                    table,
+                                                                    &mut veil_stack,
+                                                                    &mid_evs,
+                                                                );
                                                                 queued_veiled_leads.insert(
                                                                     mid_idx,
                                                                     (
@@ -5921,6 +6044,7 @@ fn update_inline_host_pieces_core(
                                                                         open.piece_owner,
                                                                         info.owner,
                                                                         None,
+                                                                        cur_mid_vo,
                                                                         mid_evs,
                                                                         raw_sfx_texts.clone(),
                                                                         raw_sfx_attrs.clone(),
@@ -5931,6 +6055,8 @@ fn update_inline_host_pieces_core(
                                                         }
                                                     }
                                                     if let Some(end_p) = end_p_opt {
+                                                        let end_vo =
+                                                            VeilOpaque::from_slice(&veil_stack);
                                                         let end_len = end_p
                                                             .bounds
                                                             .end
@@ -5957,6 +6083,7 @@ fn update_inline_host_pieces_core(
                                                                     aux: NONE_LINK,
                                                                     ..state
                                                                 }),
+                                                                end_vo,
                                                                 end_evs,
                                                                 raw_sfx_texts,
                                                                 raw_sfx_attrs,
@@ -6459,10 +6586,42 @@ fn update_inline_host_pieces_core(
         };
         wake_top_open_closer(p_idx, info.owner, &next_bra_state, &mut woken_a);
         if p_idx + 1 < count {
-            if let Some(ref next_pr) = pieces.piece_at(p_idx + 1).prior {
+            let next_info = pieces.piece_at(p_idx + 1);
+            if let Some(ref next_pr) = next_info.prior {
+                let next_len = next_info.bounds.end.saturating_sub(next_info.bounds.start);
+                let split_delim_ok = match active_split_delim {
+                    Some((src_i, run_end, _, tok))
+                        if src_i == p_idx && run_end > next_info.bounds.start =>
+                    {
+                        let exp_rel_end = (run_end - next_info.bounds.start).min(next_len);
+                        let exp_flag = (tok.flag & !DELIM_SPLIT_TAIL)
+                            | DELIM_CONT_RUN
+                            | if run_end > next_info.bounds.end {
+                                DELIM_SPLIT_TAIL
+                            } else {
+                                0
+                            };
+                        matches!(
+                            next_pr.lex.items.first(),
+                            Some(RelLexItem::DelimRun { rel, token: n_tok, .. })
+                                if rel.start == 0
+                                    && rel.end == exp_rel_end
+                                    && n_tok.rule == tok.rule
+                                    && n_tok.can_open == tok.can_open
+                                    && n_tok.can_close == tok.can_close
+                                    && n_tok.flag == exp_flag
+                        )
+                    }
+                    _ => !matches!(
+                        next_pr.lex.items.first(),
+                        Some(RelLexItem::DelimRun { rel, token: n_tok, .. })
+                            if rel.start == 0 && (n_tok.flag & DELIM_CONT_RUN) != 0
+                    ),
+                };
                 if next_pr.lex.entry_fusable_atom != ends_with_fusable_atom
                     || next_pr.lex.entry_attr_base != ends_with_attr_base
                     || next_pr.lex.lead_plain_run != ends_with_plain_run
+                    || !split_delim_ok
                 {
                     woken_a.insert(p_idx + 1);
                 }
@@ -6513,7 +6672,7 @@ fn update_inline_host_pieces_core(
             veiled_skips_mid,
             veiled_peers: local_veiled_peers,
             is_veiled_middle: false,
-            veiled_mid_rule: None,
+            lead_veil_opaque,
             has_non_content_veil: false,
             lead_veiled_events,
             tail_veiled_events,
@@ -7415,6 +7574,7 @@ fn update_inline_host_pieces_core(
             let mut local_floors = 0u32;
             let mut mutates_inherited_floor = false;
             let mut probes_inherited_floor = false;
+            let mut probed_at_untouched: Option<u32> = None;
             let piece_has_sec_split = info.piece_mask.first_shared(&sec_split_mask).is_some();
             let mut base_scope_stack = entry_stack.clone();
             let mut base_entry_delims = delim_stats(&base_scope_stack).top_delim_count;
@@ -7797,6 +7957,15 @@ fn update_inline_host_pieces_core(
                                 &mut delim_tail,
                                 &mut delim_tail_count,
                             );
+                            if local_floors == 0
+                                && delim_stats(&cur_entries).top_delim_count
+                                    == base_untouched_delims
+                            {
+                                probed_at_untouched =
+                                    Some(probed_at_untouched.map_or(base_untouched_delims, |m| {
+                                        m.min(base_untouched_delims)
+                                    }));
+                            }
                             if let Some((before_prev, prev_slice)) = peek_top_delim(&cur_entries) {
                                 if prev_slice.piece_owner == expected_prev_owner
                                     && (prev_slice.token.flag & DELIM_SPLIT_TAIL) != 0
@@ -8345,6 +8514,8 @@ fn update_inline_host_pieces_core(
                 delim_prefix_item_count(&base_scope_stack, base_untouched_delims)
             };
             let p_pushed = cur_entries.suffix(cut_idx.min(cur_entries.count()));
+            let probes_top_delim = popped_floors == 0
+                && probed_at_untouched.is_some_and(|m| m == base_untouched_delims);
             let d_tr = DelimTransfer {
                 is_non_vacant: true,
                 mutates_floor_meta: mutates_inherited_floor,
@@ -8354,6 +8525,7 @@ fn update_inline_host_pieces_core(
                 had_wb: had_any_wb,
                 flow: DelimFlow {
                     popped_delims: p_popped_delims,
+                    probes_top_delim,
                     exposed_delim_close_mask: exposed_delim,
                     exposed_word_close_mask: exposed_word,
                     past_popped_delim_close_mask: past_exposed_delim,
@@ -9066,18 +9238,25 @@ fn update_inline_host_pieces_core(
     };
     let delim_seeds: Vec<usize> = final_indices.iter().copied().collect();
     for s_idx in delim_seeds {
-        let (cur_l, cur_r) = piece_has_split_delim_side(s_idx);
-        if s_idx > 0
-            && !in_init_unveiled(s_idx - 1)
-            && (cur_l || piece_has_split_delim_side(s_idx - 1).1)
+        let mut cur = s_idx;
+        while cur > 0
+            && !in_init_unveiled(cur - 1)
+            && (piece_has_split_delim_side(cur).0 || piece_has_split_delim_side(cur - 1).1)
         {
-            final_indices.insert(s_idx - 1);
+            if !final_indices.insert(cur - 1) {
+                break;
+            }
+            cur -= 1;
         }
-        if s_idx + 1 < count
-            && !in_init_unveiled(s_idx + 1)
-            && (cur_r || piece_has_split_delim_side(s_idx + 1).0)
+        let mut cur = s_idx;
+        while cur + 1 < count
+            && !in_init_unveiled(cur + 1)
+            && (piece_has_split_delim_side(cur).1 || piece_has_split_delim_side(cur + 1).0)
         {
-            final_indices.insert(s_idx + 1);
+            if !final_indices.insert(cur + 1) {
+                break;
+            }
+            cur += 1;
         }
     }
 
@@ -9942,20 +10121,25 @@ fn update_inline_host_pieces_core(
         if !p_lex.veiled_peers.is_empty() {
             let mut tok_i = 0u32;
             for ev in &abs_events {
-                if let DraftEvent::Leaf { bounds, tag, .. } = *ev {
+                if let DraftEvent::Leaf {
+                    bounds, tag, flag, ..
+                } = *ev
+                {
                     if tag
                         .as_delimiter()
                         .is_some_and(|(_, st)| st == MarkState::Paired)
                     {
-                        let rel_s = bounds.start.saturating_sub(b_lo);
-                        for &(vp_rel, far_owner, is_open, pair_ord) in &p_lex.veiled_peers {
-                            if vp_rel == rel_s {
-                                raw_peers.push(CrossPeer {
-                                    local_tok_ord: tok_i,
-                                    far_owner,
-                                    is_open,
-                                    pair_id: CrossPairId::Veiled(pair_ord),
-                                });
+                        if (flag & super::probe::SPLIT_CONT_LEAF) == 0 {
+                            let rel_s = bounds.start.saturating_sub(b_lo);
+                            for &(vp_rel, far_owner, is_open, pair_ord) in &p_lex.veiled_peers {
+                                if vp_rel == rel_s {
+                                    raw_peers.push(CrossPeer {
+                                        local_tok_ord: tok_i,
+                                        far_owner,
+                                        is_open,
+                                        pair_id: CrossPairId::Veiled(pair_ord),
+                                    });
+                                }
                             }
                         }
                         tok_i += 1;
@@ -10015,7 +10199,7 @@ fn update_inline_host_pieces_core(
 
     let entry_opaque_for_piece = |first_idx: usize,
                                   first_lex: &PieceInlineLex|
-     -> Vec<(RuleId, PostTextMode, bool)> {
+     -> Vec<OpaqueItem> {
         if first_idx == 0 {
             return Vec::new();
         }
@@ -10028,11 +10212,13 @@ fn update_inline_host_pieces_core(
         }
         cand_pieces.sort_unstable();
         cand_pieces.dedup();
-        let mut enc_bras: Vec<(RuleId, PostTextMode, bool)> = Vec::new();
+        let mut enc_bras: Vec<OpaqueItem> = Vec::new();
         for o_idx in cand_pieces {
             let prior_hold;
             let c_opens_slice: &[CrossBraOpen] = if let Some(list) = cross_opens_map.get(&o_idx) {
                 list.as_slice()
+            } else if lexed.contains_key(&o_idx) {
+                &[]
             } else {
                 prior_hold = pieces.piece_at(o_idx).prior;
                 prior_hold
@@ -10051,33 +10237,9 @@ fn update_inline_host_pieces_core(
                 }
             }
         }
-        if first_lex.is_veiled_middle {
-            let m_rule = first_lex.veiled_mid_rule.unwrap_or(RuleId(0));
-            let m_mode = if is_decoded_inline_rule(table, m_rule) {
-                PostTextMode::DecodedInline
-            } else {
-                PostTextMode::Opaque
-            };
-            enc_bras.push((m_rule, m_mode, true));
-        }
-        if !first_lex.lead_veiled_events.is_empty() {
-            let mut local_enters: Vec<RuleId> = Vec::new();
-            let mut unmatched_exits: Vec<RuleId> = Vec::new();
-            for ev in &first_lex.lead_veiled_events {
-                match *ev {
-                    DraftEvent::Enter { state, .. } => local_enters.push(state.rule),
-                    DraftEvent::Exit { rule, .. } => {
-                        if let Some(pos) = local_enters.iter().rposition(|&r| r == rule) {
-                            local_enters.remove(pos);
-                        } else {
-                            unmatched_exits.push(rule);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            for rule in unmatched_exits.into_iter().rev() {
-                enc_bras.push((rule, PostTextMode::Opaque, true));
+        for &item in first_lex.lead_veil_opaque.as_slice() {
+            if item.1 != PostTextMode::DecodedInline {
+                enc_bras.push(item);
             }
         }
         enc_bras

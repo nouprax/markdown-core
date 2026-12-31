@@ -40,18 +40,21 @@ fn veto_html_inline_cut(
     (from, line_no_eol, pos): (usize, usize, usize),
     (prev2, prev1, cur_b): (u8, u8, u8),
 ) -> bool {
+    if (prev1 == b'<' && matches!(cur_b, b'!' | b'?' | b'/'))
+        || (prev1 == b'?' && cur_b == b'>')
+        || (cur_b == b'>' && ((prev2 == b'-' && prev1 == b'-') || (prev2 == b']' && prev1 == b']')))
+    {
+        return true;
+    }
+    let in_comment_or_end =
+        (cur_b == b'-' && matches!(prev1, b'!' | b'-')) || (prev1 == b']' && cur_b == b']');
     let in_cdata_pair = matches!(
         (prev1, cur_b),
-        (b'<', b'!')
-            | (b'!' | b'A', b'[')
-            | (b'[', b'C')
-            | (b'C', b'D')
-            | (b'D' | b'T', b'A')
-            | (b'A', b'T')
+        (b'!' | b'A', b'[') | (b'[', b'C') | (b'C', b'D') | (b'D' | b'T', b'A') | (b'A', b'T')
     );
     let in_close_pair = (cur_b.is_ascii_alphabetic() || cur_b == b'>')
         && ((prev2 == b'<' && prev1 == b'/') || prev1.is_ascii_alphabetic());
-    if !in_cdata_pair && !in_close_pair {
+    if !in_comment_or_end && !in_cdata_pair && !in_close_pair {
         return false;
     }
     veto_html_cut_at(store, from, line_no_eol, pos)

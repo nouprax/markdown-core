@@ -2322,6 +2322,8 @@ impl TreeStats for DelimTransfer {
                 } else {
                     right.flow.past_popped_word_close_mask
                 };
+            let probes_top_delim = (p2 <= c1 && self.flow.probes_top_delim)
+                || ((p2 > c1 || (p2 == c1 && !l_stats.has_floor)) && right.flow.probes_top_delim);
             return Self {
                 is_non_vacant: true,
                 mutates_floor_meta,
@@ -2331,6 +2333,7 @@ impl TreeStats for DelimTransfer {
                 had_wb,
                 flow: DelimFlow {
                     popped_delims,
+                    probes_top_delim,
                     exposed_delim_close_mask,
                     exposed_word_close_mask,
                     past_popped_delim_close_mask,
@@ -2362,6 +2365,8 @@ impl TreeStats for DelimTransfer {
                 (self.flow.popped_delims + (p2 - c_rem), base)
             };
             let touches_entry = pf2 == f1;
+            let probes_top_delim = (p2 <= c_rem && self.flow.probes_top_delim)
+                || ((p2 > c_rem || (p2 == c_rem && touches_entry)) && right.flow.probes_top_delim);
             let exposed_delim_close_mask = self.flow.exposed_delim_close_mask
                 | if touches_entry {
                     right.flow.exposed_delim_close_mask
@@ -2395,6 +2400,7 @@ impl TreeStats for DelimTransfer {
                 had_wb,
                 flow: DelimFlow {
                     popped_delims,
+                    probes_top_delim,
                     exposed_delim_close_mask,
                     exposed_word_close_mask,
                     past_popped_delim_close_mask,
@@ -2414,6 +2420,7 @@ impl TreeStats for DelimTransfer {
             had_wb,
             flow: DelimFlow {
                 popped_delims: p2,
+                probes_top_delim: right.flow.probes_top_delim,
                 exposed_delim_close_mask: right.flow.exposed_delim_close_mask,
                 exposed_word_close_mask: if self_wb {
                     0
@@ -2434,10 +2441,10 @@ impl TreeStats for DelimTransfer {
     fn flow(&self, (): ()) {}
 }
 
-const ATTR_STATES: usize = 13;
-const ATTR_FOUND: u8 = 13;
-const ATTR_ABORT: u8 = 14;
-const ATTR_DEFER: u8 = 15;
+const ATTR_STATES: usize = 15;
+const ATTR_FOUND: u8 = 15;
+const ATTR_ABORT: u8 = 16;
+const ATTR_DEFER: u8 = 17;
 
 #[inline]
 const fn is_attr_ident_byte(byte: u8) -> bool {
@@ -2448,142 +2455,169 @@ const fn is_attr_ident_byte(byte: u8) -> bool {
 }
 
 #[inline]
-fn step_attr_byte(state: u8, byte: u8) -> u8 {
+fn step_attr_byte(state: u8, byte: u8) -> (u8, bool) {
     match state {
         // `WS_NO_EOL`
         0 => match byte {
-            b' ' | b'\t' => 0,
-            b'\n' => 1,
-            b'\r' => 2,
-            b'}' => ATTR_FOUND,
-            b'#' | b'.' => 3,
-            b if is_attr_ident_byte(b) => 4,
-            _ => ATTR_ABORT,
+            b' ' | b'\t' => (0, false),
+            b'\n' => (1, false),
+            b'\r' => (2, false),
+            b'}' => (ATTR_FOUND, false),
+            b'#' => (3, true),
+            b'.' => (3, false),
+            b'i' => (13, false),
+            b if is_attr_ident_byte(b) => (4, false),
+            _ => (ATTR_ABORT, false),
         },
         // `WS_SAW_EOL`
         1 => match byte {
-            b' ' | b'\t' => 1,
-            b'\n' | b'\r' => ATTR_ABORT,
-            b'}' => ATTR_FOUND,
-            b'#' | b'.' => 3,
-            b if is_attr_ident_byte(b) => 4,
-            _ => ATTR_ABORT,
+            b' ' | b'\t' => (1, false),
+            b'\n' | b'\r' => (ATTR_ABORT, false),
+            b'}' => (ATTR_FOUND, false),
+            b'#' => (3, true),
+            b'.' => (3, false),
+            b'i' => (13, false),
+            b if is_attr_ident_byte(b) => (4, false),
+            _ => (ATTR_ABORT, false),
         },
         // `WS_SAW_CR`
         2 => match byte {
-            b'\n' | b' ' | b'\t' => 1,
-            b'\r' => ATTR_ABORT,
-            b'}' => ATTR_FOUND,
-            b'#' | b'.' => 3,
-            b if is_attr_ident_byte(b) => 4,
-            _ => ATTR_ABORT,
+            b'\n' | b' ' | b'\t' => (1, false),
+            b'\r' => (ATTR_ABORT, false),
+            b'}' => (ATTR_FOUND, false),
+            b'#' => (3, true),
+            b'.' => (3, false),
+            b'i' => (13, false),
+            b if is_attr_ident_byte(b) => (4, false),
+            _ => (ATTR_ABORT, false),
         },
         // `NEED_IDENT` (immediately after `#` or `.`)
         3 => {
             if is_attr_ident_byte(byte) {
-                5
+                (5, false)
             } else {
-                ATTR_ABORT
+                (ATTR_ABORT, false)
             }
         }
         // `IN_NAME`
         4 => match byte {
-            b'=' => 6,
-            b' ' | b'\t' => 0,
-            b'\n' => 1,
-            b'\r' => 2,
-            b'}' => ATTR_FOUND,
-            b if is_attr_ident_byte(b) => 4,
-            _ => ATTR_ABORT,
+            b'=' => (6, false),
+            b' ' | b'\t' => (0, false),
+            b'\n' => (1, false),
+            b'\r' => (2, false),
+            b'}' => (ATTR_FOUND, false),
+            b if is_attr_ident_byte(b) => (4, false),
+            _ => (ATTR_ABORT, false),
         },
         // `IN_HASH_OR_DOT`
         5 => match byte {
-            b' ' | b'\t' => 0,
-            b'\n' => 1,
-            b'\r' => 2,
-            b'}' => ATTR_FOUND,
-            b if is_attr_ident_byte(b) => 5,
-            _ => ATTR_ABORT,
+            b' ' | b'\t' => (0, false),
+            b'\n' => (1, false),
+            b'\r' => (2, false),
+            b'}' => (ATTR_FOUND, false),
+            b if is_attr_ident_byte(b) => (5, false),
+            _ => (ATTR_ABORT, false),
         },
         // `AFTER_EQ`
         6 => match byte {
-            b'"' => 9,
-            b'\'' => 11,
-            b'\\' => 8,
-            b' ' | b'\t' => 0,
-            b'\n' => 1,
-            b'\r' => 2,
-            b'}' => ATTR_FOUND,
-            _ => 7,
+            b'"' => (9, false),
+            b'\'' => (11, false),
+            b'\\' => (8, false),
+            b' ' | b'\t' => (0, false),
+            b'\n' => (1, false),
+            b'\r' => (2, false),
+            b'}' => (ATTR_FOUND, false),
+            _ => (7, false),
         },
         // `UNQUOTED`
         7 => match byte {
-            b'\\' => 8,
-            b' ' | b'\t' => 0,
-            b'\n' => 1,
-            b'\r' => 2,
-            b'}' => ATTR_FOUND,
-            _ => 7,
+            b'\\' => (8, false),
+            b' ' | b'\t' => (0, false),
+            b'\n' => (1, false),
+            b'\r' => (2, false),
+            b'}' => (ATTR_FOUND, false),
+            _ => (7, false),
         },
         // `UNQUOTED_ESC`
         8 => {
             if byte.is_ascii_punctuation() {
-                7
+                (7, false)
             } else {
                 match byte {
-                    b' ' | b'\t' => 0,
-                    b'\n' => 1,
-                    b'\r' => 2,
-                    b'}' => ATTR_FOUND,
-                    _ => 7,
+                    b' ' | b'\t' => (0, false),
+                    b'\n' => (1, false),
+                    b'\r' => (2, false),
+                    b'}' => (ATTR_FOUND, false),
+                    _ => (7, false),
                 }
             }
         }
         // `DQUOTE`
         9 => match byte {
-            b'"' => 0,
-            b'\\' => 10,
-            b'\n' | b'\r' => ATTR_DEFER,
-            _ => 9,
+            b'"' => (0, false),
+            b'\\' => (10, false),
+            b'\n' | b'\r' => (ATTR_DEFER, false),
+            _ => (9, false),
         },
         // `DQUOTE_ESC`
         10 => {
             if byte.is_ascii_punctuation() {
-                9
+                (9, false)
             } else {
                 match byte {
-                    b'"' => 0,
-                    b'\\' => 10,
-                    b'\n' | b'\r' => ATTR_DEFER,
-                    _ => 9,
+                    b'"' => (0, false),
+                    b'\\' => (10, false),
+                    b'\n' | b'\r' => (ATTR_DEFER, false),
+                    _ => (9, false),
                 }
             }
         }
         // `SQUOTE`
         11 => match byte {
-            b'\'' => 0,
-            b'\\' => 12,
-            b'\n' | b'\r' => ATTR_DEFER,
-            _ => 11,
+            b'\'' => (0, false),
+            b'\\' => (12, false),
+            b'\n' | b'\r' => (ATTR_DEFER, false),
+            _ => (11, false),
         },
         // `SQUOTE_ESC`
         12 => {
             if byte.is_ascii_punctuation() {
-                11
+                (11, false)
             } else {
                 match byte {
-                    b'\'' => 0,
-                    b'\\' => 12,
-                    b'\n' | b'\r' => ATTR_DEFER,
-                    _ => 11,
+                    b'\'' => (0, false),
+                    b'\\' => (12, false),
+                    b'\n' | b'\r' => (ATTR_DEFER, false),
+                    _ => (11, false),
                 }
             }
         }
-        other => other,
+        // `NAME_I` (`i` immediately after start or whitespace)
+        13 => match byte {
+            b'd' => (14, false),
+            b'=' => (6, false),
+            b' ' | b'\t' => (0, false),
+            b'\n' => (1, false),
+            b'\r' => (2, false),
+            b'}' => (ATTR_FOUND, false),
+            b if is_attr_ident_byte(b) => (4, false),
+            _ => (ATTR_ABORT, false),
+        },
+        // `NAME_ID` (`id` immediately after start or whitespace; valueless termination sets anchor)
+        14 => match byte {
+            b'=' => (6, false),
+            b' ' | b'\t' => (0, true),
+            b'\n' => (1, true),
+            b'\r' => (2, true),
+            b'}' => (ATTR_FOUND, true),
+            b if is_attr_ident_byte(b) => (4, false),
+            _ => (ATTR_ABORT, false),
+        },
+        other => (other, false),
     }
 }
 
-/// Associative 13-state DFA transition summary for `{...}` inline attributes.
+/// Associative 15-state DFA transition summary for `{...}` inline attributes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AttrCloseStats {
     pub table: [u8; ATTR_STATES],
@@ -2617,14 +2651,14 @@ impl AttrCloseStats {
 
     pub fn from_slice_with_mask(bytes: &[u8], mask: ByteMask) -> Self {
         const ATTR_WS_MASK: ByteMask = ByteMask::of(b" \t");
-        const ATTR_PUNCT_OR_EOL_MASK: ByteMask = ByteMask::of(b"\n\r{}\"'=#.\\");
+        const ATTR_PUNCT_OR_EOL_MASK: ByteMask = ByteMask::of(b"\n\r{}\"'=#.\\id");
         const ATTR_ACTIVE_MASK: ByteMask = ATTR_WS_MASK.union(ATTR_PUNCT_OR_EOL_MASK);
         if bytes.is_empty() {
             return Self::default();
         }
         if !mask.overlaps(ATTR_ACTIVE_MASK) {
             return Self {
-                table: [4, 4, 4, 5, 4, 5, 7, 7, 7, 9, 9, 11, 11],
+                table: [4, 4, 4, 5, 4, 5, 7, 7, 7, 9, 9, 11, 11, 4, 4],
                 anchor_mask: 0,
                 has_eq_or_quote: false,
             };
@@ -2632,27 +2666,24 @@ impl AttrCloseStats {
         if mask != ByteMask::ALL && !mask.overlaps(ATTR_PUNCT_OR_EOL_MASK) {
             if mask.is_subset_of(ATTR_WS_MASK) {
                 return Self {
-                    table: [0, 1, 1, ATTR_ABORT, 0, 0, 0, 0, 0, 9, 9, 11, 11],
-                    anchor_mask: 0,
+                    table: [0, 1, 1, ATTR_ABORT, 0, 0, 0, 0, 0, 9, 9, 11, 11, 0, 0],
+                    anchor_mask: 1u16 << 14,
                     has_eq_or_quote: false,
                 };
             }
+            let lead_ws = matches!(bytes[0], b' ' | b'\t');
             let end_st = if matches!(bytes[bytes.len() - 1], b' ' | b'\t') {
                 0
             } else {
                 4
             };
-            let st3 = if matches!(bytes[0], b' ' | b'\t') {
-                ATTR_ABORT
-            } else {
-                end_st
-            };
+            let st3 = if lead_ws { ATTR_ABORT } else { end_st };
             return Self {
                 table: [
                     end_st, end_st, end_st, st3, end_st, end_st, end_st, end_st, end_st, 9, 9, 11,
-                    11,
+                    11, end_st, end_st,
                 ],
-                anchor_mask: 0,
+                anchor_mask: if lead_ws { 1u16 << 14 } else { 0 },
                 has_eq_or_quote: false,
             };
         }
@@ -2667,10 +2698,11 @@ impl AttrCloseStats {
             while s < ATTR_STATES {
                 let cur = out.table[s];
                 if (cur as usize) < ATTR_STATES {
-                    if b == b'#' && cur <= 2 {
+                    let (next_st, marks_anc) = step_attr_byte(cur, b);
+                    if marks_anc {
                         out.anchor_mask |= 1u16 << s;
                     }
-                    out.table[s] = step_attr_byte(cur, b);
+                    out.table[s] = next_st;
                 }
                 s += 1;
             }
@@ -2977,6 +3009,7 @@ pub const VEILED_MID_DELIM: DelimTransfer = DelimTransfer {
     had_wb: false,
     flow: DelimFlow {
         popped_delims: 0,
+        probes_top_delim: false,
         exposed_delim_close_mask: 0,
         exposed_word_close_mask: 0,
         past_popped_delim_close_mask: 0,
@@ -4617,10 +4650,11 @@ where
                 if matches!(b, b'=' | b'"' | b'\'') {
                     has_eq_or_quote = true;
                 }
-                if b == b'#' && state <= 2 {
+                let (next_st, marks_anc) = step_attr_byte(state, b);
+                if marks_anc {
                     has_anchor = true;
                 }
-                state = step_attr_byte(state, b);
+                state = next_st;
                 if state == ATTR_FOUND {
                     return Some(Ok((pos + 1, has_eq_or_quote, has_anchor)));
                 }
@@ -4633,7 +4667,7 @@ where
                 cur.step(1);
             }
             if first_end >= host_end {
-                return if state >= 9 {
+                return if matches!(state, 9..=12) {
                     None
                 } else {
                     Some(Err(Miss::Exhausted { read_to: host_end }))
@@ -4703,10 +4737,11 @@ where
                         if matches!(b, b'=' | b'"' | b'\'') {
                             has_eq_or_quote = true;
                         }
-                        if b == b'#' && state <= 2 {
+                        let (next_st, marks_anc) = step_attr_byte(state, b);
+                        if marks_anc {
                             has_anchor = true;
                         }
-                        state = step_attr_byte(state, b);
+                        state = next_st;
                         if state == ATTR_FOUND {
                             outcome = Some(Some(Ok((pos + 1, has_eq_or_quote, has_anchor))));
                             return Walk::Stop;
@@ -4729,11 +4764,172 @@ where
                 return res;
             }
         }
-        if state >= 9 {
+        if matches!(state, 9..=12) {
             None
         } else {
             Some(Err(Miss::Exhausted { read_to: host_end }))
         }
+    }
+
+    /// Locates the piece span within `[from, host_end)` (`byte_at(host_end - 1) == Some(b'}')`)
+    /// containing the rightmost `#id` or valueless `id` anchor in `O(log P)` via [`AttrCloseStats`].
+    pub fn last_attr_anchor_span(&self, from: usize, host_end: usize) -> Option<Bounds> {
+        let inner_hi = host_end.saturating_sub(1);
+        if from >= inner_hi {
+            return None;
+        }
+        let (start_idx, first_bounds, _) = self.piece_at_offset(from)?;
+        let (end_idx, last_bounds, _) = self.piece_at_offset(host_end - 1)?;
+        if start_idx == end_idx {
+            return Some(Bounds::new(from, inner_hi));
+        }
+
+        let mut state: u8 = 0;
+        let mut last_span: Option<Bounds> = None;
+        let mut last_tree: Option<(usize, usize, usize, u8)> = None;
+
+        let (walk_from, mut cur_base) = if from > first_bounds.start {
+            let first_end = first_bounds.end.min(host_end);
+            let first_holes;
+            let mut cur = seam_cur!(self, Bounds::new(from, first_end), first_holes);
+            while let Some(b) = cur.peek() {
+                let (next_st, marks_anc) = step_attr_byte(state, b);
+                if marks_anc {
+                    last_span = Some(Bounds::new(from, first_end.min(inner_hi).max(from)));
+                }
+                state = next_st;
+                if (state as usize) >= ATTR_STATES {
+                    return last_span;
+                }
+                cur.step(1);
+            }
+            (start_idx + 1, first_bounds.end)
+        } else {
+            (start_idx, first_bounds.start)
+        };
+
+        if walk_from < end_idx && walk_from < self.tree.count() {
+            let walk_hi = end_idx.min(self.tree.count());
+            self.walk_span(walk_from, walk_hi, &mut |visit| match visit {
+                Visit::Tree {
+                    stats,
+                    first,
+                    count,
+                    ..
+                } => {
+                    if (state as usize) >= ATTR_STATES {
+                        return Walk::Stop;
+                    }
+                    let ss = stats.seam_stats();
+                    let next = ss.attr_close.table[state as usize];
+                    if (next as usize) < ATTR_STATES {
+                        if (ss.attr_close.anchor_mask & (1u16 << state)) != 0 {
+                            last_tree = Some((first, first + count, cur_base, state));
+                        }
+                        state = next;
+                        cur_base += ss.bytes;
+                        Walk::Pass
+                    } else {
+                        Walk::Open
+                    }
+                }
+                Visit::Item { item, index, .. } => {
+                    if (state as usize) >= ATTR_STATES {
+                        return Walk::Stop;
+                    }
+                    let ps = item.piece_seam();
+                    let next = ps.attr_close.table[state as usize];
+                    if (next as usize) < ATTR_STATES {
+                        if (ps.attr_close.anchor_mask & (1u16 << state)) != 0 {
+                            last_tree = Some((index, index + 1, cur_base, state));
+                        }
+                        state = next;
+                        cur_base += item.piece_len();
+                        Walk::Pass
+                    } else {
+                        Walk::Stop
+                    }
+                }
+            });
+        }
+
+        if (state as usize) < ATTR_STATES && end_idx >= walk_from {
+            let last_lo = last_bounds.start.max(from);
+            let last_holes;
+            let mut cur = seam_cur!(self, Bounds::new(last_lo, host_end), last_holes);
+            let mut hit_in_last = false;
+            while let Some(b) = cur.peek() {
+                let (next_st, marks_anc) = step_attr_byte(state, b);
+                if marks_anc {
+                    hit_in_last = true;
+                }
+                state = next_st;
+                if (state as usize) >= ATTR_STATES {
+                    break;
+                }
+                cur.step(1);
+            }
+            if hit_in_last {
+                return Some(Bounds::new(last_lo, inner_hi.max(last_lo)));
+            }
+        }
+
+        if let Some((mut sub_lo, mut sub_hi, mut sub_base, mut sub_st)) = last_tree {
+            while sub_hi - sub_lo > 1 {
+                let open_lo = sub_lo;
+                let open_hi = sub_hi;
+                let mut cur_b = sub_base;
+                let mut cur_s = sub_st;
+                let mut child_hit: Option<(usize, usize, usize, u8)> = None;
+                self.walk_span(open_lo, open_hi, &mut |visit| match visit {
+                    Visit::Tree {
+                        stats,
+                        first,
+                        count,
+                        ..
+                    } => {
+                        if first == open_lo && first + count == open_hi {
+                            return Walk::Open;
+                        }
+                        let ss = stats.seam_stats();
+                        let next = ss.attr_close.table[cur_s as usize];
+                        if (next as usize) < ATTR_STATES {
+                            if (ss.attr_close.anchor_mask & (1u16 << cur_s)) != 0 {
+                                child_hit = Some((first, first + count, cur_b, cur_s));
+                            }
+                            cur_s = next;
+                            cur_b += ss.bytes;
+                            Walk::Pass
+                        } else {
+                            Walk::Open
+                        }
+                    }
+                    Visit::Item { item, index, .. } => {
+                        let ps = item.piece_seam();
+                        let next = ps.attr_close.table[cur_s as usize];
+                        if (next as usize) < ATTR_STATES {
+                            if (ps.attr_close.anchor_mask & (1u16 << cur_s)) != 0 {
+                                child_hit = Some((index, index + 1, cur_b, cur_s));
+                            }
+                            cur_s = next;
+                            cur_b += item.piece_len();
+                            Walk::Pass
+                        } else {
+                            Walk::Stop
+                        }
+                    }
+                });
+                let Some(hit) = child_hit else {
+                    break;
+                };
+                (sub_lo, sub_hi, sub_base, sub_st) = hit;
+            }
+            let (_, piece_b, _) = self.piece_at_offset(sub_base)?;
+            let lo = piece_b.start.max(from);
+            return Some(Bounds::new(lo, piece_b.end.min(inner_hi).max(lo)));
+        }
+
+        last_span
     }
 
     pub fn has_esc_or_amp(&self, bounds: Bounds) -> Option<bool> {
@@ -5402,6 +5598,7 @@ where
                     && !(below.has_floor && ss.delim.probes_floor_meta)
                     && ss.delim.popped_floors == 0
                     && no_exposed_pair
+                    && !df.probes_top_delim
                     && df.popped_delims <= below.top_delim_count
                     && cur_pos + ss.bytes <= host_end
                 {
@@ -5426,6 +5623,7 @@ where
                     && pd.popped_floors == 0
                     && item_end <= host_end
                     && no_exposed_pair
+                    && !df.probes_top_delim
                     && df.popped_delims <= below.top_delim_count
                 {
                     if let Some(next_entries) = pd.compose_on(&state.entries) {
@@ -5555,7 +5753,7 @@ where
                     && !delim.mutates_floor_meta
                     && floor_probe_ok
                     && delim.popped_floors == 0
-                    && df.popped_delims <= *common_delims
+                    && df.popped_delims + u32::from(df.probes_top_delim) <= *common_delims
                     && no_past_pair
             };
             if !can_skip {

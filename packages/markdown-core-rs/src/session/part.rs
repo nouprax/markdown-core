@@ -296,6 +296,11 @@ impl WindowTapeAccess for PartView<'_> {
         self.tree
             .next_active_inline_piece(from_piece..limit_piece, stop_mask)
     }
+
+    fn last_attr_anchor_span(&self, after_open: usize, close_end: usize) -> Option<Bounds> {
+        self.tree
+            .last_attr_anchor_span(self.text, after_open, close_end)
+    }
 }
 
 impl<'a> PartView<'a> {
@@ -4494,7 +4499,11 @@ fn collect_delim_marks(view: &PartView<'_>, pieces: &Range<usize>) -> Option<Vec
             let rs = rel_base + trec.rel_start as usize;
             let re = rel_base + trec.rel_end as usize;
             let clean_bits = trec.flag & !SPLIT_CONT_LEAF;
-            if (trec.flag & SPLIT_CONT_LEAF) != 0 && trec.tag.as_delimiter().is_some() {
+            if (trec.flag & SPLIT_CONT_LEAF) != 0
+                && (trec.tag.as_delimiter().is_some()
+                    || trec.tag == RecTag::SPACE
+                    || trec.tag == RecTag::LITERAL)
+            {
                 if let Some(prev) = out.last_mut() {
                     if prev.0 == trec.tag
                         && prev.1 == clean_bits
