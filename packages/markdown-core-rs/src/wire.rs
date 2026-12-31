@@ -32,6 +32,8 @@ const TEXT: u8 = 3;
 const TOKENS: u8 = 4;
 /// The status of a message that holds the nodes of a tile.
 const NODES: u8 = 5;
+/// The status of a message that holds the table columns of a tile or part.
+const COLUMNS: u8 = 6;
 /// The failure a message reports when an offset or document size is out of bounds.
 pub const BOUNDS: u32 = 2;
 /// The failure a message reports when a session edit's `base_revision` is stale.
@@ -172,10 +174,6 @@ pub fn encode_tile_nodes(mut tile: TileNodes, text: SourceText<'_>, unit: Unit) 
     let mut content = core::mem::take(&mut tile.nodes);
     for head in tile.path {
         out.u32(head.slot);
-        out.bool(head.offset.is_some());
-        if let Some(offset) = head.offset {
-            out.u32(offset);
-        }
         out.bool(head.closed);
         out.bool(head.opener.is_some());
         if let Some(opener) = head.opener {
@@ -199,6 +197,19 @@ pub fn encode_tile_nodes(mut tile: TileNodes, text: SourceText<'_>, unit: Unit) 
         },
     };
     out.document(&document);
+    out.seal().unwrap_or_else(|| failure(BOUNDS))
+}
+
+/// Encode the table columns of a tile or a part of a tile into an `MCB4`
+/// message (`status = 6`): `Bool` present, and when present `u32` starting
+/// column index followed by `[TableColumn]`.
+pub fn encode_table_columns(columns: Option<(u32, &[Flow])>) -> Vec<u8> {
+    let mut out = Out::new(COLUMNS);
+    out.bool(columns.is_some());
+    if let Some((start_col, cols)) = columns {
+        out.u32(start_col);
+        out.columns(cols);
+    }
     out.seal().unwrap_or_else(|| failure(BOUNDS))
 }
 
@@ -227,13 +238,22 @@ pub fn encode_diff(
         if let Some(old) = tile.before {
             out.bounds(old, before, unit);
         }
-        // A tile that is has a part that reads otherwise.
         out.bool(tile.after.is_some());
-        if let (Some(new), Some(part)) = (tile.after, tile.touched) {
+        if let Some(new) = tile.after {
             out.bounds(new, after, unit);
-            out.bounds(part, after, unit);
+            out.count(tile.touched_parts.len());
+            for &part in &tile.touched_parts {
+                out.bounds(part, after, unit);
+            }
         }
         out.u8(tile.causes.bits());
+    }
+    out.count(diff.containers.len());
+    for container in &diff.containers {
+        out.u64(container.opener_owner.0);
+        out.bounds(container.bounds, after, unit);
+        out.bytes.extend_from_slice(&container.depth.to_le_bytes());
+        out.u8(container.altered_fields.bits());
     }
     out.seal().unwrap_or_else(|| failure(BOUNDS))
 }

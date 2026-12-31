@@ -1,7 +1,10 @@
 //! Live 256-byte topological [`PhaseTable`] compiled from active [`ElementSpec`]s.
 
-use super::probe::{ByteMask, ElementSpec};
-use crate::contract::{Feature, Phase, ProfileError, ProfileId, RuleId};
+use super::probe::{
+    ByteMask, ElementSpec, InlineCutVetoFn, InlineFallbackCutFn, LineTailStartFn, PostTextMode,
+    ProseFoldCheckFn, SubTokenCutFn, UnresolvedRefHooks,
+};
+use crate::contract::{ElemState, Feature, Phase, ProfileError, ProfileId, RuleId};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Optional rule-order override supplied when building a custom dialect profile.
@@ -11,6 +14,7 @@ pub struct RuleOrderOverride {
     pub extra_before: Vec<RuleId>,
     pub extra_after: Vec<RuleId>,
     pub extra_requires: Vec<RuleId>,
+    pub schema_version: u16,
 }
 
 #[derive(Clone, Debug)]
@@ -99,7 +103,24 @@ pub struct PhaseTable {
     fast_specs: Box<[Option<ElementSpec>]>,
     upper_specs: Box<[(RuleId, ElementSpec)]>,
     inline_stop_mask: ByteMask,
+    base_stop_mask: ByteMask,
+    filtered_starter_mask: ByteMask,
+    filtered_stops: Box<[(ByteMask, ByteMask)]>,
     bra_ctx_dep_mask: ByteMask,
+    tail_end_mask: ByteMask,
+    section_split_mask: ByteMask,
+    escape_mask: ByteMask,
+    escape_code: Option<u8>,
+    cross_seam_post_mask: ByteMask,
+    post_wake_mask: ByteMask,
+    cont_prefix_mask: ByteMask,
+    inline_tail_finders: Box<[LineTailStartFn]>,
+    prose_tail_finders: Box<[LineTailStartFn]>,
+    prose_fold_checks: Box<[ProseFoldCheckFn]>,
+    inline_cut_vetoes: Box<[InlineCutVetoFn]>,
+    inline_sub_cuts: Box<[SubTokenCutFn]>,
+    inline_fallback_cuts: Box<[InlineFallbackCutFn]>,
+    unresolved_ref: Option<UnresolvedRefHooks>,
     prose_fallback: Option<RuleId>,
     blank_line_rule: Option<RuleId>,
     tail_space_break_rule: Option<RuleId>,
@@ -248,22 +269,105 @@ impl PhaseTable {
         }
         upper_specs.sort_by_key(|(id, _)| *id);
 
-        let mut inline_stop_mask = ByteMask::of(b"\r\n\\");
+        let mut inline_stop_mask = ByteMask::of(b"\r\n");
+        let mut base_stop_mask = ByteMask::of(b"\r\n");
+        let mut filtered_starter_mask = ByteMask::NONE;
+        let mut filtered_stops: Vec<(ByteMask, ByteMask)> = Vec::new();
         let mut bra_ctx_dep_mask = ByteMask::NONE;
+        let mut tail_end_mask = ByteMask::NONE;
+        let mut section_split_mask = ByteMask::NONE;
+        let mut escape_mask = ByteMask::NONE;
+        let mut cross_seam_post_mask = ByteMask::NONE;
+        let mut decoded_inline_mask = ByteMask::NONE;
+        let mut inline_tail_finders: Vec<LineTailStartFn> = Vec::new();
+        let mut prose_tail_finders: Vec<LineTailStartFn> = Vec::new();
+        let mut inline_cut_vetoes: Vec<InlineCutVetoFn> = Vec::new();
+        let mut inline_sub_cuts: Vec<SubTokenCutFn> = Vec::new();
+        let mut inline_fallback_cuts: Vec<InlineFallbackCutFn> = Vec::new();
+        let mut unresolved_ref = None;
         let mut tail_space_break_rule = None;
-        for phase in [Phase::InlineLexical, Phase::Bracket, Phase::Delimiter] {
+        for phase in [
+            Phase::InlineLexical,
+            Phase::Bracket,
+            Phase::Delimiter,
+            Phase::PostText,
+        ] {
             for spec in &phases[phase_slot(phase)].specs {
-                inline_stop_mask = inline_stop_mask.union(spec.starts);
+                if phase != Phase::PostText {
+                    inline_stop_mask = inline_stop_mask.union(spec.starts);
+                    let p_filter = spec
+                        .inline
+                        .map_or(ByteMask::ALL, |ih| ih.piece_filter_bytes);
+                    if p_filter == ByteMask::ALL {
+                        base_stop_mask = base_stop_mask.union(spec.starts);
+                    } else {
+                        filtered_starter_mask = filtered_starter_mask.union(spec.starts);
+                        filtered_stops.push((spec.starts, p_filter));
+                    }
+                }
                 if let Some(ih) = spec.inline {
-                    bra_ctx_dep_mask = bra_ctx_dep_mask.union(ih.depends_on_bra_ctx_bytes);
-                    if ih.is_tail_space_break && tail_space_break_rule.is_none() {
-                        tail_space_break_rule = Some(spec.id);
+                    if phase != Phase::PostText {
+                        bra_ctx_dep_mask = bra_ctx_dep_mask.union(ih.depends_on_bra_ctx_bytes);
+                        if ih.is_tail_space_break && tail_space_break_rule.is_none() {
+                            tail_space_break_rule = Some(spec.id);
+                        }
+                        if ih.is_escape_prefix {
+                            escape_mask = escape_mask.union(spec.starts);
+                        }
+                        if ih.decode_for_post_text.is_some()
+                            || (ih.post_text_mode)(ElemState::default())
+                                == PostTextMode::DecodedInline
+                        {
+                            decoded_inline_mask = decoded_inline_mask.union(spec.starts);
+                        }
+                    } else if ih.is_cross_seam_post_text {
+                        cross_seam_post_mask = cross_seam_post_mask.union(spec.starts);
+                    }
+                    if unresolved_ref.is_none() {
+                        unresolved_ref = ih.unresolved_ref;
+                    }
+                    tail_end_mask = tail_end_mask.union(ih.tail_end_bytes);
+                    section_split_mask = section_split_mask.union(ih.section_split_bytes);
+                    if let Some(tf) = ih.find_tail_start {
+                        inline_tail_finders.push(tf);
+                    }
+                    if let Some(vf) = ih.veto_cut_at {
+                        inline_cut_vetoes.push(vf);
+                    }
+                    if let Some(sf) = ih.allow_sub_cut {
+                        inline_sub_cuts.push(sf);
+                    }
+                    if let Some(fc) = ih.fallback_cut_at {
+                        inline_fallback_cuts.push(fc);
                     }
                 }
             }
         }
+        let escape_code = (0u8..=127).find(|&b| escape_mask.has(b));
+        let post_wake_mask = cross_seam_post_mask.union(decoded_inline_mask);
 
+        let mut cont_prefix_mask = ByteMask::of(b" \t");
+        for spec in &phases[phase_slot(Phase::Container)].specs {
+            if let Some(bh) = spec.block {
+                cont_prefix_mask = cont_prefix_mask.union(bh.cont_prefix_bytes);
+            }
+        }
+
+        let mut prose_fold_checks: Vec<ProseFoldCheckFn> = Vec::new();
         let flow_specs = &phases[phase_slot(Phase::FlowLeaf)].specs;
+        for spec in flow_specs {
+            if let Some(bh) = spec.block {
+                tail_end_mask = tail_end_mask.union(bh.tail_end_bytes);
+                if bh.peel_prose_tail.is_some() {
+                    if let Some(tf) = bh.find_tail_start {
+                        prose_tail_finders.push(tf);
+                    }
+                }
+                if let Some(fc) = bh.folds_prior_prose_at {
+                    prose_fold_checks.push(fc);
+                }
+            }
+        }
         let prose_fallback = flow_specs
             .iter()
             .rfind(|spec| spec.block.is_some_and(|b| b.is_prose_fallback))
@@ -281,7 +385,24 @@ impl PhaseTable {
             fast_specs,
             upper_specs: upper_specs.into_boxed_slice(),
             inline_stop_mask,
+            base_stop_mask,
+            filtered_starter_mask,
+            filtered_stops: filtered_stops.into_boxed_slice(),
             bra_ctx_dep_mask,
+            tail_end_mask,
+            section_split_mask,
+            escape_mask,
+            escape_code,
+            cross_seam_post_mask,
+            post_wake_mask,
+            cont_prefix_mask,
+            inline_tail_finders: inline_tail_finders.into_boxed_slice(),
+            prose_tail_finders: prose_tail_finders.into_boxed_slice(),
+            prose_fold_checks: prose_fold_checks.into_boxed_slice(),
+            inline_cut_vetoes: inline_cut_vetoes.into_boxed_slice(),
+            inline_sub_cuts: inline_sub_cuts.into_boxed_slice(),
+            inline_fallback_cuts: inline_fallback_cuts.into_boxed_slice(),
+            unresolved_ref,
             prose_fallback,
             blank_line_rule,
             tail_space_break_rule,
@@ -337,8 +458,142 @@ impl PhaseTable {
     }
 
     #[inline]
+    pub const fn filtered_starter_mask(&self) -> ByteMask {
+        self.filtered_starter_mask
+    }
+
+    #[inline]
+    pub fn stop_mask_for_piece(&self, piece_mask: ByteMask) -> ByteMask {
+        let mut mask = self.base_stop_mask;
+        for &(starts, filter) in &self.filtered_stops {
+            if piece_mask.first_shared(&filter).is_some() {
+                mask = mask.union(starts);
+            }
+        }
+        mask
+    }
+
+    #[inline]
+    pub fn piece_has_inline_stops(&self, piece_mask: ByteMask) -> bool {
+        piece_mask.first_shared(&self.base_stop_mask).is_some()
+            || piece_mask.first_shared(&self.section_split_mask).is_some()
+            || self.filtered_stops.iter().any(|&(starts, filter)| {
+                piece_mask.first_shared(&filter).is_some()
+                    && piece_mask.first_shared(&starts).is_some()
+            })
+    }
+
+    #[inline]
     pub const fn bra_ctx_dep_mask(&self) -> ByteMask {
         self.bra_ctx_dep_mask
+    }
+
+    #[inline]
+    pub const fn tail_end_mask(&self) -> ByteMask {
+        self.tail_end_mask
+    }
+
+    #[inline]
+    pub const fn section_split_mask(&self) -> ByteMask {
+        self.section_split_mask
+    }
+
+    #[inline]
+    pub const fn escape_mask(&self) -> ByteMask {
+        self.escape_mask
+    }
+
+    #[inline]
+    pub const fn escape_code(&self) -> Option<u8> {
+        self.escape_code
+    }
+
+    #[inline]
+    pub const fn cross_seam_post_mask(&self) -> ByteMask {
+        self.cross_seam_post_mask
+    }
+
+    #[inline]
+    pub const fn post_wake_mask(&self) -> ByteMask {
+        self.post_wake_mask
+    }
+
+    #[inline]
+    pub const fn unresolved_ref_hooks(&self) -> Option<UnresolvedRefHooks> {
+        self.unresolved_ref
+    }
+
+    fn next_line_folds_prose(&self, store: &crate::text::TextStore, line_no_eol: usize) -> bool {
+        if self.prose_fold_checks.is_empty() {
+            return false;
+        }
+        let doc_len = store.len_bytes();
+        let pos = store.next_line_end(line_no_eol);
+        if pos >= doc_len {
+            return false;
+        }
+        let next_end = store.next_line_end(pos).min(doc_len);
+        let mut cur = store.cursor_in(crate::ast::Bounds::new(pos, next_end));
+        while cur.peek().is_some_and(|b| self.cont_prefix_mask.has(b)) {
+            cur.step(1);
+        }
+        let check_pos = cur.pos();
+        self.prose_fold_checks
+            .iter()
+            .any(|check| check(store, check_pos))
+    }
+
+    #[must_use]
+    pub fn find_tail_open(
+        &self,
+        store: &crate::text::TextStore,
+        from: usize,
+        line_no_eol: usize,
+        rule: RuleId,
+    ) -> Option<usize> {
+        let block_hooks = self.spec_of(rule).and_then(|s| s.block);
+        let is_prose = self.is_prose_fallback(rule);
+        let run_inline_tail = block_hooks.is_some_and(|b| b.peels_inline_tail)
+            || (is_prose && self.next_line_folds_prose(store, line_no_eol));
+        let mut tail_open: Option<usize> = None;
+        if run_inline_tail {
+            for finder in &self.inline_tail_finders {
+                if let Some(pos) = finder(store, from, line_no_eol) {
+                    tail_open = Some(tail_open.map_or(pos, |cur| cur.min(pos)));
+                }
+            }
+        }
+        let eff_end = tail_open.unwrap_or(line_no_eol);
+        if is_prose {
+            for finder in &self.prose_tail_finders {
+                if let Some(pos) = finder(store, from, eff_end) {
+                    tail_open = Some(tail_open.map_or(pos, |cur| cur.min(pos)));
+                }
+            }
+        } else if let Some(finder) = block_hooks
+            .filter(|b| b.peel_prose_tail.is_none())
+            .and_then(|b| b.find_tail_start)
+        {
+            if let Some(pos) = finder(store, from, eff_end) {
+                tail_open = Some(tail_open.map_or(pos, |cur| cur.min(pos)));
+            }
+        }
+        tail_open
+    }
+
+    #[inline]
+    pub fn inline_cut_vetoes(&self) -> &[InlineCutVetoFn] {
+        &self.inline_cut_vetoes
+    }
+
+    #[inline]
+    pub fn inline_sub_cuts(&self) -> &[SubTokenCutFn] {
+        &self.inline_sub_cuts
+    }
+
+    #[inline]
+    pub fn inline_fallback_cuts(&self) -> &[InlineFallbackCutFn] {
+        &self.inline_fallback_cuts
     }
 
     #[inline]
@@ -359,6 +614,13 @@ impl PhaseTable {
     #[inline]
     pub fn is_prose_fallback(&self, rule: RuleId) -> bool {
         self.prose_fallback == Some(rule)
+    }
+
+    #[inline]
+    pub fn splits_section_scope(&self, rule: RuleId) -> bool {
+        self.spec_of(rule)
+            .and_then(|s| s.inline)
+            .is_some_and(|ih| ih.splits_section_scope)
     }
 }
 
@@ -492,6 +754,12 @@ fn compute_profile_id(
             for dep in spec.after {
                 mix(&mut hash, u64::from(dep.0));
             }
+            mix(
+                &mut hash,
+                spec.inline
+                    .and_then(|ih| ih.custom_fn)
+                    .map_or(0, |fp| fp as usize as u64),
+            );
             if let Some(ov) = ov_map.get(&spec.id) {
                 for dep in &ov.extra_before {
                     mix(&mut hash, u64::from(dep.0));
@@ -499,6 +767,7 @@ fn compute_profile_id(
                 for dep in &ov.extra_after {
                     mix(&mut hash, u64::from(dep.0));
                 }
+                mix(&mut hash, u64::from(ov.schema_version));
             }
         }
     }

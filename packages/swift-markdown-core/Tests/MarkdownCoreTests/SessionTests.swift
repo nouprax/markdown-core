@@ -41,8 +41,9 @@ import Testing
         #expect(diff1.tiles.count == 1)
         #expect(diff1.tiles[0].before == Bounds(start: 0, end: 11))
         #expect(diff1.tiles[0].after == Bounds(start: 0, end: 15))
-        #expect(diff1.tiles[0].touched == Bounds(start: 0, end: 15))
+        #expect(diff1.tiles[0].touchedParts == [Bounds(start: 0, end: 15)])
         #expect(diff1.tiles[0].causes == [.text, .structure])
+        #expect(diff1.containers.isEmpty)
 
         // Update `[ref]` URL ("# Rocket Head\n\nSee [ref].\n\n[ref]: " = 34 UTF-16 units).
         let diff2 = try session.applyEdits(
@@ -75,7 +76,7 @@ import Testing
         utf8Session.close()
     }
 
-    @Test("container-interior edits list one tile, and the tiles of a list that turns loose")
+    @Test("container-interior edits list one tile, and O(1) container delta when a list turns loose")
     func containerInteriorSessionFlow() throws {
         var lines = ["> [!NOTE] Container"]
         for idx in 0..<200 {
@@ -111,6 +112,7 @@ import Testing
         let itemSpan = try #require(diff1.tiles[0].after)
         #expect(itemSpan.end - itemSpan.start < 40)
         #expect(diff1.tiles[0].causes == [.text, .structure])
+        #expect(diff1.containers.isEmpty)
         #expect(try session.document() == Document.parse(session.text(), unit: .utf8))
 
         let updatedText = try session.text()
@@ -122,12 +124,14 @@ import Testing
         afterLine += 1
 
         let diff2 = try session.applyEdits([.insert(at: afterLine, text: ">\n")])
-        // Each tile of the list is listed with `container`: the list it is in is loose now.
-        #expect(diff2.tiles.filter { $0.causes.contains(.container) }.count == 200)
+        #expect(diff2.tiles.count <= 2)
+        #expect(diff2.containers.count == 1)
+        #expect(diff2.containers[0].depth == 1)
+        #expect(diff2.containers[0].alteredFields == [.tight])
         #expect(try session.document() == Document.parse(session.text(), unit: .utf8))
     }
 
-    @Test("table row edits list one tile, and alignment edits the rows of the table")
+    @Test("table row edits list one tile, and alignment edits emit O(1) container delta")
     func tableRowSessionFlow() throws {
         var tblLines = ["| Key | Value |", "| :- | -: |"]
         for idx in 0..<200 {
@@ -152,6 +156,7 @@ import Testing
         let rowSpan = try #require(tblDiff1.tiles[0].after)
         #expect(rowSpan.end - rowSpan.start < 32)
         #expect(tblDiff1.tiles[0].causes == [.text, .structure])
+        #expect(tblDiff1.containers.isEmpty)
         #expect(try tblSession.document() == Document.parse(tblSession.text(), unit: .utf8))
 
         let alignTarget = "| :- | -: |"
@@ -163,8 +168,10 @@ import Testing
                 with: "| -: | :- |"
             )
         ])
-        // Each row is listed with `container`: the columns of its table changed.
-        #expect(tblDiff2.tiles.filter { $0.causes.contains(.container) }.count == 201)
+        #expect(tblDiff2.tiles.count == 1)
+        #expect(tblDiff2.containers.count == 1)
+        #expect(tblDiff2.containers[0].depth == 0)
+        #expect(tblDiff2.containers[0].alteredFields == [.columns])
         #expect(try tblSession.document() == Document.parse(tblSession.text(), unit: .utf8))
     }
 

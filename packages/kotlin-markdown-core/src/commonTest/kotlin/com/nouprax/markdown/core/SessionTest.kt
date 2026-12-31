@@ -52,8 +52,9 @@ class SessionTest {
             assertEquals(1, diff1.tiles.size)
             assertEquals(Bounds(0L, 11L), diff1.tiles[0].before)
             assertEquals(Bounds(0L, 15L), diff1.tiles[0].after)
-            assertEquals(Bounds(0L, 15L), diff1.tiles[0].touched)
+            assertEquals(listOf(Bounds(0L, 15L)), diff1.tiles[0].touchedParts)
             assertEquals(setOf(Cause.TEXT, Cause.STRUCTURE), diff1.tiles[0].causes)
+            assertEquals(emptyList(), diff1.containers)
 
             // Update the target of `[ref]`: the definition's tile changed, and the tile
             // of the link that names it is listed for the reference alone.
@@ -93,7 +94,7 @@ class SessionTest {
     }
 
     @Test
-    fun containerInteriorEditsListOneTileAndTheTilesOfAListThatTurnsLoose() {
+    fun containerInteriorEditsListOneTileAndContainerDeltaWhenListTurnsLoose() {
         val initial =
             buildString {
                 append("> [!NOTE] Container\n")
@@ -114,18 +115,21 @@ class SessionTest {
             val narrowSpan = assertNotNull(diff1.tiles[0].after)
             assertTrue(narrowSpan.end - narrowSpan.start < 40L)
             assertEquals(setOf(Cause.TEXT, Cause.STRUCTURE), diff1.tiles[0].causes)
+            assertEquals(emptyList(), diff1.containers)
             assertEquals(Document.parse(session.text()), session.document())
 
             val afterLine = (session.text().indexOf('\n', itemStart.toInt()) + 1).toLong()
             val diff2 = session.applyEdits(listOf(Edit.insert(afterLine, ">\n")))
-            // Each tile of the list is listed with CONTAINER: the list it is in is loose now.
-            assertEquals(200, diff2.tiles.count { Cause.CONTAINER in it.causes })
+            assertTrue(diff2.tiles.size <= 2)
+            assertEquals(1, diff2.containers.size)
+            assertEquals(1, diff2.containers[0].depth)
+            assertEquals(setOf(ShellField.TIGHT), diff2.containers[0].alteredFields)
             assertEquals(Document.parse(session.text()), session.document())
         }
     }
 
     @Test
-    fun tableRowAndFencedCodeEditsListOneTileAndTheRowsOfATableWhoseColumnsChange() {
+    fun tableRowAndFencedCodeEditsListOneTileAndContainerDeltaWhenTableColumnsChange() {
         val tblDoc =
             buildString {
                 append("| Key | Value |\n| :- | -: |\n")
@@ -148,6 +152,7 @@ class SessionTest {
             val rowSpan = assertNotNull(diff1.tiles[0].after)
             assertTrue(rowSpan.end - rowSpan.start < 32L)
             assertEquals(setOf(Cause.TEXT, Cause.STRUCTURE), diff1.tiles[0].causes)
+            assertEquals(emptyList(), diff1.containers)
             assertEquals(Document.parse(session.text()), session.document())
 
             val alignTarget = "| :- | -: |"
@@ -156,8 +161,10 @@ class SessionTest {
                 session.applyEdits(
                     listOf(Edit.replace(alignStart, alignStart + alignTarget.length, "| -: | :- |")),
                 )
-            // Each row is listed with CONTAINER: the columns of its table changed.
-            assertEquals(201, diff2.tiles.count { Cause.CONTAINER in it.causes })
+            assertEquals(1, diff2.tiles.size)
+            assertEquals(1, diff2.containers.size)
+            assertEquals(0, diff2.containers[0].depth)
+            assertEquals(setOf(ShellField.COLUMNS), diff2.containers[0].alteredFields)
             assertEquals(Document.parse(session.text()), session.document())
         }
 

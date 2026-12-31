@@ -1,10 +1,20 @@
 import type { Document } from "../markup/document.js";
+import type { TableColumn } from "../markup/table.js";
 import type { Bounds, TextUnit } from "../markup/values.js";
-import type { Cause, CommittedEdit, Edit, EditDiff, TileDelta } from "../session.js";
+import type { Cause, CommittedEdit, ContainerDelta, Edit, EditDiff, ShellField, TileDelta } from "../session.js";
 import { MarkdownCoreError } from "../common/markdown-core-error.js";
-import { Decoder, failure, lengthOffset, statusOffset } from "../wire/node-decoder.js";
+import { Decoder, failure, flows, lengthOffset, statusOffset } from "../wire/node-decoder.js";
 import { featureNames, type Feature } from "../feature.js";
-import type { MarkRole, MarkState, Partner, Token, TokenClass, TokenOwner, TileNodes } from "../tiles.js";
+import type {
+    MarkRole,
+    MarkState,
+    PartTableColumns,
+    Partner,
+    Token,
+    TokenClass,
+    TokenOwner,
+    TileNodes
+} from "../tiles.js";
 import { native, type NativeExports } from "./native.js";
 
 const utf8Encoder = new TextEncoder();
@@ -260,6 +270,42 @@ export function heldTileNodes(held: number, tile: number, unit: TextUnit, part?:
     }
 }
 
+/** Zero-based table column index of the cell holding `offset` inside `tile`, or `null`. */
+export function heldCellColumnAt(held: number, tile: number, offset: number): number | null {
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset >= none32) return null;
+    return index32(native.markdown_core_snapshot_cell_column_at(held, tile, offset));
+}
+
+/** Table column alignments for `tile` or for the part read around `part` (status 6). */
+export function heldTableColumns(held: number, tile: number, part?: Bounds): PartTableColumns | null {
+    const message = part
+        ? native.markdown_core_snapshot_part_table_columns(held, tile, part.start, part.end)
+        : native.markdown_core_snapshot_table_columns(held, tile);
+    if (!message) throw new MarkdownCoreError("allocationFailed");
+    try {
+        const length = new DataView(native.memory.buffer).getUint32(message + lengthOffset, true);
+        const view = new DataView(native.memory.buffer, message, length);
+        let offset = statusOffset + 1;
+        if (view.getUint8(statusOffset) === 1) throw failure(view, offset);
+        const present = view.getUint8(offset);
+        offset += 1;
+        if (present === 0) return null;
+        const startColumn = view.getUint32(offset, true);
+        offset += 4;
+        const count = view.getUint32(offset, true);
+        offset += 4;
+        const columns: TableColumn[] = [];
+        for (let index = 0; index < count; index += 1) {
+            const flow = flows[view.getUint8(offset)]!;
+            offset += 1;
+            columns.push({ flow });
+        }
+        return { startColumn, columns };
+    } finally {
+        native.markdown_core_wire_free(message);
+    }
+}
+
 export function closeSession(handle: number): void {
     native.markdown_core_session_close(handle);
 }
@@ -330,7 +376,19 @@ export function decodeMessage(nativeExports: NativeExports, message: number, uni
 }
 
 /** The causes of a tile delta, by bit of the wire's cause set. */
-const causeNames: readonly Cause[] = ["text", "structure", "reference", "container"];
+const causeNames: readonly Cause[] = ["text", "structure", "reference"];
+
+/** The altered shell fields of a container delta, by bit of the wire's field set. */
+const shellFieldNames: readonly ShellField[] = [
+    "anchor",
+    "attributes",
+    "callout",
+    "codeInfo",
+    "closed",
+    "tight",
+    "columns",
+    "level"
+];
 
 function decodeDiffMessage(nativeExports: NativeExports, message: number): EditDiff {
     if (!message) throw new MarkdownCoreError("allocationFailed");
@@ -343,6 +401,11 @@ function decodeDiffMessage(nativeExports: NativeExports, message: number): EditD
         if (status === 1) {
             throw failure(view, offset);
         }
+        const readU16 = (): number => {
+            const value = view.getUint16(offset, true);
+            offset += 2;
+            return value;
+        };
         const readU32 = (): number => {
             const value = view.getUint32(offset, true);
             offset += 4;
@@ -374,13 +437,30 @@ function decodeDiffMessage(nativeExports: NativeExports, message: number): EditD
             const before = readBool() ? readBounds() : null;
             const here = readBool();
             const after = here ? readBounds() : null;
-            const touched = here ? readBounds() : null;
+            const touchedParts: Bounds[] = [];
+            if (here) {
+                const partCount = readU32();
+                for (let partIndex = 0; partIndex < partCount; partIndex += 1) {
+                    touchedParts.push(readBounds());
+                }
+            }
             const bits = view.getUint8(offset);
             offset += 1;
             const causes = causeNames.filter((_, place) => (bits & (1 << place)) !== 0);
-            tiles.push({ owner, before, after, touched, causes });
+            tiles.push({ owner, before, after, touchedParts, causes });
         }
-        return { baseRevision, newRevision, textEdits, tiles };
+        const containerCount = readU32();
+        const containers: ContainerDelta[] = [];
+        for (let index = 0; index < containerCount; index += 1) {
+            const openerOwner = readU64();
+            const bounds = readBounds();
+            const depth = readU16();
+            const bits = view.getUint8(offset);
+            offset += 1;
+            const alteredFields = shellFieldNames.filter((_, place) => (bits & (1 << place)) !== 0);
+            containers.push({ openerOwner, bounds, depth, alteredFields });
+        }
+        return { baseRevision, newRevision, textEdits, tiles, containers };
     } finally {
         nativeExports.markdown_core_wire_free(message);
     }

@@ -59,40 +59,70 @@ public enum class Cause {
      * resolves to another target.
      */
     REFERENCE,
-
-    /**
-     * A field of a container around the tile changed (a list's `tight`, a
-     * table's columns, a fence's `closed`, opener attributes or a block
-     * identifier), with the tile's own source unchanged.
-     */
-    CONTAINER,
 }
+
+/** Which shell field of an enclosing container changed in a [ContainerDelta]. */
+public enum class ShellField {
+    /** The container's anchor changed. */
+    ANCHOR,
+
+    /** The container's attributes changed. */
+    ATTRIBUTES,
+
+    /** A callout's variant or fold state changed. */
+    CALLOUT,
+
+    /** A fenced code block's info or language changed. */
+    CODE_INFO,
+
+    /** Whether a fenced container is closed by a closing fence changed. */
+    CLOSED,
+
+    /** Whether a list is tight or loose changed. */
+    TIGHT,
+
+    /** A table's column count or alignments changed. */
+    COLUMNS,
+
+    /** A heading's level changed. */
+    LEVEL,
+}
+
+/** One enclosing container shell whose properties changed in an [EditDiff]. */
+public data class ContainerDelta(
+    public val openerOwner: Long,
+    public val bounds: Bounds,
+    public val depth: Int,
+    public val alteredFields: Set<ShellField>,
+)
 
 /**
  * One changed tile. [before] is `null` for an inserted tile and [after] is
- * `null` for a removed one. [touched] is the part of [after] that does not
- * read as it did: [Snapshot.tileNodesIn] and [Snapshot.tileTokensIn] read it
- * alone, and what the tile holds before it and after it reads as it did, but
- * for where it is. All are in the session's [TextUnit].
+ * `null` for a removed one. [touchedParts] lists the disjoint parts of [after]
+ * that do not read as they did: [Snapshot.tileNodesIn] and
+ * [Snapshot.tileTokensIn] read them alone, and what the tile holds outside them
+ * reads as it did, but for where it is. All are in the session's [TextUnit].
  */
 public data class TileDelta(
     public val owner: Long,
     public val before: Bounds?,
     public val after: Bounds?,
-    public val touched: Bounds?,
+    public val touchedParts: kotlin.collections.List<Bounds>,
     public val causes: Set<Cause>,
 )
 
 /**
- * What [Session.applyEdits] committed: the text edits and every tile that is
- * not what it was, ordered by new position, then old. A tile that is not
- * listed is unchanged except for the shift [textEdits] gives.
+ * What [Session.applyEdits] committed: the text edits, every tile that is
+ * not what it was (ordered by new position, then old), and every enclosing
+ * container whose shell fields changed. A tile that is not listed is unchanged
+ * except for the shift [textEdits] gives.
  */
 public data class EditDiff(
     public val baseRevision: Long,
     public val newRevision: Long,
     public val textEdits: kotlin.collections.List<CommittedEdit>,
     public val tiles: kotlin.collections.List<TileDelta>,
+    public val containers: kotlin.collections.List<ContainerDelta>,
 )
 
 /**
@@ -297,6 +327,34 @@ public class Snapshot internal constructor(
         val found = number(HELD_CONTAINER_BOUNDS, checked(tile).toLong(), depth.toLong())
         return if (found == NO_PAIR) null else Bounds(found ushr 32, found and NO_INDEX)
     }
+
+    /**
+     * Zero-based table column index of the cell containing [offset] inside
+     * [tile], or `null` when [offset] is not inside a table cell of [tile].
+     */
+    public fun cellColumnAt(
+        tile: Int,
+        offset: Long,
+    ): Int? {
+        if (tile < 0 || offset < 0L || offset >= NO_INDEX) return null.also { number(HELD_REVISION, 0L, 0L) }
+        return index(number(HELD_CELL_COLUMN_AT, tile.toLong(), offset))
+    }
+
+    /**
+     * Full column alignment list of the enclosing table when [tile] belongs to
+     * a table, or `null` when [tile] is not in a table.
+     */
+    public fun tableColumns(tile: Int): kotlin.collections.List<TableColumn>? =
+        WireDecoder.decodeTableColumns(message(HELD_TABLE_COLUMNS, checked(tile), null))?.columns
+
+    /**
+     * Starting zero-based column index and column alignment slice for the part
+     * of [tile] read around [bounds], or `null` when not in a table.
+     */
+    public fun partTableColumns(
+        tile: Int,
+        bounds: Bounds,
+    ): PartTableColumns? = WireDecoder.decodeTableColumns(message(HELD_PART_TABLE_COLUMNS, checked(tile), bounds))
 
     /**
      * Releases the held revision, once no read is in it. Idempotent, and

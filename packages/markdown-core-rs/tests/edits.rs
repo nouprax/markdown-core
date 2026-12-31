@@ -9,7 +9,6 @@
 
 use markdown_core::ast::{Bounds, Kind, Node, Referent};
 use markdown_core::dump::dump;
-use markdown_core::oracle::baseline_parse;
 use markdown_core::session::driver::FaultSwitch;
 use markdown_core::session::{
     normalize_label, parse_oneshot, Cause, Class, DialectProfile, Edit, EditDiff, Feature,
@@ -18,6 +17,7 @@ use markdown_core::session::{
 };
 use markdown_core::text::TextStore;
 use markdown_core::wire;
+use markdown_core_oracle::baseline_parse;
 use std::{env, fs, path::Path, thread};
 
 mod checks;
@@ -978,7 +978,15 @@ fn check_trace(initial: &str, steps: &[FuzzStep], short: bool) -> Result<(), (us
         if mode_minimal == 0 {
             let oracle_ast = baseline_parse(&cur_text);
             if inc_ast != oracle_ast {
-                return Err((idx, format!("step {idx} oracle mismatch on {:?}", cur_text)));
+                return Err((
+                    idx,
+                    format!(
+                        "step {idx} oracle mismatch on {:?}\ninc:\n{}\noracle:\n{}",
+                        cur_text,
+                        dump(&inc_ast, &cur_text),
+                        dump(&oracle_ast, &cur_text)
+                    ),
+                ));
             }
         }
     }
@@ -1022,14 +1030,18 @@ fn remote(diff: &EditDiff) -> Vec<(OwnerId, Bounds)> {
         .collect()
 }
 
-/// The tiles of `diff` that are in a container which is another, with
-/// where each is.
+/// The surviving enclosing containers reported in `diff.containers`, as
+/// `(opener_owner, bounds)`.
 fn held(diff: &EditDiff) -> Vec<(OwnerId, Bounds)> {
-    diff.tiles
+    diff.containers
         .iter()
-        .filter(|tile| tile.causes.has(Cause::Container))
-        .filter_map(|tile| Some((tile.owner, tile.after?)))
+        .map(|item| (item.opener_owner, item.bounds))
         .collect()
+}
+
+/// The convex hull covering non-empty `touched_parts` on a `TileDelta`.
+fn touched_hull(parts: &[Bounds]) -> Option<Bounds> {
+    Some(Bounds::new(parts.first()?.start, parts.last()?.end))
 }
 
 /// The bounds that the tiles of `list` cover, from the first to the last.
@@ -1810,9 +1822,9 @@ fn container_list_tight_semantic_flip_and_splits() {
         "block_lines={}",
         snap1.counters().block_lines
     );
-    // The list is loose now: each of its tiles is in a list that is another.
-    assert!(held(&diff1).len() >= 4_999, "{}", held(&diff1).len());
-    let outer_list_bounds = hull(&held(&diff1)).expect("expected tiles");
+    // The list is loose now: reported in `O(1)` via `diff.containers`.
+    assert_eq!(held(&diff1).len(), 1, "{diff1:?}");
+    let outer_list_bounds = hull(&held(&diff1)).expect("expected container");
     assert!(outer_list_bounds.end - outer_list_bounds.start > 50_000);
     diffs::check_diff("loose list", &snap0, &snap1, &diff1);
     assert_eq!(snap1.materialize_ast(), baseline_parse(&snap1.text()));
@@ -1823,7 +1835,8 @@ fn container_list_tight_semantic_flip_and_splits() {
         .submit_edits(rev2, &[Edit::delete(mid_bounds.end, mid_bounds.end + 2)])
         .expect("delete blank line in loose list");
     assert!(snap2.counters().block_lines <= 12);
-    assert!(held(&diff2).len() >= 4_999, "{}", held(&diff2).len());
+    assert_eq!(held(&diff2).len(), 1, "{diff2:?}");
+    diffs::check_diff("tight list", &snap1, &snap2, &diff2);
     assert_eq!(snap2.materialize_ast(), baseline_parse(&snap2.text()));
 
     // 2. Container-splitting & re-joining edits (`BlockQuote` split & merge, `Directive` early close)
@@ -1932,10 +1945,10 @@ fn nested_list_outer_span_and_tight_flip_are_local() {
         )
         .expect("insert second block inside outer item");
     assert!(snap2.counters().block_lines <= 8);
-    // The outer list is loose now: each tile of the document is in it.
-    assert!(held(&diff2).len() >= 14_999, "{}", held(&diff2).len());
-    let outer_bounds = hull(&held(&diff2)).expect("expected tiles");
-    assert_eq!(outer_bounds, Bounds::new(0, snap2.len_bytes()));
+    // The outer list is loose now: reported in `O(1)` via `diff.containers`.
+    assert_eq!(held(&diff2).len(), 1, "{diff2:?}");
+    let outer_bounds = hull(&held(&diff2)).expect("expected container");
+    assert_eq!(outer_bounds, Bounds::new(0, snap2.len_bytes() - 1));
     diffs::check_diff("loose outer list", &snap1, &snap2, &diff2);
     assert_eq!(snap2.materialize_ast(), baseline_parse(&snap2.text()));
 
@@ -1945,7 +1958,8 @@ fn nested_list_outer_span_and_tight_flip_are_local() {
         .submit_edits(rev3, &[Edit::delete(sub_b.end, sub_b.end + 24)])
         .expect("remove extra block inside outer item");
     assert!(snap3.counters().block_lines <= 8);
-    assert!(held(&diff3).len() >= 14_999, "{}", held(&diff3).len());
+    assert_eq!(held(&diff3).len(), 1, "{diff3:?}");
+    diffs::check_diff("tight outer list", &snap2, &snap3, &diff3);
     assert_eq!(snap3.materialize_ast(), baseline_parse(&snap3.text()));
 }
 
@@ -2002,8 +2016,8 @@ fn table_row_tiles_alignment_flip_and_anchor() {
         .expect("flip table alignment");
     assert!(snap2.counters().block_lines <= 6);
     assert!(snap2.counters().reused_blocks >= 4_999);
-    // Each row is in a table whose columns are others.
-    assert!(held(&diff2).len() >= 4_999, "{}", held(&diff2).len());
+    // Table columns changed: reported in `O(1)` via `diff.containers`.
+    assert_eq!(held(&diff2).len(), 1, "{diff2:?}");
     diffs::check_diff("table columns", &snap1, &snap2, &diff2);
     assert_eq!(snap2.materialize_ast(), baseline_parse(&snap2.text()));
 
@@ -2018,7 +2032,7 @@ fn table_row_tiles_alignment_flip_and_anchor() {
         .expect("insert blank line before #row2#");
     assert_eq!(ts1.materialize_ast(), baseline_parse(&ts1.text()));
 
-    // 4. Preceding content + table header alignment edit reports outer table span in semantic_owners!
+    // 4. Preceding content + table header alignment edit reports outer table span in diff.containers!
     let lead_tbl = "a\n\n|h|\n|--|\n|x|\n|y|\n";
     let mut lt_sess = Session::open(lead_tbl, DialectProfile::core()).expect("open lead tbl");
     let lts0 = lt_sess.snapshot();
@@ -2026,11 +2040,11 @@ fn table_row_tiles_alignment_flip_and_anchor() {
         .submit_edits(lts0.revision(), &[Edit::replace(0, 11, "b\n\n|h|\n|:-|")])
         .expect("replace lead block and header alignment");
     assert_eq!(lts1.materialize_ast(), baseline_parse(&lts1.text()));
-    assert_eq!(remote(&lt_diff).len(), 2, "{lt_diff:?}");
-    assert_eq!(hull(&remote(&lt_diff)), Some(Bounds::new(12, 20)));
+    assert_eq!(held(&lt_diff).len(), 1, "{lt_diff:?}");
+    assert_eq!(held(&lt_diff)[0].1, Bounds::new(3, 19));
     diffs::check_diff(lead_tbl, &lts0, &lts1, &lt_diff);
 
-    // 5. Splitting a table mid-body with new alignments reports the new table span for reused tail rows!
+    // 5. Splitting a table mid-body with new alignments reports the re-anchored tail rows!
     let split_tbl = "|h|\n|:-|\n|r0|\n|r1|\n|r2|\n";
     let mut sp_sess = Session::open(split_tbl, DialectProfile::core()).expect("open split tbl");
     let sps0 = sp_sess.snapshot();
@@ -2042,10 +2056,10 @@ fn table_row_tiles_alignment_flip_and_anchor() {
         )
         .expect("split table mid-body");
     assert_eq!(sps1.materialize_ast(), baseline_parse(&sps1.text()));
-    assert_eq!(held(&sp_diff).len(), 2, "{sp_diff:?}");
+    assert_eq!(held(&sp_diff).len(), 1, "{sp_diff:?}");
     diffs::check_diff(split_tbl, &sps0, &sps1, &sp_diff);
 
-    // 6. Merging two tables by deleting the second header reports the merged outer table span!
+    // 6. Merging two tables by deleting the second header reports the outer Table container delta!
     let fuse_tbl = "|h1|\n|:-|\n|r0|\n\n|h2|\n|-:|\n|r1|\n|r2|\n";
     let mut fu_sess = Session::open(fuse_tbl, DialectProfile::core()).expect("open fuse tbl");
     let fus0 = fu_sess.snapshot();
@@ -2054,10 +2068,10 @@ fn table_row_tiles_alignment_flip_and_anchor() {
         .submit_edits(fus0.revision(), &[Edit::delete(del_pos, del_pos + 11)])
         .expect("delete second header");
     assert_eq!(fus1.materialize_ast(), baseline_parse(&fus1.text()));
-    assert_eq!(held(&fu_diff).len(), 2, "{fu_diff:?}");
+    assert_eq!(held(&fu_diff).len(), 1, "{fu_diff:?}");
     diffs::check_diff(fuse_tbl, &fus0, &fus1, &fu_diff);
 
-    // 7. Preceding content + first list-item blank-line insertion reports outer List in semantic_owners!
+    // 7. Preceding content + first list-item blank-line insertion reports outer List in diff.containers!
     let lead_list = "a\n\n- item 1\n- item 2\n- item 3\n";
     let mut ll_sess = Session::open(lead_list, DialectProfile::core()).expect("open lead list");
     let lls0 = ll_sess.snapshot();
@@ -2068,7 +2082,7 @@ fn table_row_tiles_alignment_flip_and_anchor() {
         )
         .expect("replace lead block and flip list tight");
     assert_eq!(lls1.materialize_ast(), baseline_parse(&lls1.text()));
-    assert_eq!(held(&ll_diff).len(), 3, "{ll_diff:?}");
+    assert_eq!(held(&ll_diff).len(), 1, "{ll_diff:?}");
     diffs::check_diff(lead_list, &lls0, &lls1, &ll_diff);
 }
 
@@ -2894,7 +2908,8 @@ fn fenced_code_and_formula_line_tiles_and_borders() {
     assert_eq!(sl_s1.materialize_ast(), baseline_parse(&sl_s1.text()));
     assert!(replaced(&sl_diff).is_empty());
     assert!(inserted(&sl_diff).is_empty());
-    assert_eq!(held(&sl_diff).len(), 1, "{sl_diff:?}");
+    assert!(held(&sl_diff).is_empty(), "{sl_diff:?}");
+    assert!(sl_diff.tiles[0].causes.has(Cause::Structure), "{sl_diff:?}");
     diffs::check_diff("shrunk list", &sl_s0, &sl_s1, &sl_diff);
 
     let deep_lead = "a\n\n> - item 1\n> - item 2\n> - item 3\n";
@@ -2907,7 +2922,7 @@ fn fenced_code_and_formula_line_tiles_and_borders() {
         )
         .expect("replace lead block and flip nested callout list tight");
     assert_eq!(dl_s1.materialize_ast(), baseline_parse(&dl_s1.text()));
-    assert_eq!(held(&dl_diff).len(), 3, "{dl_diff:?}");
+    assert_eq!(held(&dl_diff).len(), 1, "{dl_diff:?}");
     diffs::check_diff(deep_lead, &dl_s0, &dl_s1, &dl_diff);
 }
 
@@ -5341,7 +5356,11 @@ fn a_part_of_a_row_holds_its_cells_as_nodes() {
                 else {
                     panic!("{source:?}: {part:?}");
                 };
-                assert_eq!(columns.len(), 1, "{source:?}: {part:?}");
+                assert!(columns.is_empty(), "{source:?}: {part:?}");
+                let (_, part_cols) = snapshot
+                    .part_table_columns(tile, Bounds::new(at, at))
+                    .expect("part_table_columns");
+                assert_eq!(part_cols.len(), 1, "{source:?}: {part_cols:?}");
             }
         }
     }
@@ -5393,7 +5412,7 @@ fn a_construct_that_spans_pieces_of_a_cell_reads_whole_in_each_part() {
     let touched = diff
         .tiles
         .iter()
-        .find_map(|tile| tile.touched)
+        .find_map(|tile| touched_hull(&tile.touched_parts))
         .expect("touched");
     assert!(touched.start <= open && touched.end > url, "{diff:?}");
     let steps = [
@@ -6609,8 +6628,10 @@ fn the_causes_of_a_cut_head_row_are_those_of_a_whole_one() {
                 &[Edit::insert(2, "xx"), Edit::replace(rule, rule + 2, "-:")],
             )
             .expect("edit");
-        [Cause::Text, Cause::Structure, Cause::Container]
-            .map(|cause| diff.tiles[0].causes.has(cause))
+        (
+            [Cause::Text, Cause::Structure].map(|cause| diff.tiles[0].causes.has(cause)),
+            !diff.containers.is_empty(),
+        )
     };
     for short in [false, true] {
         assert_eq!(causes(10, short), causes(2500, short), "short {short}");
@@ -6641,7 +6662,7 @@ fn a_cut_title_line_of_a_callout_reads_as_a_whole_one() {
     let (_, diff) = session
         .submit_edits(session.revision(), &[Edit::insert(10, "x")])
         .expect("edit");
-    let touched = diff.tiles[0].touched.expect("touched");
+    let touched = touched_hull(&diff.tiles[0].touched_parts).expect("touched");
     assert!(touched.end - touched.start < 2 << 10, "{touched:?}");
 }
 
@@ -6700,7 +6721,7 @@ fn a_suffix_on_lines_after_its_key_is_of_that_key() {
             .submit_edits(session.revision(), std::slice::from_ref(&edit))
             .expect("edit");
         assert_eq!(
-            diff.tiles[0].touched,
+            touched_hull(&diff.tiles[0].touched_parts),
             Some(Bounds::new(0, source.len())),
             "{source:?} {diff:?}"
         );
@@ -6749,7 +6770,7 @@ fn a_suffix_after_a_key_is_of_the_innermost_citation() {
         let (_, diff) = session
             .submit_edits(session.revision(), std::slice::from_ref(&edit))
             .expect("edit");
-        let touched = diff.tiles[0].touched.expect("touched");
+        let touched = touched_hull(&diff.tiles[0].touched_parts).expect("touched");
         assert!(touched.end > at, "{diff:?}");
         let steps = [FuzzStep::Lone(edit)];
         for short in [false, true] {
@@ -6772,7 +6793,7 @@ fn a_link_in_a_group_of_citations_touches_its_own_pieces() {
     let (_, diff) = session
         .submit_edits(session.revision(), std::slice::from_ref(&edit))
         .expect("edit");
-    let touched = diff.tiles[0].touched.expect("touched");
+    let touched = touched_hull(&diff.tiles[0].touched_parts).expect("touched");
     assert_eq!(
         touched.start,
         source.find("@b").expect("the key"),
@@ -6833,10 +6854,7 @@ fn a_caret_label_with_a_space_is_the_one_its_definition_names() {
 #[test]
 fn next_adversarial_shapes_match_oracle_across_start_middle_and_end() {
     for short in [false, true] {
-        for (name, _, build) in shapes::NEXT_CASES
-            .iter()
-            .chain(shapes::CASCADE_CASES.iter())
-        {
+        for (name, _, build) in shapes::CASES.iter().chain(shapes::CASCADE_CASES.iter()) {
             let count = if *name == "wide-table-body-pipe" {
                 48
             } else {
@@ -6845,7 +6863,7 @@ fn next_adversarial_shapes_match_oracle_across_start_middle_and_end() {
             let (source, middle) = build(count);
             for place in ["start", "middle", "end"] {
                 if place != "middle"
-                    && (shapes::NEXT_FIXED.contains(name)
+                    && (shapes::FIXED.contains(name)
                         || shapes::CASCADE_CASES.iter().any(|(c, _, _)| c == name))
                 {
                     continue;
@@ -6858,14 +6876,14 @@ fn next_adversarial_shapes_match_oracle_across_start_middle_and_end() {
         }
 
         // Sustained 64-step repeated BOF and exact-midpoint insertions (`G-PERF-1` order-key stress).
-        let (bof_doc, _) = (shapes::NEXT_CASES[0].2)(16);
+        let (bof_doc, _) = (shapes::CASES[0].2)(16);
         let bof_steps: Vec<FuzzStep> = (0..64)
             .map(|idx| FuzzStep::Lone(Edit::insert(0, format!("Head {idx:03} prose.\n\n"))))
             .collect();
         check_trace(&bof_doc, &bof_steps, short)
             .unwrap_or_else(|(_, what)| panic!("repeated-bof short={short}: {what}"));
 
-        let (mid_doc, _) = (shapes::NEXT_CASES[1].2)(16);
+        let (mid_doc, _) = (shapes::CASES[0].2)(16);
         let mid_pos = mid_doc.find("Paragraph 00008").expect("midpoint");
         let mid_steps: Vec<FuzzStep> = (0..64)
             .map(|idx| FuzzStep::Lone(Edit::insert(mid_pos, format!("Mid {idx:03} prose.\n\n"))))
@@ -6901,7 +6919,7 @@ fn next_adversarial_shapes_match_oracle_across_start_middle_and_end() {
             "deferred-closers-single",
             "deferred-closers-nested",
         ] {
-            let (_, _, builder) = shapes::NEXT_CASES
+            let (_, _, builder) = shapes::CASES
                 .iter()
                 .find(|(each, _, _)| *each == shape_name)
                 .expect("shape");
@@ -6930,7 +6948,7 @@ fn next_adversarial_shapes_match_oracle_across_start_middle_and_end() {
         }
 
         // Email seam edits on `long-paragraph-with-email`.
-        let (_, _, email_builder) = shapes::NEXT_CASES
+        let (_, _, email_builder) = shapes::CASES
             .iter()
             .find(|(each, _, _)| *each == "long-paragraph-with-email")
             .expect("email shape");
@@ -6995,4 +7013,1049 @@ fn eof_edits_under_unclosed_openers() {
                 .unwrap_or_else(|(_, what)| panic!("neighbor-del {doc:?} short={short}: {what}"));
         }
     }
+}
+
+#[test]
+fn round_two_incremental_and_diff_cases() {
+    let mut failures: Vec<String> = Vec::new();
+    let cases: &[(&str, Edit, bool)] = &[
+        // Short-mode UTF-8 boundary before multi-byte scalar inside autolink literal
+        (
+            "2345234567😀😀😀de3456789abcde",
+            Edit::insert(0, "http://"),
+            true,
+        ),
+        // 6 incremental vs fresh parse cases
+        ("$$b\n$$~\n#i#", Edit::delete(10, 11), false),
+        ("[==p\n@e\n^==[][]", Edit::insert(15, "]"), false),
+        ("[d]:l \"\"\n\"d", Edit::insert(7, "\\"), false),
+        ("::[ ]", Edit::insert(2, "'"), false),
+        ("$\n::^[ ]", Edit::insert(0, "$$"), false),
+        ("[@m`\n;\n@k[]]", Edit::insert(7, "`"), false),
+        // EditDiff completeness & tightness cases
+        (
+            "[id]: /u\n\n# h\n\n![a\nb\nc][id]\n",
+            Edit::insert(3, "x"),
+            false,
+        ),
+        ("~~t", Edit::replace(0, 2, "=="), false),
+        ("<!--a\n-->", Edit::replace(4, 5, "b"), false),
+        ("- ~~~rs\n2", Edit::replace(5, 7, "js"), false),
+        ("> ```\n", Edit::insert(6, "\n"), false),
+        ("> ```\n", Edit::insert(6, "x"), false),
+        ("[^n]:\n", Edit::insert(6, "x"), false),
+        (
+            "Term\n: \n\n[^fn]: note text\n\n\n",
+            Edit::insert(28, "**"),
+            false,
+        ),
+        // Short-mode block-Read-Ahead `#id#`, Callout slot transition, multi-line refdef title, & excess table cells
+        ("n$x+1$ [\n#d#", Edit::delete(11, 12), true),
+        ("%%ent%%u\n#i#", Edit::delete(11, 12), true),
+        ("$$b\n$$~\n#i#", Edit::delete(10, 11), true),
+        ("> [!note] t1\n> [!tip] t2\n", Edit::delete(0, 13), false),
+        ("[d]:l \"\\\"\nfoo\nbar", Edit::insert(14, "\""), false),
+        ("[d]: /u\n\"\\\"\n\"d", Edit::delete(13, 14), false),
+        (
+            "| a | ** |\n| - | - |\n| c | ** |\n",
+            Edit::delete(15, 19),
+            false,
+        ),
+        (
+            "| a234567890123456 | ** |\n| - | - |\n| b234567890123456 | ** |\n",
+            Edit::insert(38, "x | "),
+            true,
+        ),
+        ("n$x+12345$ [\n#d#", Edit::delete(15, 16), true),
+        ("n$x+1$  \nmore", Edit::delete(9, 13), true),
+        ("\n\n```rust\nbody\n", Edit::replace(6, 8, "**"), false),
+        (
+            "\n\n```rust {.c1}\nbody\n",
+            Edit::replace(13, 14, "2"),
+            false,
+        ),
+        (
+            "word word wo| c1 \n c2 |\n| - | - |\n| v1 | v2 |\n",
+            Edit::replace(29, 34, "\n\n"),
+            false,
+        ),
+    ];
+
+    for &(init, ref ed, short) in cases {
+        let res =
+            std::panic::catch_unwind(|| check_trace(init, &[FuzzStep::Lone(ed.clone())], short));
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err((_, what))) => {
+                failures.push(format!(
+                    "CASE init={init:?} ed={ed:?} short={short} -> ERR: {what}"
+                ));
+            }
+            Err(err_box) => {
+                let text = err_box
+                    .downcast_ref::<&str>()
+                    .map(|s| (*s).to_string())
+                    .or_else(|| err_box.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "unknown panic".to_string());
+                failures.push(format!(
+                    "CASE init={init:?} ed={ed:?} short={short} -> PANIC: {text}"
+                ));
+            }
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "Round 2 cases failed ({}):\n{}",
+        failures.len(),
+        failures.join("\n\n")
+    );
+}
+
+#[test]
+fn seed_50009_sub_inline_reference_cause() {
+    let init = "---\ntitle: Seed\n---\n\n# Intro\n\nParagraph [id].\n\n[id]: /home\n";
+    let steps = vec![
+        FuzzStep::Dual(
+            Edit::replace(25, 25, "| c1 | c2 |\n| - | - |\n| v1 | v2 |\n"),
+            Edit::replace(51, 52, "|20x30]"),
+        ),
+        FuzzStep::Lone(Edit::replace(1, 1, "> [!note] Callout\n")),
+        FuzzStep::Lone(Edit::replace(84, 86, "Term\n:   Def\n")),
+        FuzzStep::Dual(
+            Edit::replace(37, 40, "| c1 | c2 |\n| - | - |\n| v1 | v2 |\n"),
+            Edit::replace(75, 78, "http://"),
+        ),
+        FuzzStep::Lone(Edit::replace(
+            0,
+            149,
+            ":> [!note] Callout\n::>]]#id#\nnote]\\\\)| c1 | c2 |\n| - | - |\n| v1 | v2 |\nlou| c1 |# c2 |\n| - | - |\n| v1 | v2http://t[\n[id]: /# \"t\\\\(\"\n\n:::\n|20x3 @b; ]",
+        )),
+        FuzzStep::Lone(Edit::replace(83, 88, "\n")),
+        FuzzStep::Dual(
+            Edit::replace(55, 57, "#id#\n"),
+            Edit::replace(91, 94, "\\\\)"),
+        ),
+        FuzzStep::Lone(Edit::replace(15, 19, "![")),
+        FuzzStep::Lone(Edit::replace(25, 29, "👨\u{200d}👩\u{200d}👧\u{200d}👦")),
+        FuzzStep::Lone(Edit::replace(87, 91, " ")),
+        FuzzStep::Lone(Edit::replace(137, 138, "]")),
+        FuzzStep::Lone(Edit::replace(92, 94, "$x+1$")),
+        FuzzStep::Lone(Edit::replace(100, 104, "| a | b || d \\| e | f |\n")),
+        FuzzStep::Lone(Edit::replace(5, 6, "| a | b || d \\| e | f |\n")),
+        FuzzStep::Lone(Edit::replace(0, 4, "# ")),
+        FuzzStep::Dual(
+            Edit::replace(40, 41, "[[Wiki|Alias]]"),
+            Edit::replace(163, 166, "\n\n[id]: /url \"title\"\n\n"),
+        ),
+        FuzzStep::Lone(Edit::replace(238, 238, "> [!note] Callout\n")),
+        FuzzStep::Dual(
+            Edit::replace(17, 20, "```\n"),
+            Edit::replace(238, 241, ":::box\ninner\n:::\n"),
+        ),
+        FuzzStep::Lone(Edit::replace(54, 54, "Term\n:   Def\n")),
+        FuzzStep::Lone(Edit::replace(70, 70, "$$\na=b\n$$\n")),
+    ];
+    check_trace(init, &steps, false).unwrap();
+
+    // Direct minimal invariant: removing or changing a reference definition referenced
+    // inside a multi-line or single-line sub-inline construct (`:dir[\n[id]: ]`) must
+    // report `Cause::Reference` on the surviving tile and wake the probing piece!
+    check_trace(
+        "[id]: /url \"title\"\n\nttp://t[\n[id]: ]# \"t\\\\(\"\n\n",
+        &[FuzzStep::Lone(Edit::replace(0, 0, "$$\na=b\n$$\n"))],
+        false,
+    )
+    .unwrap();
+    check_trace(
+        "ttp://t[\n[id]: ]# \"t\\\\(\"\n\n",
+        &[
+            FuzzStep::Lone(Edit::replace(0, 0, "[id]: /url\n\n")),
+            FuzzStep::Lone(Edit::replace(0, 12, "[id]: /next\n\n")),
+            FuzzStep::Lone(Edit::replace(0, 13, "")),
+        ],
+        false,
+    )
+    .unwrap();
+
+    // Unclosed fenced CodeBlock opener delimiter swap (` ``` ` <-> ` ~~~ `) does not alter
+    // `TileNodes` or `Token` classes on the opener tile, whereas HTML flow opener delimiter
+    // swap (`<!--` <-> `<?xx`) alters `TileNodes.piece.literal` and MUST report `Cause::Structure`!
+    for short in [false, true] {
+        check_trace(
+            "```\na@k [",
+            &[FuzzStep::Dual(
+                Edit::replace(0, 3, "~~~\n"),
+                Edit::replace(6, 8, "<!--"),
+            )],
+            short,
+        )
+        .unwrap();
+        check_trace(
+            "<!--\nbody\n",
+            &[FuzzStep::Lone(Edit::replace(0, 4, "<?xx"))],
+            short,
+        )
+        .unwrap();
+    }
+
+    // Split delimiter run across piece border in `old_tree` (`Deep==$` | `$tain`) broken at
+    // the piece border (`$tai` -> `` ` ``) must include the prior fused prefix piece in `touched_parts`!
+    check_trace(
+        "> - > 1. Deep container\n\n```ts\nconst x = 1;\n```\n",
+        &[
+            FuzzStep::Dual(Edit::replace(13, 14, "=="), Edit::replace(32, 35, "]")),
+            FuzzStep::Lone(Edit::replace(1, 3, "# ")),
+            FuzzStep::Lone(Edit::replace(28, 28, "👨\u{200d}👩\u{200d}👧\u{200d}👦")),
+            FuzzStep::Lone(Edit::replace(23, 27, "\n\n")),
+            FuzzStep::Lone(Edit::replace(23, 24, "\\\"")),
+            FuzzStep::Dual(
+                Edit::replace(15, 18, "$$"),
+                Edit::replace(34, 45, "::: box\ninner\n:::\n"),
+            ),
+            FuzzStep::Lone(Edit::replace(44, 46, "[@a ")),
+            FuzzStep::Lone(Edit::replace(16, 20, "`")),
+        ],
+        true,
+    )
+    .unwrap();
+
+    // Multi-piece `TableCell` (`ElemState::default().aux == NONE_LINK`) with an inline citation
+    // `@b` on a later piece must never alias `aux.texts[0]` on piece 0 when woken by a neighbor edit!
+    let wide_cell_doc = format!(
+        ":::\n| - |\n{} @b; {}\nnext row\n",
+        "word ".repeat(30),
+        "tail ".repeat(30)
+    );
+    check_trace(
+        &wide_cell_doc,
+        &[
+            FuzzStep::Lone(Edit::replace(0, 0, "[t](u \"\n\n")),
+            FuzzStep::Lone(Edit::replace(
+                wide_cell_doc.len() + 9,
+                wide_cell_doc.len() + 9,
+                ":::box\ninner\n:::\n",
+            )),
+        ],
+        true,
+    )
+    .unwrap();
+
+    // Flipping `Kind::Definition.compact` (`ShellField::Tight` in `ContainerDelta`) by inserting or
+    // removing a blank line between `DefTerm` and `DefBody` must not over-report `Cause::Structure`
+    // on untouched `DefTerm` or `DefBody` tiles (including 2-piece `:   Def\n\r` tiles)!
+    for short in [false, true] {
+        check_trace(
+            "*x ^[n w0~Term\n:   Def\n\r after\n",
+            &[
+                FuzzStep::Lone(Edit::replace(12, 14, "## Head {#id}\n")),
+                FuzzStep::Lone(Edit::replace(26, 27, "")),
+            ],
+            short,
+        )
+        .unwrap();
+        let wide_term = format!("{}Term\n:   Def\n\r after\n", "word ".repeat(20));
+        let sep_at = wide_term.find('\n').unwrap() + 1;
+        check_trace(
+            &wide_term,
+            &[
+                FuzzStep::Lone(Edit::replace(sep_at, sep_at, "\n")),
+                FuzzStep::Lone(Edit::replace(sep_at, sep_at + 1, "")),
+            ],
+            short,
+        )
+        .unwrap();
+
+        // Containers that retain continued tail blank lines (`DirectiveContainer` and `BlockQuote`,
+        // unlike `Footnote`) must keep their `line_no_eol` span in `block_bounds_at` and
+        // `container_bounds` when closed by an outer `DefBody` ending before EOF.
+        check_trace(
+            "---\ntitle: Seed\n---\n\n# Intro\n\nParagraph [id].\n\n[id]: /home\n",
+            &[
+                FuzzStep::Lone(Edit::replace(0, 24, "Term\n:   Def\n")),
+                FuzzStep::Dual(
+                    Edit::replace(7, 8, ":::box\ninner\n:::\n"),
+                    Edit::replace(19, 19, "\\\""),
+                ),
+                FuzzStep::Lone(Edit::replace(12, 12, "```\n\n")),
+            ],
+            short,
+        )
+        .unwrap();
+        check_trace(
+            "Term\n: > a\n  >   \nx\n",
+            &[FuzzStep::Lone(Edit::replace(15, 16, "    "))],
+            short,
+        )
+        .unwrap();
+        check_trace(
+            "Term\n: [^a]: body\n      \nx\n",
+            &[FuzzStep::Lone(Edit::replace(18, 20, "    "))],
+            short,
+        )
+        .unwrap();
+
+        // Parser-internal marker variants (```` ``` ```` vs `~~~`, `$$` vs `\\[`, `---` vs `***`,
+        // `-` vs `*` on a 1-tile list, and `"  \n"` vs `"\t \n"` on a blank line) that leave
+        // `tile_nodes` and `tile_tokens` identical must report `Cause::Text` only, never `Cause::Structure`.
+        check_trace(
+            "> ```\n\n~",
+            &[FuzzStep::Lone(Edit::replace(2, 5, "~~~\n"))],
+            short,
+        )
+        .unwrap();
+        check_trace(
+            "$$\n\nx\n",
+            &[FuzzStep::Lone(Edit::replace(0, 2, "\\["))],
+            short,
+        )
+        .unwrap();
+        check_trace(
+            "---\n",
+            &[FuzzStep::Lone(Edit::replace(0, 3, "***"))],
+            short,
+        )
+        .unwrap();
+        check_trace("- a\n", &[FuzzStep::Lone(Edit::replace(0, 1, "*"))], short).unwrap();
+        check_trace(
+            "a\n  \nb\n",
+            &[FuzzStep::Lone(Edit::replace(2, 4, "\t "))],
+            short,
+        )
+        .unwrap();
+        check_trace(
+            "",
+            &[
+                FuzzStep::Lone(Edit::replace(0, 0, " ")),
+                FuzzStep::Lone(Edit::replace(0, 0, "> ```\n")),
+            ],
+            short,
+        )
+        .unwrap();
+        check_trace(
+            "",
+            &[
+                FuzzStep::Lone(Edit::replace(0, 0, "#id#\n")),
+                FuzzStep::Lone(Edit::replace(0, 0, "\n\n[id]: /url \"title\"\n\n")),
+            ],
+            short,
+        )
+        .unwrap();
+        check_trace(
+            "a\n \r\nb\n",
+            &[FuzzStep::Lone(Edit::replace(3, 4, " "))],
+            short,
+        )
+        .unwrap();
+        check_trace(
+            "a\n\n ",
+            &[FuzzStep::Lone(Edit::replace(3, 3, "\n\n[^fn]: note\n\n"))],
+            short,
+        )
+        .unwrap();
+        check_trace(
+            "```\nab\n```\n",
+            &[FuzzStep::Lone(Edit::replace(4, 6, "a\n"))],
+            short,
+        )
+        .unwrap();
+        let wide_pad_a: String = (0..120).map(|i| format!("w{i} ")).collect();
+        let wide_pad_b: String = (120..260).map(|i| format!("w{i} ")).collect();
+        let veil_src = format!("lead {wide_pad_a}mid {wide_pad_b}1,2,3,\"k\":4, tail\n");
+        let mid_at = 5 + wide_pad_a.len();
+        let close_at = mid_at + 100;
+        check_trace(
+            &veil_src,
+            &[
+                FuzzStep::Lone(Edit::replace(mid_at, mid_at, "[t](u \"")),
+                FuzzStep::Lone(Edit::replace(close_at, close_at, "``` ")),
+                FuzzStep::Lone(Edit::replace(5, 5, "```")),
+            ],
+            short,
+        )
+        .unwrap();
+        check_trace(
+            "  @k.ex.am \n[[id]n]\ne\u{301}@a```\n \"title\"\\\\[]{.c}: n~~ot|e text\n\nf\n",
+            &[FuzzStep::Lone(Edit::replace(42, 44, "猫"))],
+            short,
+        )
+        .unwrap();
+        for mode in [false, short] {
+            let esc_tick_doc = format!("{}\\```b``{}\n", "+".repeat(1021), "+".repeat(2000));
+            check_trace(
+                &esc_tick_doc,
+                &[
+                    FuzzStep::Lone(Edit::delete(1021, 1022)),
+                    FuzzStep::Lone(Edit::insert(1021, "\\")),
+                ],
+                mode,
+            )
+            .unwrap();
+            let esc_em_doc = format!("{}\\***b**{}\n", "+".repeat(1021), "+".repeat(2000));
+            check_trace(
+                &esc_em_doc,
+                &[
+                    FuzzStep::Lone(Edit::delete(1021, 1022)),
+                    FuzzStep::Lone(Edit::insert(1021, "\\")),
+                ],
+                mode,
+            )
+            .unwrap();
+            let esc_plain_tick_doc = format!("{}\\```b``{}\n", "a".repeat(1021), "a".repeat(2000));
+            check_trace(
+                &esc_plain_tick_doc,
+                &[
+                    FuzzStep::Lone(Edit::delete(1021, 1022)),
+                    FuzzStep::Lone(Edit::insert(1021, "\\")),
+                ],
+                mode,
+            )
+            .unwrap();
+            for lead_n in 32..56 {
+                let split_strong_doc =
+                    format!("{} **hello** {}\n", "w".repeat(lead_n), "z".repeat(80));
+                check_trace(
+                    &split_strong_doc,
+                    &[FuzzStep::Lone(Edit::insert(lead_n + 4, "!"))],
+                    mode,
+                )
+                .unwrap();
+            }
+        }
+        let split_cell_doc = format!(
+            "| {} | *bold* {} | tail |\n|:---|:---:|---:|\n",
+            "a".repeat(1100),
+            "b".repeat(1100)
+        );
+        let sess = Session::open(&split_cell_doc, DialectProfile::core()).unwrap();
+        let snap = sess.snapshot();
+        assert_eq!(snap.cell_column_at(0, 0), None);
+        for probe in [1usize, 2, 512, 1101, 1102] {
+            assert_eq!(snap.cell_column_at(0, probe), Some(0), "probe={probe}");
+        }
+        assert_eq!(snap.cell_column_at(0, 1103), None);
+        for probe in [1104usize, 1106, 1112, 1800, 2212] {
+            assert_eq!(snap.cell_column_at(0, probe), Some(1), "probe={probe}");
+        }
+        assert_eq!(snap.cell_column_at(0, 2213), None);
+        assert_eq!(snap.cell_column_at(0, 2215), Some(2));
+        check_trace(
+            &split_cell_doc,
+            &[FuzzStep::Lone(Edit::insert(2, "z"))],
+            short,
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn round_three_incremental_and_seam_cases() {
+    // 1a & 1b: Fresh `parse()` and `Session` across CDC piece boundaries.
+    let esc_no_eol = format!("{}\\```b``{}", "+".repeat(1021), "+".repeat(2000));
+    assert_eq!(
+        markdown_core::parse(&esc_no_eol),
+        baseline_parse(&esc_no_eol)
+    );
+
+    let nested_cite_seam = format!(
+        "{}[[{}@k{}]({}@k]{}",
+        "+".repeat(2358),
+        "+".repeat(16),
+        "+".repeat(59),
+        "+".repeat(10),
+        "+".repeat(27)
+    );
+    assert_eq!(
+        markdown_core::parse(&nested_cite_seam),
+        baseline_parse(&nested_cite_seam)
+    );
+
+    for short in [false, true] {
+        let cite_snap = open(&nested_cite_seam, DialectProfile::core(), short).snapshot();
+        assert_eq!(
+            cite_snap.materialize_ast(),
+            baseline_parse(&nested_cite_seam)
+        );
+        checks::check_nodes(&nested_cite_seam, &cite_snap);
+        checks::check_tokens(&nested_cite_seam, &cite_snap);
+
+        // 2a: Citation floor-probe metadata across incremental edit.
+        check_trace(
+            "[==p\n@e\n:\n^==[][]",
+            &[FuzzStep::Lone(Edit::insert(17, "]"))],
+            short,
+        )
+        .unwrap();
+
+        // 2b: Multiline reference definition escaped quote completion.
+        check_trace(
+            "[d]:l \"\n[",
+            &[FuzzStep::Lone(Edit::insert(7, "\\\""))],
+            short,
+        )
+        .unwrap();
+
+        // 2c: Reference definition formed after unclosed HTML comment inside list item.
+        check_trace(
+            "- <!--\n[}\n",
+            &[FuzzStep::Lone(Edit::insert(10, "]:u"))],
+            short,
+        )
+        .unwrap();
+
+        // 2d: Pierced container opening-line trailing space and `block_bounds_at(0)`.
+        check_trace("a: - \n ", &[FuzzStep::Lone(Edit::insert(1, "\n"))], short).unwrap();
+        let mut sess_d = open("a: - \n ", DialectProfile::core(), short);
+        let (snap_d, _) = sess_d
+            .submit_edits(sess_d.revision(), &[Edit::insert(1, "\n")])
+            .unwrap();
+        assert_eq!(snap_d.block_bounds_at(0), Some(Bounds::new(0, 6)));
+
+        // 3a: Multi-tile ListItem task status deletion updates all tiles reading outer ListItem shell.
+        for (lo, hi) in [(6usize, 8usize), (7usize, 9usize)] {
+            check_trace(
+                "- 1. [x] c\n😀",
+                &[FuzzStep::Lone(Edit::delete(lo, hi))],
+                short,
+            )
+            .unwrap();
+            let mut sess_a = open("- 1. [x] c\n😀", DialectProfile::core(), short);
+            let (snap_a, diff_a) = sess_a
+                .submit_edits(sess_a.revision(), &[Edit::delete(lo, hi)])
+                .unwrap();
+            assert_eq!(snap_a.tile_count(), 2);
+            assert_eq!(diff_a.tiles.len(), 2, "lo={lo} hi={hi}: {:?}", diff_a.tiles);
+        }
+
+        // 3b: Surviving tiles whose lowered AST, LeafPiece, and Tokens are unchanged emit no false Cause::Structure.
+        let non_struct_cases: &[(&str, usize, usize, &str)] = &[
+            (" i``` f```", 5, 6, "\n"),
+            ("```st\n\r ", 3, 6, "!["),
+            ("[d]: ]", 4, 5, "\n"),
+            (">```\n~", 4, 6, "\r"),
+        ];
+        for &(src, start, end, txt) in non_struct_cases {
+            check_trace(
+                src,
+                &[FuzzStep::Lone(Edit::replace(start, end, txt))],
+                short,
+            )
+            .unwrap();
+            let mut sess_b = open(src, DialectProfile::core(), short);
+            let (_, diff_b) = sess_b
+                .submit_edits(sess_b.revision(), &[Edit::replace(start, end, txt)])
+                .unwrap();
+            assert!(!diff_b.tiles.is_empty(), "src={src:?}: {:?}", diff_b.tiles);
+            assert!(
+                !diff_b.tiles[0].causes.has(Cause::Structure),
+                "unexpected Cause::Structure on {src:?} ({start}..{end} -> {txt:?}): {:?}",
+                diff_b.tiles
+            );
+        }
+
+        // 4a: Padded trailing `TableCell` bounds & `cell_column_at` when `\n\n` shares the row tail piece.
+        check_trace(
+            "| c1 | c2 |\n| - | - |\n| v1 | v2 |\nx+^[@a 1abcde#id <!-- xi==nopqrstuvwxyz0123456789\n\n[^fn]: note\n",
+            &[FuzzStep::Lone(Edit::insert(41, "{.cls} "))],
+            short,
+        )
+        .unwrap();
+
+        // 4b: Top-level `FoldedVeilSubtree` unveiling across `SwitchProfile` and line-start whitespace.
+        let veil_doc = format!(
+            "*x ```\n{}::: box\ninner\n:::\n {} ![[embed.png]] {} ``` e*\n",
+            "w1234 ".repeat(40),
+            "w5678 ".repeat(12),
+            "w9012 ".repeat(40),
+        );
+        check_trace(
+            &veil_doc,
+            &[
+                FuzzStep::SwitchProfile(2),
+                FuzzStep::SwitchProfile(0),
+                FuzzStep::Lone(Edit::insert(15, "```\n")),
+            ],
+            short,
+        )
+        .unwrap();
+
+        // 4c: `next_active_inline_piece` `!all_plain_prose` monoid homomorphism inside multi-piece `Cite`.
+        let cite_doc = format!(
+            "@k [{} @kd {}] {}\n",
+            "word ".repeat(80),
+            "word ".repeat(60),
+            "word ".repeat(10),
+        );
+        let cite_pos = cite_doc.len() - 75;
+        check_trace(
+            &cite_doc,
+            &[
+                FuzzStep::Lone(Edit::replace(cite_pos, cite_pos + 3, "e\u{301}")),
+                FuzzStep::Lone(Edit::replace(15, 18, "1. ")),
+            ],
+            short,
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn seam_construct_set_matches_baseline() {
+    let snippets: &[&str] = &[
+        "[[p @k s](u @k]",
+        "[@a [p. 4]; [[@b](x @c]]",
+        "\\```b``",
+        "\\***b**",
+        "\\~~~b~~",
+        "\\==b==",
+        "[label *em*](https://ex.am \"t\")",
+        "![alt](pic.avif){.cls #id k=\"v\"}",
+        "![[note|alias]]",
+        "`` a ` b ``",
+        "$x + 1$",
+        "$$a + b$$",
+        "<https://ex.am/a>",
+        "user.name+1@ex.am",
+        "@#sec-id#",
+    ];
+    for &pad_ch in &["+", "a"] {
+        for &snippet in snippets {
+            // 1. Short CDC mode (~32..64-byte piece seams): slide across every offset 0..48.
+            for lead_n in 0..48usize {
+                let full = format!("{}{snippet}{}", pad_ch.repeat(lead_n), pad_ch.repeat(64));
+                let expected = baseline_parse(&full);
+                let open_snap = open(&full, DialectProfile::core(), true).snapshot();
+                assert_eq!(
+                    open_snap.materialize_ast(),
+                    expected,
+                    "short seam mismatch pad={pad_ch:?} lead={lead_n} snippet={snippet:?}"
+                );
+            }
+            // 2. Default CDC mode (~512..1024-byte piece seams): slide across 1004..1036.
+            for step_i in 0..=16usize {
+                let lead_n = 1004 + step_i * 2;
+                let full = format!("{}{snippet}{}", pad_ch.repeat(lead_n), pad_ch.repeat(1100));
+                let expected = baseline_parse(&full);
+                assert_eq!(
+                    markdown_core::parse(&full),
+                    expected,
+                    "default parse seam mismatch pad={pad_ch:?} lead={lead_n} snippet={snippet:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn omit_skeleton_and_wide_quoted_holes_hold() {
+    // 1. OmitText vs Full structural identity on anchor attachment, HTML comments, topics, and frontmatter.
+    let cases: &[&str] = &[
+        "## Heading {#first}\n\n#second#\n",
+        "a\nb {#c}\n---\n",
+        "[span]{#id .cls} [span]{.cls#notid} `code`{#cid .cls}\n",
+        "- #item_id# {#attr_id}\n",
+        "<!-- sole comment -->\n",
+        "<!-- multi\nline\ncomment -->\n",
+        "---\ntitle: hello\n---\n\n#topic and [[Note]]{.\tliteral} ![[Note|20x30]]{width=50%}\n",
+    ];
+    for &doc in cases {
+        let session = open(doc, DialectProfile::core(), true);
+        let snap = session.snapshot();
+        assert_eq!(
+            snap.materialize_ast(),
+            baseline_parse(doc),
+            "AST on {doc:?}"
+        );
+        checks::check_nodes(doc, &snap);
+        checks::check_tokens(doc, &snap);
+    }
+
+    // 2. Uncapped container-prefix hole horizon (> 20 KB and > 30 pieces inside nested blockquotes)
+    //    across code spans, HTML comments, inline formulas, and autolinks.
+    let mut quoted_body = String::new();
+    for line_idx in 0..400usize {
+        quoted_body.push_str(&format!(
+            "> > segment_{line_idx:03}_alpha_beta_delta_epsilon_zeta_eta_theta\n"
+        ));
+    }
+    assert!(quoted_body.len() > 20_000);
+
+    let wide_code = format!("> > ``start\n{quoted_body}> > end``\n");
+    let wide_comment = format!("> > <!-- start\n{quoted_body}> > end -->\n");
+    let wide_formula = format!("> > $start\n{quoted_body}> > end$\n");
+    let mut wide_url = String::from("> > https://example.com/");
+    for idx in 0..950usize {
+        wide_url.push_str(&format!("path_{idx:03}_segment_value/"));
+    }
+    wide_url.push_str("\n> > after\n");
+
+    for doc in [&wide_code, &wide_comment, &wide_formula, &wide_url] {
+        assert!(doc.len() > 20_000);
+        let session = Session::open(doc, DialectProfile::core()).expect("open wide quoted");
+        let snap = session.snapshot();
+        assert!(snap.piece_count() >= 16);
+        assert_eq!(snap.materialize_ast(), baseline_parse(doc));
+        checks::check_nodes(doc, &snap);
+        checks::check_tokens(doc, &snap);
+    }
+}
+
+#[test]
+fn veiled_middle_piece_clears_prior_cross_delim_opener() {
+    let prev_doc =
+        "e*猫 1. n) l](\nu`\ne|#*e*[l](u)  > q\n -*e*  |> 1. 1. n\n\n*e* 猫猫`c` q\n# h- |\n |\n# h q`c`猫\n";
+    let needle = " 1. n\n\n*e*";
+    let cut_at = prev_doc.find(needle).expect("needle");
+    let cut_end = cut_at + needle.len();
+    for short in [false, true] {
+        check_trace(
+            prev_doc,
+            &[
+                FuzzStep::Lone(Edit::replace(cut_at, cut_end, "[l](u) ")),
+                FuzzStep::Lone(Edit::replace(cut_at, cut_at + "[l](u) ".len(), needle)),
+            ],
+            short,
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn tail_attributes_and_block_ids_have_no_candidate_or_horizon_caps() {
+    let codex_doc = format!("# {{key=\"{}{}\"}}\n", "x{".repeat(4), "b".repeat(1200));
+    let wide_quoted = format!(
+        "# {} {{key=\"{}{}\" .cls #anc}}\n",
+        "word ".repeat(320),
+        "x{".repeat(40),
+        "b".repeat(1400)
+    );
+    let wide_squote = format!(
+        "# {} {{key='{}{}'}}\n",
+        "word ".repeat(300),
+        "x{".repeat(32),
+        "b".repeat(1200)
+    );
+    let wide_unquoted = format!(
+        "# {} {{key={}{}}}\n",
+        "word ".repeat(300),
+        "x{".repeat(32),
+        "b".repeat(1200)
+    );
+    let quote_alias = format!(
+        "# {} {{a=\" {{b='\"}}{}'}}\n",
+        "word ".repeat(300),
+        "b".repeat(1200)
+    );
+    let deep_setext = format!(
+        "{}{} {{key=\"{}{}\"}}\n{}===\n",
+        "> ".repeat(40),
+        "word ".repeat(300),
+        "x{".repeat(20),
+        "b".repeat(1200),
+        "> ".repeat(40),
+    );
+    let wide_block_id = format!("{} #{}#\n", "word ".repeat(320), "a".repeat(400));
+    let adv_dquote = format!("# {} bad }}\n", "{a=\"x".repeat(96));
+    let adv_unq = format!("# {} bad }}\n", "{a={b=".repeat(96));
+
+    for doc in [
+        &codex_doc,
+        &wide_quoted,
+        &wide_squote,
+        &wide_unquoted,
+        &quote_alias,
+        &deep_setext,
+        &wide_block_id,
+        &adv_dquote,
+        &adv_unq,
+    ] {
+        assert_eq!(markdown_core::parse(doc), baseline_parse(doc));
+        let session = Session::open(doc, DialectProfile::core()).expect("open tail doc");
+        let snap = session.snapshot();
+        assert_eq!(snap.materialize_ast(), baseline_parse(doc));
+        checks::check_nodes(doc, &snap);
+        checks::check_tokens(doc, &snap);
+    }
+
+    for doc in [&codex_doc, &wide_quoted, &wide_unquoted, &wide_block_id] {
+        let tail_close = doc.len() - 2;
+        let mid_pos = doc.len() / 2;
+        for short in [false, true] {
+            check_trace(
+                doc,
+                &[
+                    FuzzStep::Lone(Edit::delete(tail_close, tail_close + 1)),
+                    FuzzStep::Lone(Edit::insert(tail_close, &doc[tail_close..tail_close + 1])),
+                    FuzzStep::Lone(Edit::insert(mid_pos, "z")),
+                    FuzzStep::Lone(Edit::delete(mid_pos, mid_pos + 1)),
+                ],
+                short,
+            )
+            .unwrap();
+        }
+    }
+}
+
+#[test]
+fn unicode_label_subhost_email_and_link_wake_invariants() {
+    let wide_alt_doc = format!(
+        "{}![#标签 1](a.png) ![#标签 说明](a.png) ![😀 1](a.png)\n",
+        "word ".repeat(300)
+    );
+    let cases = [
+        "![#标签 1](a.png)\n",
+        "![#标签 说明](a.png)\n",
+        "![#标签|100x200](a.png)\n",
+        "![😀 1](a.png)\n",
+        "![😀|80](a.png)\n",
+        "![*标签*100](a.png)\n",
+        "![*标签*|100](a.png)\n",
+        ":x[me@example.com]\n",
+        ":x[mail me@example.com]\n",
+        ":^[me@example.com]\n",
+        ":x[$a$ me@example.com]\n",
+        wide_alt_doc.as_str(),
+    ];
+    for case in cases {
+        assert_eq!(markdown_core::parse(case), baseline_parse(case));
+        let session = Session::open(case, DialectProfile::core()).expect("open case");
+        let snap = session.snapshot();
+        assert_eq!(snap.materialize_ast(), baseline_parse(case));
+        checks::check_nodes(case, &snap);
+        checks::check_tokens(case, &snap);
+    }
+
+    let link_doc = "[contact\nme@example.com\n](/u)";
+    let close_at = link_doc.find("](/u)").expect("close bracket");
+    let dual_doc = "lead\n[\nme@example.com\n](/u)";
+    let open_line_at = dual_doc.find("[\n").expect("open line");
+    let close_line_at = dual_doc.find("](/u)").expect("close line");
+    let ref_doc = "[contact\nme@example.com\n][ref]\n\n[ref]: /u\n";
+    let def_at = ref_doc.find("[ref]: /u\n").expect("def line");
+    for short in [false, true] {
+        check_trace(
+            link_doc,
+            &[
+                FuzzStep::Lone(Edit::delete(0, 1)),
+                FuzzStep::Lone(Edit::insert(0, "[")),
+                FuzzStep::Lone(Edit::insert(1, "\n\n")),
+                FuzzStep::Lone(Edit::delete(1, 3)),
+                FuzzStep::Lone(Edit::delete(close_at, close_at + 1)),
+                FuzzStep::Lone(Edit::insert(close_at, "]")),
+                FuzzStep::Dual(Edit::delete(0, 1), Edit::delete(close_at, close_at + 1)),
+                FuzzStep::Dual(Edit::insert(0, "["), Edit::insert(close_at - 1, "]")),
+            ],
+            short,
+        )
+        .unwrap();
+        check_trace(
+            dual_doc,
+            &[
+                FuzzStep::Dual(
+                    Edit::delete(open_line_at, open_line_at + 2),
+                    Edit::delete(close_line_at, dual_doc.len()),
+                ),
+                FuzzStep::Dual(
+                    Edit::insert(open_line_at, "[\n"),
+                    Edit::insert(close_line_at - 2, "](/u)"),
+                ),
+            ],
+            short,
+        )
+        .unwrap();
+        check_trace(
+            ref_doc,
+            &[
+                FuzzStep::Lone(Edit::delete(def_at, ref_doc.len())),
+                FuzzStep::Lone(Edit::insert(def_at, "[ref]: /u\n")),
+            ],
+            short,
+        )
+        .unwrap();
+        check_trace(
+            &wide_alt_doc,
+            &[
+                FuzzStep::Lone(Edit::insert(10, "x")),
+                FuzzStep::Lone(Edit::delete(10, 11)),
+            ],
+            short,
+        )
+        .unwrap();
+    }
+
+    let short_open_doc = "[😀😀]=$$$1$";
+    for short in [false, true] {
+        let short_session = open(short_open_doc, DialectProfile::core(), short);
+        let short_snap = short_session.snapshot();
+        assert_eq!(short_snap.materialize_ast(), baseline_parse(short_open_doc));
+        checks::check_nodes(short_open_doc, &short_snap);
+        checks::check_tokens(short_open_doc, &short_snap);
+    }
+
+    let list_atx_doc = "-\n\n#i";
+    let cite_doc = "k [@ko Deep \\| a| b || d \\| e 👦o]()t+1$` ";
+    let after_ko = cite_doc.find("@ko").expect("ko") + 3;
+    for short in [false, true] {
+        check_trace(
+            list_atx_doc,
+            &[
+                FuzzStep::Lone(Edit::insert(list_atx_doc.len(), "# ")),
+                FuzzStep::Lone(Edit::delete(list_atx_doc.len(), list_atx_doc.len() + 2)),
+            ],
+            short,
+        )
+        .unwrap();
+        check_trace(
+            cite_doc,
+            &[
+                FuzzStep::Lone(Edit::insert(after_ko, "`")),
+                FuzzStep::Lone(Edit::delete(after_ko, after_ko + 1)),
+            ],
+            short,
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn split_veiled_suffix_and_atom_opaque_balance_invariants() {
+    for pad_len in [
+        16usize, 100, 300, 600, 1100, 2050, 3200, 4093, 4300, 5500, 7200, 9000,
+    ] {
+        let pad_a = "a".repeat(pad_len);
+        let pad_b = "b".repeat(pad_len.min(1600));
+        let cases = [
+            format!("[]{{{pad_a} }}x@y.com"),
+            format!("[]{{.{pad_a}}}x@y.com"),
+            format!("[]{{k=\"{pad_a} in@side.com \"}}x@y.com"),
+            format!("[a](/u \"{pad_a}\") me@example.com"),
+            format!("[a](<https://example.com/{pad_a}>) me@example.com"),
+            format!("[a](/{pad_a}) me@example.com"),
+            format!("![a](/u \"{pad_a}\") me@example.com"),
+            format!("![a](<https://example.com/{pad_a}>) me@example.com"),
+            format!("![a](/{pad_a}) me@example.com"),
+            format!("[](/{pad_a})x@y.com"),
+            format!("[](/u \"{pad_a} in@side.com \")x@y.com"),
+            format!("![](/{pad_a})x@y.com"),
+            format!("![](/u \"{pad_a} in@side.com \")x@y.com"),
+            format!(":x[{pad_b}]{{.{pad_a} }}x@y.com"),
+            format!(":x{{.{pad_a} }}x@y.com"),
+        ];
+        for doc in &cases {
+            let expected = baseline_parse(doc);
+            for short in [false, true] {
+                if short && pad_len > 2050 {
+                    continue;
+                }
+                let session = open(doc, DialectProfile::core(), short);
+                let snap = session.snapshot();
+                assert_eq!(
+                    snap.materialize_ast(),
+                    expected,
+                    "len={pad_len} short={short}"
+                );
+                checks::check_nodes(doc, &snap);
+                checks::check_tokens(doc, &snap);
+            }
+        }
+    }
+
+    for doc in [
+        "[a]{id}".to_string(),
+        "[a]{idx}".to_string(),
+        "[a]{.cls id}".to_string(),
+        "[a]{id .cls}".to_string(),
+        "[a]{#anc}".to_string(),
+        format!("[a]{{{} id {} }}", ".c ".repeat(400), ".d ".repeat(400)),
+        "*a*{id}".to_string(),
+        "*a*{idx}".to_string(),
+        ":x[a]{id}".to_string(),
+    ] {
+        for short in [false, true] {
+            let session = open(&doc, DialectProfile::core(), short);
+            let snap = session.snapshot();
+            assert_eq!(snap.materialize_ast(), baseline_parse(&doc));
+            checks::check_nodes(&doc, &snap);
+            checks::check_tokens(&doc, &snap);
+        }
+    }
+
+    for short in [false, true] {
+        let char_ref_doc = "&amp; x@y.com";
+        let session = open(char_ref_doc, DialectProfile::core(), short);
+        let snap = session.snapshot();
+        assert_eq!(snap.materialize_ast(), baseline_parse(char_ref_doc));
+        checks::check_nodes(char_ref_doc, &snap);
+        checks::check_tokens(char_ref_doc, &snap);
+    }
+
+    for short in [false, true] {
+        for base in ["-->", "--->", "!--->", "--!--->"] {
+            check_trace(
+                base,
+                &[
+                    FuzzStep::Lone(Edit::insert(0, "<!--")),
+                    FuzzStep::Lone(Edit::delete(0, 4)),
+                ],
+                short,
+            )
+            .unwrap();
+        }
+    }
+
+    let pad_a = "a".repeat(4500);
+    let flip_doc = format!("[label](/{{{pad_a} }})x@y.com");
+    let open_sfx_at = flip_doc.find("(/{").expect("open suffix");
+    check_trace(
+        &flip_doc,
+        &[
+            FuzzStep::Dual(
+                Edit::delete(open_sfx_at, open_sfx_at + 2),
+                Edit::delete(flip_doc.len() - 8, flip_doc.len() - 7),
+            ),
+            FuzzStep::Dual(
+                Edit::insert(open_sfx_at, "(/"),
+                Edit::insert(flip_doc.len() - 10, ")"),
+            ),
+        ],
+        false,
+    )
+    .unwrap();
+
+    let split_plus_lead = format!("{} [{}", "a-b ".repeat(27), "+".repeat(2258));
+    let split_plus_at = split_plus_lead.len();
+    let split_plus_doc = format!("{split_plus_lead}{}}}é", "+".repeat(1737));
+    check_trace(
+        &split_plus_doc,
+        &[
+            FuzzStep::Lone(Edit::insert(split_plus_at, "[")),
+            FuzzStep::Lone(Edit::delete(split_plus_at, split_plus_at + 1)),
+        ],
+        false,
+    )
+    .unwrap();
+
+    let dir_doc = format!("$:x[k=v {}{}]", "k=v ".repeat(128), "+".repeat(1016));
+    check_trace(
+        &dir_doc,
+        &[
+            FuzzStep::Lone(Edit::replace(7, 8, "@k")),
+            FuzzStep::Lone(Edit::replace(7, 9, " ")),
+        ],
+        false,
+    )
+    .unwrap();
+
+    let id_lead = format!("[]{{{}", "#i ".repeat(111));
+    let id_at = id_lead.len();
+    let id_doc = format!("{id_lead}#i{} }}x@y", " #i".repeat(398));
+    check_trace(
+        &id_doc,
+        &[
+            FuzzStep::Lone(Edit::replace(id_at, id_at + 2, "#t")),
+            FuzzStep::Lone(Edit::replace(id_at, id_at + 2, "#i")),
+        ],
+        false,
+    )
+    .unwrap();
 }

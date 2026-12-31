@@ -3,8 +3,10 @@ import {
     Session,
     type ApplyEditsOptions,
     type CommittedEdit,
+    type ContainerDelta,
     type Edit,
     type EditDiff,
+    type ShellField,
     type TileDelta,
     type Cause,
     type SessionOptions,
@@ -17,6 +19,7 @@ import {
     type TokenOwner,
     type TileNodes,
     type NodeHead,
+    type PartTableColumns,
     Attributes,
     type Record,
     type MetadataValue,
@@ -45,6 +48,7 @@ import {
     type Markup,
     type Table,
     type TableCell,
+    type TableColumn,
     type TableRow,
     type MarkupVisitor,
     type MarkupVisitPhase,
@@ -65,11 +69,14 @@ const applyOptions: ApplyEditsOptions = { baseRevision: sessionRev };
 const editDiff: EditDiff = session.applyEdits([editItem], applyOptions);
 const committedEdit: CommittedEdit | undefined = editDiff.textEdits[0];
 const tileDelta: TileDelta | undefined = editDiff.tiles[0];
+const touchedParts: readonly Bounds[] | undefined = tileDelta?.touchedParts;
 const tileCause: Cause | undefined = tileDelta?.causes[0];
+const containerDelta: ContainerDelta | undefined = editDiff.containers[0];
+const alteredField: ShellField | undefined = containerDelta?.alteredFields[0];
 const sessionDoc: Document = session.document();
 const sessionText: string = session.text();
 session.close();
-void [committedEdit, tileDelta, tileCause, sessionDoc, sessionText];
+void [committedEdit, tileDelta, touchedParts, tileCause, containerDelta, alteredField, sessionDoc, sessionText];
 const profile: Profile = Profile.commonMark.enabling("tables").disabling("citations");
 const base: ProfileBase = profile.base;
 const enabled: readonly Feature[] = profile.enable;
@@ -87,9 +94,25 @@ const tileShell: Markup | undefined = tileHead?.shell;
 const tileMarkup: readonly Markup[] = tileNodes.nodes;
 const tileIndex: number | null = snapshot.tileAt(0);
 const unitOffset: number | null = snapshot.unitAt(0);
+const cellCol: number | null = snapshot.cellColumnAt(0, 0);
+const tableCols: readonly TableColumn[] | null = snapshot.tableColumns(0);
+const partTableCols: PartTableColumns | null = snapshot.partTableColumns(0, { start: 0, end: 1 });
 const switched: EditDiff = chosen.setProfile(Profile.core);
 const refusal: ProfileRefusal | null = new MarkdownCoreError("invalidProfile").refusal;
-void [base, enabled, tokenOwner, tileShell, tileMarkup, tileIndex, unitOffset, switched, refusal];
+void [
+    base,
+    enabled,
+    tokenOwner,
+    tileShell,
+    tileMarkup,
+    tileIndex,
+    unitOffset,
+    cellCol,
+    tableCols,
+    partTableCols,
+    switched,
+    refusal
+];
 snapshot.close();
 chosen.close();
 const dump: string = document.dump("# typed");

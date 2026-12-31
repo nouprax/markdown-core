@@ -3,11 +3,27 @@
 use crate::ast::{Attributes, Bounds, Kind, Node};
 use crate::contract::{ElemState, MarkRole, MarkState, Miss, Phase, RecTag, RuleId};
 use crate::kernel::probe::{
-    attach_attrs_to_node, BlockHooks, BlockProbe, BuiltChild, ByteMask, ElementSpec, FlowKind,
-    LowerView, ProbeOutcome, SemanticHooks,
+    attach_attrs_to_node, BlockHooks, BlockPeerKind, BlockProbe, BuiltChild, ByteMask, ElementSpec,
+    FlowKind, LowerView, ProbeOutcome, SemanticHooks,
 };
 use crate::util::constant::TAB_SIZE;
 use crate::util::parts::{is_blank_range, scan_indent_at, strip_line_end, LinePos};
+
+const fn peer_kind(_: ElemState) -> BlockPeerKind {
+    BlockPeerKind::ProseLines { closed: true }
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn shell_of(_view: &LowerView<'_>, state: ElemState, _sealed: bool) -> (Kind, u32, bool) {
+    (
+        Kind::Heading {
+            level: (state.flag as u8).clamp(1, 2),
+            content: Vec::new(),
+        },
+        0,
+        true,
+    )
+}
 
 pub const SPEC: ElementSpec = ElementSpec {
     id: RuleId::HEADING_SETEXT,
@@ -26,13 +42,39 @@ pub const SPEC: ElementSpec = ElementSpec {
     ],
     after: &[],
     requires: &[RuleId::PARAGRAPH],
-    block: Some(BlockHooks::simple(open, None)),
+    block: Some(BlockHooks {
+        folds_prior_prose_at: Some(starts_setext_underline),
+        peer_kind,
+        shell_of: Some(shell_of),
+        ..BlockHooks::simple(open, None)
+    }),
     inline: None,
     semantic: SemanticHooks {
         lower_block: Some(lower_block),
         ..SemanticHooks::block(lower)
     },
 };
+
+fn starts_setext_underline(store: &crate::text::TextStore, pos: usize) -> bool {
+    let Some(marker @ (b'=' | b'-')) = store.byte_at(pos) else {
+        return false;
+    };
+    let doc_len = store.len_bytes();
+    let line_end = store.next_line_end(pos).min(doc_len);
+    let line_no_eol = strip_line_end(store, Bounds::new(pos, line_end));
+    let scan_end = (pos + 64).min(line_no_eol);
+    let mut cur = pos + 1;
+    while cur < scan_end && store.byte_at(cur) == Some(marker) {
+        cur += 1;
+    }
+    while cur < scan_end {
+        if !matches!(store.byte_at(cur), Some(b' ' | b'\t')) {
+            return false;
+        }
+        cur += 1;
+    }
+    true
+}
 
 fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
     let from = probe.cursor.pos();
@@ -41,7 +83,10 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
             at: (from + 1).min(probe.line_bounds.end),
         });
     };
-    if !probe.prose_open || !probe.prior_is_prose_fallback() {
+    if !probe.prose_open
+        || probe.active_flow != Some(FlowKind::Prose)
+        || !probe.prior_is_prose_fallback()
+    {
         return ProbeOutcome::Miss(Miss::Refused {
             at: (from + 1).min(probe.line_bounds.end),
         });
@@ -73,7 +118,7 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
     // Content of definitions alone has no paragraph to underline: the line
     // continues that content as prose (CommonMark §4.3, §4.7).
     let def_lines = probe.count_front_prose_defs();
-    if def_lines >= probe.prose_lines.len() {
+    if !probe.prior_prose_started && def_lines >= probe.prose_lines.len() {
         return ProbeOutcome::Claim {
             next_pos: probe.line_bounds.end,
             read_to: probe.line_bounds.end,

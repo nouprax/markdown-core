@@ -3,10 +3,14 @@
 use crate::ast::{Bounds, Kind, Node};
 use crate::contract::{ElemState, Miss, Phase, RecTag, RuleId, NONE_LINK};
 use crate::kernel::probe::{
-    BlockHooks, BlockProbe, ByteMask, ElemRole, ElementSpec, FlowKind, LowerView, ProbeOutcome,
-    SemanticHooks,
+    BlockHooks, BlockPeerKind, BlockProbe, ByteMask, ElemRole, ElementSpec, FlowKind, LowerView,
+    ProbeOutcome, SemanticHooks,
 };
-use crate::util::parts::is_blank_range;
+use crate::util::parts::{is_blank_range, strip_line_end};
+
+const fn peer_kind(_: ElemState) -> BlockPeerKind {
+    BlockPeerKind::Vacant
+}
 
 pub const SPEC: ElementSpec = ElementSpec {
     id: RuleId::BLANK_LINE,
@@ -33,6 +37,7 @@ pub const SPEC: ElementSpec = ElementSpec {
     after: &[],
     requires: &[],
     block: Some(BlockHooks {
+        peer_kind,
         is_blank_line: true,
         ..BlockHooks::simple(open, None)
     }),
@@ -43,6 +48,7 @@ pub const SPEC: ElementSpec = ElementSpec {
     },
 };
 
+#[allow(clippy::cast_possible_truncation)]
 fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
     let from = probe.cursor.pos();
     if !is_blank_range(probe.store, from, probe.line_bounds.end) {
@@ -58,13 +64,14 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
             RuleId::BLANK_LINE.0,
         );
     }
+    let line_no_eol = strip_line_end(probe.store, probe.line_bounds);
     ProbeOutcome::Claim {
         next_pos: probe.line_bounds.end,
         read_to: probe.line_bounds.end,
         state: ElemState {
             rule: RuleId::BLANK_LINE,
             flag: 0,
-            word_a: 0,
+            word_a: line_no_eol.saturating_sub(from) as u32,
             word_b: 0,
             aux: NONE_LINK,
         },

@@ -1,22 +1,21 @@
-//! Stage 3 verification gate: associative seam-monoid laws, exhaustive 2-cut &
-//! 3-cut UTF-8 char-boundary sweeps across adversarial block/inline seams,
-//! `O(log P)` `step_kept_bra_subtree` & `step_kept_delim_subtree` skips, wide
+//! Associative seam-monoid laws, exhaustive 2-cut & 3-cut UTF-8 char-boundary
+//! sweeps across adversarial block/inline seams, `O(log B)`
+//! `step_kept_bra_subtree` & `step_kept_delim_subtree` skips, wide
 //! `65,536`-marker runs, `3,000`-byte URLs, and seeded `1..=32` B piece cuts
-//! across all `4,343` shared fixtures and `1,328` upstream `CommonMark`/GFM examples.
+//! across all shared fixtures and upstream `CommonMark`/GFM examples on the
+//! unified production [`Session`].
 
 use markdown_core::ast::Bounds;
-use markdown_core::contract::{ElemState, RuleId};
-use markdown_core::element::{commonmark_phase_table, core_phase_table};
-use markdown_core::kernel::inline::build_host_slice_ahead;
-use markdown_core::kernel::probe::{BraState, DefLookup, DelimState, EmailStats, SpanOps};
+use markdown_core::contract::{DefKey, ElemState, RuleId};
+use markdown_core::kernel::probe::{BraSpan, BraState, CiteScan, DelimState, EmailStats};
 use markdown_core::kernel::seam::{
-    AutolinkClose, BraTransfer, CiteScan, DelimTransfer, EscCloseStats, PeerTail, RawDestStats,
+    AutolinkClose, BraTransfer, DelimTransfer, EscCloseStats, PeerTail, RawDestStats,
     RawUnescapedClose, TickRunStats, UrlStats,
 };
-use markdown_core::kernel::walk::{parse_pieces_with_kernel, parse_with_kernel, WalkOutput};
 use markdown_core::session::{Class, DialectProfile, MarkRole, MarkState, Session, Snapshot};
 use markdown_core::sum::TreeStats;
 use markdown_core::text::{CloserStats, TextStore};
+use markdown_core_oracle::baseline_parse;
 use std::{fs, path::Path};
 
 const FENCE: &str = "````````````````````````````````";
@@ -161,38 +160,46 @@ fn assert_monoid_laws<M: TreeStats + Eq>(vacant: &M, samples: &[M], label: &str)
     }
 }
 
+struct BaseCheck {
+    dump: String,
+    defs: Vec<(DefKey, String, Option<String>, Bounds)>,
+    delims: Vec<(Bounds, MarkRole, MarkState)>,
+}
+
+fn open_base_check(markdown: &str, profile: &DialectProfile) -> BaseCheck {
+    let sess = Session::open(markdown, profile.clone()).expect("base session");
+    let snap = sess.snapshot();
+    BaseCheck {
+        dump: markdown_core::dump::dump(&snap.materialize_ast(), markdown),
+        defs: snap.resolved_defs(),
+        delims: session_delims(&snap),
+    }
+}
+
 fn assert_cuts_match(
     markdown: &str,
     cuts: &[usize],
-    table: &markdown_core::kernel::table::PhaseTable,
-    unsplit_dump: &str,
-    unsplit: &WalkOutput,
+    profile: &DialectProfile,
+    unsplit: &BaseCheck,
     context: &str,
 ) {
-    let store = TextStore::from_pieces(markdown, cuts);
-    let pieced = parse_pieces_with_kernel(&store, cuts, table, None);
-    let actual_dump = markdown_core::dump::dump(&pieced.root, markdown);
+    let pieced_sess =
+        Session::open_with_forced_cuts(markdown, profile.clone(), cuts).expect("pieced session");
+    let pieced = pieced_sess.snapshot();
+    let actual_dump = markdown_core::dump::dump(&pieced.materialize_ast(), markdown);
     assert_eq!(
-        actual_dump, unsplit_dump,
+        actual_dump, unsplit.dump,
         "{context}: AST dump mismatch at cuts {cuts:?}\nmarkdown: {markdown:?}"
     );
-    let pieced_defs: Vec<_> = pieced
-        .defs
-        .iter()
-        .map(|(k, v)| (k, &v.destination, &v.title, v.bounds))
-        .collect();
-    let unsplit_defs: Vec<_> = unsplit
-        .defs
-        .iter()
-        .map(|(k, v)| (k, &v.destination, &v.title, v.bounds))
-        .collect();
     assert_eq!(
-        pieced_defs, unsplit_defs,
+        pieced.resolved_defs(),
+        unsplit.defs,
         "{context}: DefRecord mismatch at cuts {cuts:?}\nmarkdown: {markdown:?}"
     );
     assert_eq!(
-        pieced.tokens, unsplit.tokens,
-        "{context}: WalkToken / MarkState mismatch at cuts {cuts:?}\nmarkdown: {markdown:?}"
+        session_delims(&pieced),
+        unsplit.delims,
+        "{context}: Delimiter MarkState mismatch at cuts {cuts:?}\nmarkdown: {markdown:?}"
     );
 }
 
@@ -362,7 +369,7 @@ fn monoid_combine_and_vacant_laws_hold() {
         .collect();
     assert_monoid_laws(&EmailStats::default(), &email_samples, "EmailStats");
 
-    // 8. CiteScan (all 5^3 triples)
+    // 8. CiteScan & BraSpan (all 5^3 and 7^3 triples)
     let cite_samples = [
         CiteScan::VACANT,
         CiteScan::KEY_TOKEN,
@@ -371,6 +378,16 @@ fn monoid_combine_and_vacant_laws_hold() {
         CiteScan::BLANK_TOKEN,
     ];
     assert_monoid_laws(&CiteScan::VACANT, &cite_samples, "CiteScan");
+    let bra_span_samples = [
+        BraSpan::VACANT,
+        BraSpan::SPACE_TAB,
+        BraSpan::LINE_BREAK,
+        BraSpan::INK,
+        BraSpan::SEMI,
+        BraSpan::KEY,
+        BraSpan::LINK_BARRIER,
+    ];
+    assert_monoid_laws(&BraSpan::VACANT, &bra_span_samples, "BraSpan");
 
     // 9. PeerTail
     let peer_samples = [
@@ -439,51 +456,56 @@ fn monoid_combine_and_vacant_laws_hold() {
     }
 
     // 11. BraTransfer & DelimTransfer on real multi-piece hosts
-    let table = core_phase_table();
+    let core_profile = DialectProfile::core();
     for (part_a, part_b, part_c) in [
-        ("[", "](u)", "https://a.com"),
-        ("[[a", "](u)", " https://a.com"),
-        ("Z [x", "](u)", "](v)"),
-        ("![a", " [b](c)", "](d)"),
-        ("^[a ", "[b](c)", "]"),
-        ("[^[", "http://a.b", "]]"),
-        ("[", "^[a", "] http://c.d]"),
-        ("^[[a", "](u)", " https://a.com"),
+        ("[x", "](u) ", "https://a.com"),
+        ("[[a", "](u) ", "https://a.com"),
+        ("Z [x", "](u) ", "](v)"),
+        ("![a ", "x [b](c) ", "](d)"),
+        ("^[a ", "x [b](c) ", "]"),
+        ("[^[x", " http://a.b ", "]]"),
+        ("[x ", "^[a", " ] http://c.d]"),
+        ("^[[a", "](u) ", "https://a.com"),
         ("*a ", "*b* ", "c*"),
         ("_a ", "_b_ ", "c_"),
         ("**x ", "*a** ", "b*"),
-        ("~a ", "~b~", " c~"),
-        ("see ", "https://a.com/*x*", " end"),
+        ("~a ", "~b~ ", "c~"),
+        ("see ", "https://a.com/*x* ", "end"),
     ] {
         let mut full_s = String::from(part_a);
         let cut1 = full_s.len();
         full_s.push_str(part_b);
         let cut2 = full_s.len();
         full_s.push_str(part_c);
-        let store = TextStore::from_text(&full_s);
-        let (sa, _) = build_host_slice_ahead(
-            &store,
-            &table,
+        let sess = Session::open_with_forced_cuts(
+            &full_s,
+            core_profile.clone(),
             &[0, cut1, cut2, full_s.len()],
-            DefLookup::none(),
-        );
-        let p0 = sa.tree().item(0).expect("p0");
-        let p1 = sa.tree().item(1).expect("p1");
-        let p2 = sa.tree().item(2).expect("p2");
-
-        assert_eq!(BraTransfer::default().combine(&p0.bra), p0.bra);
-        assert_eq!(p0.bra.combine(&BraTransfer::default()), p0.bra);
+        )
+        .expect("3-piece session");
+        let transfers = sess.snapshot().piece_transfers();
         assert_eq!(
-            p0.bra.combine(&p1.bra).combine(&p2.bra),
-            p0.bra.combine(&p1.bra.combine(&p2.bra)),
+            transfers.len(),
+            3,
+            "expected 3 pieces on ({part_a:?}, {part_b:?}, {part_c:?})"
+        );
+        let (ref b0, ref d0) = transfers[0];
+        let (ref b1, ref d1) = transfers[1];
+        let (ref b2, ref d2) = transfers[2];
+
+        assert_eq!(&BraTransfer::default().combine(b0), b0);
+        assert_eq!(&b0.combine(&BraTransfer::default()), b0);
+        assert_eq!(
+            b0.combine(b1).combine(b2),
+            b0.combine(&b1.combine(b2)),
             "BraTransfer combine law on ({part_a:?}, {part_b:?}, {part_c:?})"
         );
 
-        assert_eq!(DelimTransfer::default().combine(&p0.delim), p0.delim);
-        assert_eq!(p0.delim.combine(&DelimTransfer::default()), p0.delim);
+        assert_eq!(&DelimTransfer::default().combine(d0), d0);
+        assert_eq!(&d0.combine(&DelimTransfer::default()), d0);
         assert_eq!(
-            p0.delim.combine(&p1.delim).combine(&p2.delim),
-            p0.delim.combine(&p1.delim.combine(&p2.delim)),
+            d0.combine(d1).combine(d2),
+            d0.combine(&d1.combine(d2)),
             "DelimTransfer combine law on ({part_a:?}, {part_b:?}, {part_c:?})"
         );
     }
@@ -491,7 +513,7 @@ fn monoid_combine_and_vacant_laws_hold() {
 
 #[test]
 fn exhaustive_two_and_three_cut_adversarial_seams_match() {
-    let table = core_phase_table();
+    let core_profile = DialectProfile::core();
     let cases: &[&str] = &[
         "*ab*",
         "**a *b* c**",
@@ -610,13 +632,12 @@ fn exhaustive_two_and_three_cut_adversarial_seams_match() {
     ];
 
     for &md in cases {
-        let unsplit = parse_with_kernel(md, &table);
-        let unsplit_dump = markdown_core::dump::dump(&unsplit.root, md);
-        let prod_root = markdown_core::parse(md);
+        let unsplit = open_base_check(md, &core_profile);
+        let prod_root = baseline_parse(md);
         let prod_dump = markdown_core::dump::dump(&prod_root, md);
         assert_eq!(
-            unsplit_dump, prod_dump,
-            "baseline mismatch vs prod on {md:?}"
+            unsplit.dump, prod_dump,
+            "baseline mismatch vs oracle on {md:?}"
         );
 
         let char_cuts = char_cuts_of(md);
@@ -625,13 +646,13 @@ fn exhaustive_two_and_three_cut_adversarial_seams_match() {
         // Exhaustive 2-cut sweep (1 interior seam at every UTF-8 char boundary).
         for &c1 in inner_cuts {
             let cuts = [0, c1, md.len()];
-            assert_cuts_match(md, &cuts, &table, &unsplit_dump, &unsplit, "2-cut");
+            assert_cuts_match(md, &cuts, &core_profile, &unsplit, "2-cut");
         }
         // Exhaustive 3-cut sweep (2 interior seams at every pair of UTF-8 char boundaries).
         for (idx, &c1) in inner_cuts.iter().enumerate() {
             for &c2 in &inner_cuts[(idx + 1)..] {
                 let cuts = [0, c1, c2, md.len()];
-                assert_cuts_match(md, &cuts, &table, &unsplit_dump, &unsplit, "3-cut");
+                assert_cuts_match(md, &cuts, &core_profile, &unsplit, "3-cut");
             }
         }
     }
@@ -639,16 +660,15 @@ fn exhaustive_two_and_three_cut_adversarial_seams_match() {
 
 #[test]
 fn wide_runs_urls_and_subtree_skips_hold() {
-    let table = core_phase_table();
+    let core_profile = DialectProfile::core();
 
     // 1. 65,536-asterisk run across 128+ pieces without u16 truncation or saturation.
     let stars = "*".repeat(65_536);
     let wide_stars_md = format!("{stars}x{stars}");
-    let unsplit_stars = parse_with_kernel(&wide_stars_md, &table);
-    let unsplit_stars_dump = markdown_core::dump::dump(&unsplit_stars.root, &wide_stars_md);
+    let unsplit_stars = open_base_check(&wide_stars_md, &core_profile);
     let prod_stars_dump =
-        markdown_core::dump::dump(&markdown_core::parse(&wide_stars_md), &wide_stars_md);
-    assert_eq!(unsplit_stars_dump, prod_stars_dump);
+        markdown_core::dump::dump(&baseline_parse(&wide_stars_md), &wide_stars_md);
+    assert_eq!(unsplit_stars.dump, prod_stars_dump);
     let mut star_cuts = vec![0usize];
     let mut pos = 1024usize;
     while pos < wide_stars_md.len() {
@@ -659,8 +679,7 @@ fn wide_runs_urls_and_subtree_skips_hold() {
     assert_cuts_match(
         &wide_stars_md,
         &star_cuts,
-        &table,
-        &unsplit_stars_dump,
+        &core_profile,
         &unsplit_stars,
         "65536-asterisk",
     );
@@ -668,11 +687,9 @@ fn wide_runs_urls_and_subtree_skips_hold() {
     // 2. 3,000-byte unbroken URL split across 120 pieces of 25 bytes.
     let url_tail = "a".repeat(2975);
     let wide_url_md = format!("see https://example.com/{url_tail}/(x) end");
-    let unsplit_url = parse_with_kernel(&wide_url_md, &table);
-    let unsplit_url_dump = markdown_core::dump::dump(&unsplit_url.root, &wide_url_md);
-    let prod_url_dump =
-        markdown_core::dump::dump(&markdown_core::parse(&wide_url_md), &wide_url_md);
-    assert_eq!(unsplit_url_dump, prod_url_dump);
+    let unsplit_url = open_base_check(&wide_url_md, &core_profile);
+    let prod_url_dump = markdown_core::dump::dump(&baseline_parse(&wide_url_md), &wide_url_md);
+    assert_eq!(unsplit_url.dump, prod_url_dump);
     let mut url_cuts = vec![0usize];
     let mut u_pos = 25usize;
     while u_pos < wide_url_md.len() {
@@ -683,31 +700,31 @@ fn wide_runs_urls_and_subtree_skips_hold() {
     assert_cuts_match(
         &wide_url_md,
         &url_cuts,
-        &table,
-        &unsplit_url_dump,
+        &core_profile,
         &unsplit_url,
         "3000-byte-url",
     );
 
-    // 3. O(log P) step_kept_bra_subtree & step_kept_delim_subtree on 512-piece loose-end-paragraph.
+    // 3. O(log B) step_kept_bra_subtree & step_kept_delim_subtree on 512-piece loose-end-paragraph.
     let mut plain_md = String::new();
     let mut plain_cuts = vec![0usize];
     for _ in 0..512 {
         plain_md.push_str("plain words here ");
         plain_cuts.push(plain_md.len());
     }
-    let plain_store = TextStore::from_text(&plain_md);
-    let (plain_sa, _) =
-        build_host_slice_ahead(&plain_store, &table, &plain_cuts, DefLookup::none());
+    let plain_sess = Session::open_with_forced_cuts(&plain_md, core_profile.clone(), &plain_cuts)
+        .expect("512-piece plain session");
+    let plain_snap = plain_sess.snapshot();
+    assert_eq!(plain_snap.piece_count(), 512);
     let mut bra_state = BraState::default();
     assert_eq!(
-        plain_sa.step_kept_bra_subtree(0, plain_md.len(), &mut bra_state),
+        plain_snap.step_kept_bra_subtree(0, plain_md.len(), &mut bra_state),
         Some(plain_md.len()),
         "vacant-stack step_kept_bra_subtree must skip all 512 plain pieces"
     );
     let mut delim_state = DelimState::default();
     assert_eq!(
-        plain_sa.step_kept_delim_subtree(0, plain_md.len(), &mut delim_state),
+        plain_snap.step_kept_delim_subtree(0, plain_md.len(), &mut delim_state),
         Some(plain_md.len()),
         "vacant-stack step_kept_delim_subtree must skip all 512 plain pieces"
     );
@@ -720,74 +737,71 @@ fn wide_runs_urls_and_subtree_skips_hold() {
     //      whereas inserting `[` at BOF -> `[[[a` (3 -> 2 open brackets: URL stays suppressed!)
     //      soundly skips piece 1!
     let one_bra_url = "[a](u) https://a.com";
-    let one_store = TextStore::from_text(one_bra_url);
-    let (one_sa, _) = build_host_slice_ahead(
-        &one_store,
-        &table,
+    let one_snap = Session::open_with_forced_cuts(
+        one_bra_url,
+        core_profile.clone(),
         &[0, 2, one_bra_url.len()],
-        DefLookup::none(),
-    );
+    )
+    .expect("one_bra_url")
+    .snapshot();
 
     let nested_url = "[[a](u) https://a.com";
-    let nested_store = TextStore::from_text(nested_url);
-    let (nested_sa, _) = build_host_slice_ahead(
-        &nested_store,
-        &table,
-        &[0, 3, nested_url.len()],
-        DefLookup::none(),
-    );
+    let nested_snap =
+        Session::open_with_forced_cuts(nested_url, core_profile.clone(), &[0, 3, nested_url.len()])
+            .expect("nested_url")
+            .snapshot();
 
     let three_bra_url = "[[[a](u) https://a.com";
-    let three_store = TextStore::from_text(three_bra_url);
-    let (three_sa, _) = build_host_slice_ahead(
-        &three_store,
-        &table,
+    let three_snap = Session::open_with_forced_cuts(
+        three_bra_url,
+        core_profile.clone(),
         &[0, 4, three_bra_url.len()],
-        DefLookup::none(),
-    );
+    )
+    .expect("three_bra_url")
+    .snapshot();
 
-    let (_, mut entry_one) = one_sa.load_bra_state(Bounds::new(2, one_bra_url.len()));
-    let (_, mut entry_two) = nested_sa.load_bra_state(Bounds::new(3, nested_url.len()));
-    let (_, mut entry_three) = three_sa.load_bra_state(Bounds::new(4, three_bra_url.len()));
+    let (_, mut entry_one) = one_snap.load_host_bra_state(Bounds::new(2, one_bra_url.len()));
+    let (_, mut entry_two) = nested_snap.load_host_bra_state(Bounds::new(3, nested_url.len()));
+    let (_, mut entry_three) = three_snap.load_host_bra_state(Bounds::new(4, three_bra_url.len()));
 
     assert_eq!(
-        one_sa.step_kept_bra_subtree(2, one_bra_url.len(), &mut entry_one.clone()),
+        one_snap.step_kept_bra_subtree(2, one_bra_url.len(), &mut entry_one.clone()),
         Some(one_bra_url.len()),
         "matching entry bra_count == 1 must skip piece 1"
     );
     assert_eq!(
-        one_sa.step_kept_bra_subtree(2, one_bra_url.len(), &mut entry_two.clone()),
+        one_snap.step_kept_bra_subtree(2, one_bra_url.len(), &mut entry_two.clone()),
         None,
         "BOF `[` insert (1 -> 2 open brackets) must wake piece 1 when URL transitions Link -> suppressed"
     );
     assert_eq!(
-        nested_sa.step_kept_bra_subtree(3, nested_url.len(), &mut entry_two),
+        nested_snap.step_kept_bra_subtree(3, nested_url.len(), &mut entry_two),
         Some(nested_url.len()),
         "matching entry bra_count == 2 must skip piece 1"
     );
     assert_eq!(
-        nested_sa.step_kept_bra_subtree(3, nested_url.len(), &mut entry_one),
+        nested_snap.step_kept_bra_subtree(3, nested_url.len(), &mut entry_one),
         None,
         "BOF `[` delete (2 -> 1 open brackets) must wake piece 1 when URL transitions suppressed -> Link"
     );
     assert_eq!(
-        nested_sa.step_kept_bra_subtree(3, nested_url.len(), &mut entry_three),
+        nested_snap.step_kept_bra_subtree(3, nested_url.len(), &mut entry_three),
         Some(nested_url.len()),
         "BOF `[` insert (2 -> 3 open brackets) keeps URL inside open label and soundly skips piece 1"
     );
 
     let note_plus_link_url = "^[[a](u) https://a.com";
-    let note_plus_link_store = TextStore::from_text(note_plus_link_url);
-    let (note_plus_link_sa, _) = build_host_slice_ahead(
-        &note_plus_link_store,
-        &table,
+    let note_plus_link_snap = Session::open_with_forced_cuts(
+        note_plus_link_url,
+        core_profile.clone(),
         &[0, 4, note_plus_link_url.len()],
-        DefLookup::none(),
-    );
+    )
+    .expect("note_plus_link_url")
+    .snapshot();
     let (_, mut entry_note_link) =
-        note_plus_link_sa.load_bra_state(Bounds::new(4, note_plus_link_url.len()));
+        note_plus_link_snap.load_host_bra_state(Bounds::new(4, note_plus_link_url.len()));
     assert_eq!(
-        nested_sa.step_kept_bra_subtree(3, nested_url.len(), &mut entry_note_link),
+        nested_snap.step_kept_bra_subtree(3, nested_url.len(), &mut entry_note_link),
         None,
         "replacing outer `[` with `^[` at depth 1 (even with bra_count == 2) must wake piece 1 when URL transitions suppressed -> Link"
     );
@@ -849,14 +863,13 @@ fn wide_runs_urls_and_subtree_skips_hold() {
         ("nested-cross-stars", &cross_stars, &cross_stars_cuts),
         ("nested-cross-bras", &cross_bras, &cross_bras_cuts),
     ] {
-        let u = parse_with_kernel(base_md, &table);
-        let u_dump = markdown_core::dump::dump(&u.root, base_md);
+        let u = open_base_check(base_md, &core_profile);
         assert_eq!(
-            u_dump,
-            markdown_core::dump::dump(&markdown_core::parse(base_md), base_md),
-            "{shape_name} baseline vs prod"
+            u.dump,
+            markdown_core::dump::dump(&baseline_parse(base_md), base_md),
+            "{shape_name} baseline vs oracle"
         );
-        assert_cuts_match(base_md, base_cuts, &table, &u_dump, &u, shape_name);
+        assert_cuts_match(base_md, base_cuts, &core_profile, &u, shape_name);
 
         for prefix in ["* ", "[ "] {
             let flipped = format!("{prefix}{base_md}");
@@ -867,14 +880,13 @@ fn wide_runs_urls_and_subtree_skips_hold() {
                     flipped_cuts.push(c + prefix.len());
                 }
             }
-            let fu = parse_with_kernel(&flipped, &table);
-            let fu_dump = markdown_core::dump::dump(&fu.root, &flipped);
+            let fu = open_base_check(&flipped, &core_profile);
             assert_eq!(
-                fu_dump,
-                markdown_core::dump::dump(&markdown_core::parse(&flipped), &flipped),
-                "{shape_name} with BOF {prefix:?} vs prod"
+                fu.dump,
+                markdown_core::dump::dump(&baseline_parse(&flipped), &flipped),
+                "{shape_name} with BOF {prefix:?} vs oracle"
             );
-            assert_cuts_match(&flipped, &flipped_cuts, &table, &fu_dump, &fu, shape_name);
+            assert_cuts_match(&flipped, &flipped_cuts, &core_profile, &fu, shape_name);
         }
     }
 }
@@ -883,7 +895,7 @@ fn wide_runs_urls_and_subtree_skips_hold() {
 fn all_fixtures_and_upstream_match_under_short_piece_cuts() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let fixtures_dir = manifest_dir.join("../../specs/fixtures");
-    let table = core_phase_table();
+    let core_profile = DialectProfile::core();
 
     let mut names: Vec<String> = fs::read_dir(&fixtures_dir)
         .expect("expected fixtures directory")
@@ -899,24 +911,16 @@ fn all_fixtures_and_upstream_match_under_short_piece_cuts() {
         let text = fs::read_to_string(fixtures_dir.join(name)).expect("expected fixture file");
         for case in load_fixtures(&text) {
             fixture_count += 1;
-            let unsplit = parse_with_kernel(&case.markdown, &table);
-            let unsplit_dump = markdown_core::dump::dump(&unsplit.root, &case.markdown);
+            let unsplit = open_base_check(&case.markdown, &core_profile);
             assert_eq!(
-                unsplit_dump, case.expected,
+                unsplit.dump, case.expected,
                 "{name} example {} (line {}) unsplit mismatch",
                 case.number, case.line
             );
             let seed = ((file_idx as u64) << 32) ^ (case.number as u64).wrapping_mul(0x9E37_79B9);
             let cuts = seeded_short_cuts(&case.markdown, seed);
             let label = format!("{name}#{}", case.number);
-            assert_cuts_match(
-                &case.markdown,
-                &cuts,
-                &table,
-                &unsplit_dump,
-                &unsplit,
-                &label,
-            );
+            assert_cuts_match(&case.markdown, &cuts, &core_profile, &unsplit, &label);
         }
     }
     assert!(
@@ -924,7 +928,7 @@ fn all_fixtures_and_upstream_match_under_short_piece_cuts() {
         "expected >= 4199 fixtures, ran {fixture_count}"
     );
 
-    // Upstream CommonMark & GFM suites under core_phase_table + CommonMark profile mode.
+    // Upstream CommonMark & GFM suites under Core + CommonMark profile mode.
     let mut upstream_count = 0usize;
     for (idx, rel) in [
         "../../specs/upstream/commonmark/spec.txt",
@@ -936,20 +940,12 @@ fn all_fixtures_and_upstream_match_under_short_piece_cuts() {
         let text = fs::read_to_string(manifest_dir.join(rel)).expect("expected upstream spec");
         for case in load_upstream(&text) {
             upstream_count += 1;
-            let unsplit = parse_with_kernel(&case.markdown, &table);
-            let unsplit_dump = markdown_core::dump::dump(&unsplit.root, &case.markdown);
+            let unsplit = open_base_check(&case.markdown, &core_profile);
             let seed =
                 (((idx + 100) as u64) << 32) ^ (case.number as u64).wrapping_mul(0x517C_C1B7);
             let cuts = seeded_short_cuts(&case.markdown, seed);
             let label = format!("{rel}#{}", case.number);
-            assert_cuts_match(
-                &case.markdown,
-                &cuts,
-                &table,
-                &unsplit_dump,
-                &unsplit,
-                &label,
-            );
+            assert_cuts_match(&case.markdown, &cuts, &core_profile, &unsplit, &label);
         }
     }
     assert!(
@@ -957,42 +953,23 @@ fn all_fixtures_and_upstream_match_under_short_piece_cuts() {
         "expected >= 676 upstream cases, ran {upstream_count}"
     );
 
-    let cm_table = commonmark_phase_table();
     let cm_text = fs::read_to_string(manifest_dir.join("../../specs/upstream/commonmark/spec.txt"))
         .expect("expected commonmark spec");
     let cm_profile = DialectProfile::commonmark();
     for case in load_upstream(&cm_text) {
-        let base_cm = Session::open(&case.markdown, cm_profile.clone())
-            .expect("cm session")
-            .snapshot()
-            .materialize_ast();
-        let expected_dump = markdown_core::dump::dump(&base_cm, &case.markdown);
-        let unsplit = parse_with_kernel(&case.markdown, &cm_table);
-        let unsplit_dump = markdown_core::dump::dump(&unsplit.root, &case.markdown);
-        assert_eq!(
-            unsplit_dump, expected_dump,
-            "CommonMark unsplit #{}",
-            case.number
-        );
+        let unsplit = open_base_check(&case.markdown, &cm_profile);
         let cuts = seeded_short_cuts(
             &case.markdown,
             (case.number as u64).wrapping_mul(0x94D0_49BB),
         );
         let label = format!("commonmark-profile#{}", case.number);
-        assert_cuts_match(
-            &case.markdown,
-            &cuts,
-            &cm_table,
-            &unsplit_dump,
-            &unsplit,
-            &label,
-        );
+        assert_cuts_match(&case.markdown, &cuts, &cm_profile, &unsplit, &label);
     }
 }
 
 #[test]
 fn unpaired_openers_and_dense_inline_shapes_hold() {
-    let table = core_phase_table();
+    let core_profile = DialectProfile::core();
     let cases = [
         "[{*em*}",
         "![{*em*}",
@@ -1081,10 +1058,9 @@ fn unpaired_openers_and_dense_inline_shapes_hold() {
     ];
 
     for (idx, md) in cases.iter().enumerate() {
-        let unsplit = parse_with_kernel(md, &table);
-        let unsplit_dump = markdown_core::dump::dump(&unsplit.root, md);
-        let ref_dump = markdown_core::dump::dump(&markdown_core::parse(md), md);
-        assert_eq!(unsplit_dump, ref_dump, "unpaired/attr case #{idx}: {md:?}");
+        let unsplit = open_base_check(md, &core_profile);
+        let ref_dump = markdown_core::dump::dump(&baseline_parse(md), md);
+        assert_eq!(unsplit.dump, ref_dump, "unpaired/attr case #{idx}: {md:?}");
 
         let borders: Vec<usize> = md
             .char_indices()
@@ -1093,13 +1069,14 @@ fn unpaired_openers_and_dense_inline_shapes_hold() {
             .collect();
         for &cut in &borders {
             let cuts = [0usize, cut, md.len()];
-            assert_cuts_match(md, &cuts, &table, &unsplit_dump, &unsplit, md);
+            assert_cuts_match(md, &cuts, &core_profile, &unsplit, md);
         }
     }
 
     for md in ["- * a\n\n  * b\n", "- * a\n\n  * b\n- c\n"] {
-        let unsplit = parse_with_kernel(md, &table);
-        let unsplit_dump = markdown_core::dump::dump(&unsplit.root, md);
+        let unsplit = open_base_check(md, &core_profile);
+        let ref_dump = markdown_core::dump::dump(&baseline_parse(md), md);
+        assert_eq!(unsplit.dump, ref_dump, "list seam case: {md:?}");
         let borders: Vec<usize> = md
             .char_indices()
             .map(|(i, _)| i)
@@ -1107,7 +1084,7 @@ fn unpaired_openers_and_dense_inline_shapes_hold() {
             .collect();
         for &cut in &borders {
             let cuts = [0usize, cut, md.len()];
-            assert_cuts_match(md, &cuts, &table, &unsplit_dump, &unsplit, md);
+            assert_cuts_match(md, &cuts, &core_profile, &unsplit, md);
         }
     }
 
@@ -1166,10 +1143,9 @@ fn unpaired_openers_and_dense_inline_shapes_hold() {
     ];
 
     for (shape_name, doc) in &dense_shapes {
-        let out = parse_with_kernel(doc, &table);
-        let out_dump = markdown_core::dump::dump(&out.root, doc);
-        let ref_dump = markdown_core::dump::dump(&markdown_core::parse(doc), doc);
-        assert_eq!(out_dump, ref_dump, "dense shape {shape_name}");
+        let out = open_base_check(doc, &core_profile);
+        let ref_dump = markdown_core::dump::dump(&baseline_parse(doc), doc);
+        assert_eq!(out.dump, ref_dump, "dense shape {shape_name}");
     }
 }
 
@@ -1183,13 +1159,6 @@ fn session_delims(snapshot: &Snapshot) -> Vec<(Bounds, MarkRole, MarkState)> {
         }
     }
     out
-}
-
-fn kernel_delims(out: &WalkOutput) -> Vec<(Bounds, MarkRole, MarkState)> {
-    out.tokens
-        .iter()
-        .map(|tok| (tok.bounds, tok.role, tok.state))
-        .collect()
 }
 
 fn step_cuts_of(markdown: &str, step: usize) -> Vec<usize> {
@@ -1212,7 +1181,6 @@ fn step_cuts_of(markdown: &str, step: usize) -> Vec<usize> {
 
 #[test]
 fn wide_intra_line_block_and_inline_seams_match() {
-    let table = core_phase_table();
     let core_profile = DialectProfile::core();
 
     // 1. `wide-table-body-pipe`: 240-column GFM table (~6 KB lines) split mid-row across 512 B & 127 B seams.
@@ -1264,20 +1232,11 @@ fn wide_intra_line_block_and_inline_seams_match() {
     ];
 
     for (shape_name, doc) in cases {
-        let session = Session::open(doc, core_profile.clone()).expect("core session");
-        let snap = session.snapshot();
-        let session_dump = markdown_core::dump::dump(&snap.materialize_ast(), doc);
-
-        let unsplit = parse_with_kernel(doc, &table);
-        let unsplit_dump = markdown_core::dump::dump(&unsplit.root, doc);
+        let unsplit = open_base_check(doc, &core_profile);
+        let ref_dump = markdown_core::dump::dump(&baseline_parse(doc), doc);
         assert_eq!(
-            unsplit_dump, session_dump,
-            "{shape_name}: unsplit AST vs Session::open"
-        );
-        assert_eq!(
-            kernel_delims(&unsplit),
-            session_delims(&snap),
-            "{shape_name}: unsplit delimiter tokens vs Session::open"
+            unsplit.dump, ref_dump,
+            "{shape_name}: unsplit AST vs baseline_parse"
         );
 
         for step in [512usize, 127usize] {
@@ -1286,14 +1245,13 @@ fn wide_intra_line_block_and_inline_seams_match() {
                 cuts.len() >= 10,
                 "{shape_name}: expected >= 10 pieces at step {step}"
             );
-            assert_cuts_match(doc, &cuts, &table, &unsplit_dump, &unsplit, shape_name);
+            assert_cuts_match(doc, &cuts, &core_profile, &unsplit, shape_name);
         }
     }
 }
 
 #[test]
 fn cross_piece_settled_prose_hosts_visit_local_pieces_alone() {
-    let table = core_phase_table();
     let core_profile = DialectProfile::core();
 
     // Adversarial O(P * S) shapes with piece cuts at every char boundary:
@@ -1309,30 +1267,20 @@ fn cross_piece_settled_prose_hosts_visit_local_pieces_alone() {
         ("cross-piece-mid-host-2k", doc_mid.as_str()),
         ("distant-settlement-blank-4k", doc_wide_blank.as_str()),
     ] {
-        let session = Session::open(doc, core_profile.clone()).expect("core session");
-        let snap = session.snapshot();
-        let session_dump = markdown_core::dump::dump(&snap.materialize_ast(), doc);
-
-        let unsplit = parse_with_kernel(doc, &table);
-        let unsplit_dump = markdown_core::dump::dump(&unsplit.root, doc);
+        let unsplit = open_base_check(doc, &core_profile);
+        let ref_dump = markdown_core::dump::dump(&baseline_parse(doc), doc);
         assert_eq!(
-            unsplit_dump, session_dump,
-            "{case_name}: unsplit AST vs Session::open"
-        );
-        assert_eq!(
-            kernel_delims(&unsplit),
-            session_delims(&snap),
-            "{case_name}: unsplit delimiter tokens vs Session::open"
+            unsplit.dump, ref_dump,
+            "{case_name}: unsplit AST vs baseline_parse"
         );
 
         let cuts = char_cuts_of(doc);
-        assert_cuts_match(doc, &cuts, &table, &unsplit_dump, &unsplit, case_name);
+        assert_cuts_match(doc, &cuts, &core_profile, &unsplit, case_name);
     }
 }
 
 #[test]
 fn quoted_multiline_inline_hosts_scale_with_prefix_holes() {
-    let table = core_phase_table();
     let core_profile = DialectProfile::core();
 
     // Adversarial container-prefix hole shapes (`O(H)` lines in a single `Paragraph` host):
@@ -1345,30 +1293,20 @@ fn quoted_multiline_inline_hosts_scale_with_prefix_holes() {
         ("quoted-multiline-4k", doc_quoted.as_str(), 127usize),
         ("nested-hole-straddle-1k", doc_nested.as_str(), 97usize),
     ] {
-        let session = Session::open(doc, core_profile.clone()).expect("core session");
-        let snap = session.snapshot();
-        let session_dump = markdown_core::dump::dump(&snap.materialize_ast(), doc);
-
-        let unsplit = parse_with_kernel(doc, &table);
-        let unsplit_dump = markdown_core::dump::dump(&unsplit.root, doc);
+        let unsplit = open_base_check(doc, &core_profile);
+        let ref_dump = markdown_core::dump::dump(&baseline_parse(doc), doc);
         assert_eq!(
-            unsplit_dump, session_dump,
-            "{case_name}: unsplit AST vs Session::open"
-        );
-        assert_eq!(
-            kernel_delims(&unsplit),
-            session_delims(&snap),
-            "{case_name}: unsplit delimiter tokens vs Session::open"
+            unsplit.dump, ref_dump,
+            "{case_name}: unsplit AST vs baseline_parse"
         );
 
         let cuts = step_cuts_of(doc, step);
-        assert_cuts_match(doc, &cuts, &table, &unsplit_dump, &unsplit, case_name);
+        assert_cuts_match(doc, &cuts, &core_profile, &unsplit, case_name);
     }
 }
 
 #[test]
 fn consecutive_reference_defs_with_titles_and_attrs_scale() {
-    let table = core_phase_table();
     let core_profile = DialectProfile::core();
 
     // Adversarial consecutive `Phase::ContentDef` runs followed by trailing prose:
@@ -1391,30 +1329,20 @@ fn consecutive_reference_defs_with_titles_and_attrs_scale() {
             197usize,
         ),
     ] {
-        let session = Session::open(doc, core_profile.clone()).expect("core session");
-        let snap = session.snapshot();
-        let session_dump = markdown_core::dump::dump(&snap.materialize_ast(), doc);
-
-        let unsplit = parse_with_kernel(doc, &table);
-        let unsplit_dump = markdown_core::dump::dump(&unsplit.root, doc);
+        let unsplit = open_base_check(doc, &core_profile);
+        let ref_dump = markdown_core::dump::dump(&baseline_parse(doc), doc);
         assert_eq!(
-            unsplit_dump, session_dump,
-            "{case_name}: unsplit AST vs Session::open"
-        );
-        assert_eq!(
-            kernel_delims(&unsplit),
-            session_delims(&snap),
-            "{case_name}: unsplit delimiter tokens vs Session::open"
+            unsplit.dump, ref_dump,
+            "{case_name}: unsplit AST vs baseline_parse"
         );
 
         let cuts = step_cuts_of(doc, step);
-        assert_cuts_match(doc, &cuts, &table, &unsplit_dump, &unsplit, case_name);
+        assert_cuts_match(doc, &cuts, &core_profile, &unsplit, case_name);
     }
 }
 
 #[test]
 fn citation_transparent_delim_brackets_hold_across_seams() {
-    let table = core_phase_table();
     let core_profile = DialectProfile::core();
     let cases = [
         "[see [*]* @doe]",
@@ -1433,20 +1361,11 @@ fn citation_transparent_delim_brackets_hold_across_seams() {
     ];
 
     for md in cases {
-        let session = Session::open(md, core_profile.clone()).expect("core session");
-        let snap = session.snapshot();
-        let session_dump = markdown_core::dump::dump(&snap.materialize_ast(), md);
-
-        let unsplit = parse_with_kernel(md, &table);
-        let unsplit_dump = markdown_core::dump::dump(&unsplit.root, md);
+        let unsplit = open_base_check(md, &core_profile);
+        let ref_dump = markdown_core::dump::dump(&baseline_parse(md), md);
         assert_eq!(
-            unsplit_dump, session_dump,
-            "citation transparent bracket AST vs Session::open: {md:?}"
-        );
-        assert_eq!(
-            kernel_delims(&unsplit),
-            session_delims(&snap),
-            "citation transparent bracket delims vs Session::open: {md:?}"
+            unsplit.dump, ref_dump,
+            "citation transparent bracket AST vs baseline_parse: {md:?}"
         );
 
         let borders: Vec<usize> = md
@@ -1455,16 +1374,9 @@ fn citation_transparent_delim_brackets_hold_across_seams() {
             .filter(|&i| i > 0 && i < md.len())
             .collect();
         for (i, &c1) in borders.iter().enumerate() {
-            assert_cuts_match(md, &[0, c1, md.len()], &table, &unsplit_dump, &unsplit, md);
+            assert_cuts_match(md, &[0, c1, md.len()], &core_profile, &unsplit, md);
             for &c2 in &borders[i + 1..] {
-                assert_cuts_match(
-                    md,
-                    &[0, c1, c2, md.len()],
-                    &table,
-                    &unsplit_dump,
-                    &unsplit,
-                    md,
-                );
+                assert_cuts_match(md, &[0, c1, c2, md.len()], &core_profile, &unsplit, md);
             }
         }
     }
@@ -1472,40 +1384,764 @@ fn citation_transparent_delim_brackets_hold_across_seams() {
 
 #[test]
 fn citations_with_nested_links_scale() {
-    let table = core_phase_table();
     let core_profile = DialectProfile::core();
 
     let doc_16k = "[@a [x](u)] ".repeat(16_000);
-    let session = Session::open(&doc_16k, core_profile.clone()).expect("core session");
-    let snap = session.snapshot();
-    let session_dump = markdown_core::dump::dump(&snap.materialize_ast(), &doc_16k);
-
-    let unsplit = parse_with_kernel(&doc_16k, &table);
-    let unsplit_dump = markdown_core::dump::dump(&unsplit.root, &doc_16k);
+    let unsplit_16k = open_base_check(&doc_16k, &core_profile);
+    let ref_16k = markdown_core::dump::dump(&baseline_parse(&doc_16k), &doc_16k);
     assert_eq!(
-        unsplit_dump, session_dump,
-        "citations-with-links-16k: unsplit AST vs Session::open"
-    );
-    assert_eq!(
-        kernel_delims(&unsplit),
-        session_delims(&snap),
-        "citations-with-links-16k: unsplit delimiter tokens vs Session::open"
+        unsplit_16k.dump, ref_16k,
+        "citations-with-links-16k: unsplit AST vs baseline_parse"
     );
 
     let doc_2k = "[@a [x](u)] ".repeat(2_000);
-    let session_2k = Session::open(&doc_2k, core_profile).expect("core session");
-    let snap_2k = session_2k.snapshot();
-    let session_2k_dump = markdown_core::dump::dump(&snap_2k.materialize_ast(), &doc_2k);
-    let unsplit_2k = parse_with_kernel(&doc_2k, &table);
-    let unsplit_2k_dump = markdown_core::dump::dump(&unsplit_2k.root, &doc_2k);
-    assert_eq!(unsplit_2k_dump, session_2k_dump);
+    let unsplit_2k = open_base_check(&doc_2k, &core_profile);
+    let ref_2k = markdown_core::dump::dump(&baseline_parse(&doc_2k), &doc_2k);
+    assert_eq!(unsplit_2k.dump, ref_2k);
     let cuts = step_cuts_of(&doc_2k, 197);
     assert_cuts_match(
         &doc_2k,
         &cuts,
-        &table,
-        &unsplit_2k_dump,
+        &core_profile,
         &unsplit_2k,
         "citations-with-links-2k",
     );
+}
+
+fn catalan_peer_folds(
+    items: &[markdown_core::session::scope::Peers],
+) -> Vec<markdown_core::session::scope::Peers> {
+    use markdown_core::sum::View;
+    if items.len() == 1 {
+        return vec![items[0]];
+    }
+    let mut out = Vec::new();
+    for cut in 1..items.len() {
+        let left_part = catalan_peer_folds(&items[..cut]);
+        let right_part = catalan_peer_folds(&items[cut..]);
+        for l_val in &left_part {
+            for r_val in &right_part {
+                out.push(<markdown_core::session::scope::Peers as View<
+                    markdown_core::session::scope::TileStats,
+                >>::then(l_val, r_val));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn peers_and_blocks_catalan_and_split_blank_laws_hold() {
+    use markdown_core::session::scope::{
+        Balance, Blocks, BodyRun, DefRun, LeftBorder, Peers, RightBorder, ScopeStats,
+        TileSpanStats, TileStats,
+    };
+    use markdown_core::session::Edit;
+    use markdown_core::sum::View;
+
+    // 1. Balance and TileSpanStats monoid laws.
+    let balances = [
+        Balance::default(),
+        Balance {
+            closes: 0,
+            opens: 1,
+        },
+        Balance {
+            closes: 1,
+            opens: 0,
+        },
+        Balance {
+            closes: 1,
+            opens: 1,
+        },
+        Balance {
+            closes: 0,
+            opens: 2,
+        },
+        Balance {
+            closes: 2,
+            opens: 0,
+        },
+        Balance {
+            closes: 2,
+            opens: 1,
+        },
+        Balance {
+            closes: 1,
+            opens: 2,
+        },
+    ];
+    for a in &balances {
+        assert_eq!(Balance::default().combine(*a), *a);
+        assert_eq!(a.combine(Balance::default()), *a);
+        for b in &balances {
+            for c in &balances {
+                assert_eq!(a.combine(*b).combine(*c), a.combine(b.combine(*c)));
+            }
+        }
+    }
+
+    let tile_spans = [
+        TileSpanStats::default(),
+        TileSpanStats::of_piece(0, true),
+        TileSpanStats::of_piece(0, false),
+        TileSpanStats::of_piece(1, false),
+        TileSpanStats::of_piece(1, true),
+        TileSpanStats::of_piece(-1, true),
+        TileSpanStats::of_piece(-1, false),
+        TileSpanStats::of_piece(2, false),
+        TileSpanStats::of_piece(-2, true),
+    ];
+    for a in &tile_spans {
+        assert_eq!(TileSpanStats::default().combine(*a), *a);
+        assert_eq!(a.combine(TileSpanStats::default()), *a);
+        for b in &tile_spans {
+            for c in &tile_spans {
+                assert_eq!(a.combine(*b).combine(*c), a.combine(b.combine(*c)));
+            }
+        }
+    }
+
+    let bodies = [
+        BodyRun::default(),
+        BodyRun::blank(),
+        BodyRun::block(
+            LeftBorder::Plain,
+            RightBorder::Plain {
+                accepts_anchor: true,
+            },
+        ),
+        BodyRun::block(
+            LeftBorder::List { marker: b'-' },
+            RightBorder::List { marker: b'-' },
+        ),
+        BodyRun::block(LeftBorder::DefTerm, RightBorder::Defs),
+        BodyRun::block(LeftBorder::DefBody, RightBorder::Defs),
+        BodyRun::block(
+            LeftBorder::Plain,
+            RightBorder::Plain {
+                accepts_anchor: true,
+            },
+        )
+        .then(BodyRun::blank()),
+    ];
+    for a in &bodies {
+        assert_eq!(BodyRun::default().then(*a), *a);
+        assert_eq!(a.then(BodyRun::default()), *a);
+        for b in &bodies {
+            for c in &bodies {
+                assert_eq!(a.then(*b).then(*c), a.then(b.then(*c)));
+            }
+        }
+    }
+
+    // 2. Representative single-piece Peers across list items, lazy lines, split vs absorbed
+    //    blanks, nested containers, explicit `:::` fence barriers, quote barriers, and `#id#`.
+    let p_list_open = Peers {
+        live: true,
+        has_pieces: true,
+        bytes: 4,
+        balance: Balance {
+            closes: 0,
+            opens: 1,
+        },
+        last_tail_quotes: None,
+        first_anchor_end: None,
+        scope: ScopeStats {
+            blocks: 1,
+            first: LeftBorder::List { marker: b'-' },
+            last: RightBorder::List { marker: b'-' },
+            first_end: Some(4),
+            end: Some(4),
+            content_end: Some(4),
+            open_least_end: Some(4),
+            clear_to_least: true,
+            clear_to_inner: true,
+            tail_body: BodyRun::block(
+                LeftBorder::Plain,
+                RightBorder::Plain {
+                    accepts_anchor: true,
+                },
+            ),
+            outer_body: BodyRun::block(
+                LeftBorder::List { marker: b'-' },
+                RightBorder::List { marker: b'-' },
+            ),
+            defs: DefRun {
+                terms: 0,
+                bodies: 0,
+                others: 1,
+            },
+            ..ScopeStats::default()
+        },
+    };
+
+    let p_cont_line = Peers {
+        live: true,
+        has_pieces: true,
+        bytes: 4,
+        balance: Balance {
+            closes: 0,
+            opens: 0,
+        },
+        last_tail_quotes: None,
+        first_anchor_end: None,
+        scope: ScopeStats {
+            blocks: 1,
+            first: LeftBorder::LeafLines,
+            last: RightBorder::Plain {
+                accepts_anchor: true,
+            },
+            first_end: Some(4),
+            end: Some(4),
+            content_end: Some(4),
+            clear_to_least: true,
+            clear_to_inner: true,
+            outer_body: BodyRun::block(
+                LeftBorder::LeafLines,
+                RightBorder::Plain {
+                    accepts_anchor: true,
+                },
+            ),
+            defs: DefRun {
+                terms: 0,
+                bodies: 0,
+                others: 1,
+            },
+            ..ScopeStats::default()
+        },
+    };
+
+    let p_cont_with_blank = Peers {
+        live: true,
+        has_pieces: true,
+        bytes: 5,
+        balance: Balance {
+            closes: 0,
+            opens: 0,
+        },
+        last_tail_quotes: Some(0),
+        first_anchor_end: None,
+        scope: ScopeStats {
+            blocks: 1,
+            first: LeftBorder::LeafLines,
+            last: RightBorder::Plain {
+                accepts_anchor: true,
+            },
+            first_end: Some(4),
+            end: Some(4),
+            content_end: Some(4),
+            blank_no_eol: Some(4),
+            tail_blank: true,
+            clear_to_least: true,
+            clear_to_inner: true,
+            outer_body: BodyRun::block(
+                LeftBorder::LeafLines,
+                RightBorder::Plain {
+                    accepts_anchor: true,
+                },
+            )
+            .then(BodyRun::blank()),
+            defs: DefRun {
+                terms: 0,
+                bodies: 0,
+                others: 1,
+            },
+            ..ScopeStats::default()
+        },
+    };
+
+    let p_lone_blank = Peers {
+        live: true,
+        has_pieces: true,
+        bytes: 1,
+        balance: Balance {
+            closes: 0,
+            opens: 0,
+        },
+        last_tail_quotes: Some(0),
+        first_anchor_end: None,
+        scope: ScopeStats {
+            blank_no_eol: Some(0),
+            tail_blank: true,
+            lead_blank: true,
+            clear_to_least: true,
+            clear_to_inner: true,
+            all_blank: true,
+            outer_body: BodyRun::blank(),
+            ..ScopeStats::default()
+        },
+    };
+
+    let p_next_item = Peers {
+        live: true,
+        has_pieces: true,
+        bytes: 4,
+        balance: Balance {
+            closes: 1,
+            opens: 1,
+        },
+        last_tail_quotes: None,
+        first_anchor_end: None,
+        scope: ScopeStats {
+            blocks: 1,
+            first: LeftBorder::List { marker: b'-' },
+            last: RightBorder::List { marker: b'-' },
+            first_end: Some(4),
+            end: Some(4),
+            content_end: Some(4),
+            open_least_end: Some(4),
+            clear_to_least: true,
+            clear_to_inner: true,
+            tail_body: BodyRun::block(
+                LeftBorder::Plain,
+                RightBorder::Plain {
+                    accepts_anchor: true,
+                },
+            ),
+            outer_body: BodyRun::block(
+                LeftBorder::List { marker: b'-' },
+                RightBorder::List { marker: b'-' },
+            ),
+            defs: DefRun {
+                terms: 0,
+                bodies: 0,
+                others: 1,
+            },
+            ..ScopeStats::default()
+        },
+    };
+
+    let p_anchor_after_item = Peers {
+        live: true,
+        has_pieces: true,
+        bytes: 5,
+        balance: Balance {
+            closes: 1,
+            opens: 0,
+        },
+        last_tail_quotes: None,
+        first_anchor_end: Some(4),
+        scope: ScopeStats {
+            blocks: 1,
+            first: LeftBorder::Anchor {
+                quotes: 0,
+                blank: None,
+            },
+            last: RightBorder::Plain {
+                accepts_anchor: false,
+            },
+            first_end: Some(4),
+            end: Some(4),
+            content_end: Some(4),
+            clear_to_least: true,
+            clear_to_inner: true,
+            outer_body: BodyRun::block(
+                LeftBorder::Anchor {
+                    quotes: 0,
+                    blank: None,
+                },
+                RightBorder::Plain {
+                    accepts_anchor: false,
+                },
+            ),
+            defs: DefRun {
+                terms: 0,
+                bodies: 0,
+                others: 1,
+            },
+            ..ScopeStats::default()
+        },
+    };
+
+    let p_nested_open = Peers {
+        live: true,
+        has_pieces: true,
+        bytes: 6,
+        balance: Balance {
+            closes: 0,
+            opens: 2,
+        },
+        last_tail_quotes: None,
+        first_anchor_end: None,
+        scope: ScopeStats {
+            blocks: 1,
+            first: LeftBorder::List { marker: b'-' },
+            last: RightBorder::List { marker: b'-' },
+            first_end: Some(6),
+            end: Some(6),
+            content_end: Some(6),
+            open_least_end: Some(6),
+            clear_to_least: true,
+            clear_to_inner: true,
+            tail_body: BodyRun::block(
+                LeftBorder::List { marker: b'*' },
+                RightBorder::List { marker: b'*' },
+            ),
+            outer_body: BodyRun::block(
+                LeftBorder::List { marker: b'-' },
+                RightBorder::List { marker: b'-' },
+            ),
+            defs: DefRun {
+                terms: 0,
+                bodies: 0,
+                others: 1,
+            },
+            ..ScopeStats::default()
+        },
+    };
+
+    let p_dedent_one = Peers {
+        live: true,
+        has_pieces: true,
+        bytes: 7,
+        balance: Balance {
+            closes: 1,
+            opens: 0,
+        },
+        last_tail_quotes: None,
+        first_anchor_end: None,
+        scope: ScopeStats {
+            blocks: 1,
+            first: LeftBorder::Plain,
+            last: RightBorder::Plain {
+                accepts_anchor: true,
+            },
+            first_end: Some(6),
+            end: Some(6),
+            content_end: Some(6),
+            clear_to_least: true,
+            clear_to_inner: true,
+            outer_body: BodyRun::block(
+                LeftBorder::Plain,
+                RightBorder::Plain {
+                    accepts_anchor: true,
+                },
+            ),
+            defs: DefRun {
+                terms: 0,
+                bodies: 0,
+                others: 1,
+            },
+            ..ScopeStats::default()
+        },
+    };
+
+    let p_fence_close = Peers {
+        live: true,
+        has_pieces: true,
+        bytes: 4,
+        balance: Balance {
+            closes: 1,
+            opens: 0,
+        },
+        last_tail_quotes: None,
+        first_anchor_end: None,
+        scope: ScopeStats {
+            first_end: Some(4),
+            lead_close_end: Some(4),
+            end: Some(4),
+            content_end: Some(4),
+            end_leads: true,
+            clear_to_least: false,
+            clear_to_inner: true,
+            sealed: true,
+            ..ScopeStats::default()
+        },
+    };
+
+    let p_dedent_two = Peers {
+        live: true,
+        has_pieces: true,
+        bytes: 6,
+        balance: Balance {
+            closes: 2,
+            opens: 0,
+        },
+        last_tail_quotes: None,
+        first_anchor_end: None,
+        scope: ScopeStats {
+            blocks: 1,
+            first: LeftBorder::Plain,
+            last: RightBorder::Plain {
+                accepts_anchor: true,
+            },
+            first_end: Some(5),
+            end: Some(5),
+            content_end: Some(5),
+            clear_to_least: true,
+            clear_to_inner: true,
+            outer_body: BodyRun::block(
+                LeftBorder::Plain,
+                RightBorder::Plain {
+                    accepts_anchor: true,
+                },
+            ),
+            defs: DefRun {
+                terms: 0,
+                bodies: 0,
+                others: 1,
+            },
+            ..ScopeStats::default()
+        },
+    };
+
+    // Split-piece homomorphism: `p_cont_with_blank` == `p_cont_line · p_lone_blank`,
+    // and across an entire list `[p_list_open, p_cont_line, p_lone_blank, p_next_item, p_anchor_after_item]`
+    // all 14 Catalan B-tree groupings agree AND match the fused-blank sequence!
+    let split_pair = <Peers as View<TileStats>>::then(&p_cont_line, &p_lone_blank);
+    assert_eq!(split_pair, p_cont_with_blank);
+
+    let seq_split = [
+        p_list_open,
+        p_cont_line,
+        p_lone_blank,
+        p_next_item,
+        p_anchor_after_item,
+    ];
+    let folds_split = catalan_peer_folds(&seq_split);
+    assert_eq!(folds_split.len(), 14);
+    for alt_res in &folds_split[1..] {
+        assert_eq!(alt_res, &folds_split[0]);
+    }
+    assert!(folds_split[0].scope.loose);
+    // No blank line between `p_next_item` and `p_anchor_after_item`, so `#id#` does not attach.
+    assert!(!folds_split[0].scope.anchored);
+
+    let seq_fused = [
+        p_list_open,
+        p_cont_with_blank,
+        p_next_item,
+        p_anchor_after_item,
+    ];
+    let folds_fused = catalan_peer_folds(&seq_fused);
+    assert_eq!(folds_fused.len(), 5);
+    for alt_res in &folds_fused {
+        assert_eq!(alt_res, &folds_split[0]);
+    }
+
+    // With a blank line after `p_next_item`, `#id#` attaches across all 14 Catalan 5-piece trees.
+    let seq_loose_anchored = [
+        p_list_open,
+        p_cont_with_blank,
+        p_next_item,
+        p_lone_blank,
+        p_anchor_after_item,
+    ];
+    let folds_loose_anchored = catalan_peer_folds(&seq_loose_anchored);
+    assert_eq!(folds_loose_anchored.len(), 14);
+    for alt_res in &folds_loose_anchored {
+        assert_eq!(alt_res, &folds_loose_anchored[0]);
+        assert!(alt_res.scope.loose);
+        assert!(alt_res.scope.anchored);
+    }
+
+    // Tight list with trailing `#id#` anchor across a blank line stays `!loose` (`tight == true`)
+    // across all 5 Catalan 4-piece B-tree groupings!
+    let seq_tight_anchored = [p_list_open, p_cont_line, p_lone_blank, p_anchor_after_item];
+    let folds_tight_anchored = catalan_peer_folds(&seq_tight_anchored);
+    assert_eq!(folds_tight_anchored.len(), 5);
+    for alt_res in &folds_tight_anchored {
+        assert_eq!(alt_res, &folds_tight_anchored[0]);
+        assert!(!alt_res.scope.loose);
+        assert!(alt_res.scope.anchored);
+    }
+
+    // Nested list blank propagation vs explicit fence barrier across all 14 Catalan 5-piece trees.
+    let seq_nested_loose = [
+        p_nested_open,
+        p_cont_line,
+        p_lone_blank,
+        p_dedent_one,
+        p_dedent_one,
+    ];
+    let folds_nested_loose = catalan_peer_folds(&seq_nested_loose);
+    assert_eq!(folds_nested_loose.len(), 14);
+    for alt_res in &folds_nested_loose {
+        assert_eq!(alt_res, &folds_nested_loose[0]);
+        assert!(alt_res.scope.loose);
+    }
+
+    let seq_fenced_tight = [
+        p_nested_open,
+        p_lone_blank,
+        p_fence_close,
+        p_dedent_one,
+        p_dedent_one,
+    ];
+    let folds_fenced_tight = catalan_peer_folds(&seq_fenced_tight);
+    assert_eq!(folds_fenced_tight.len(), 14);
+    for alt_res in &folds_fenced_tight {
+        assert_eq!(alt_res, &folds_fenced_tight[0]);
+        assert!(!alt_res.scope.loose);
+    }
+
+    let seq_double_drop = [
+        p_nested_open,
+        p_cont_line,
+        p_lone_blank,
+        p_dedent_two,
+        p_next_item,
+    ];
+    let folds_double_drop = catalan_peer_folds(&seq_double_drop);
+    assert_eq!(folds_double_drop.len(), 14);
+    for alt_res in &folds_double_drop {
+        assert_eq!(alt_res, &folds_double_drop[0]);
+        assert!(alt_res.scope.loose);
+    }
+
+    // Blocks monoid associativity across all sample triples.
+    let block_samples = [
+        Blocks::default(),
+        Blocks {
+            live: true,
+            has_pieces: true,
+            balance: Balance {
+                closes: 0,
+                opens: 1,
+            },
+            last_tail_quotes: None,
+            nodes: 1,
+            first: LeftBorder::List { marker: b'-' },
+            last: RightBorder::List { marker: b'-' },
+        },
+        Blocks {
+            live: true,
+            has_pieces: true,
+            balance: Balance {
+                closes: 0,
+                opens: 0,
+            },
+            last_tail_quotes: Some(0),
+            nodes: 0,
+            first: LeftBorder::Vacant,
+            last: RightBorder::Vacant,
+        },
+        Blocks {
+            live: true,
+            has_pieces: true,
+            balance: Balance {
+                closes: 1,
+                opens: 1,
+            },
+            last_tail_quotes: None,
+            nodes: 1,
+            first: LeftBorder::List { marker: b'-' },
+            last: RightBorder::List { marker: b'-' },
+        },
+        Blocks {
+            live: true,
+            has_pieces: true,
+            balance: Balance {
+                closes: 1,
+                opens: 0,
+            },
+            last_tail_quotes: None,
+            nodes: 1,
+            first: LeftBorder::Anchor {
+                quotes: 0,
+                blank: None,
+            },
+            last: RightBorder::Plain {
+                accepts_anchor: false,
+            },
+        },
+    ];
+    for a in &block_samples {
+        assert_eq!(<Blocks as View<TileStats>>::then(&Blocks::default(), a), *a);
+        assert_eq!(<Blocks as View<TileStats>>::then(a, &Blocks::default()), *a);
+        for b in &block_samples {
+            let ab = <Blocks as View<TileStats>>::then(a, b);
+            for c in &block_samples {
+                let ab_c = <Blocks as View<TileStats>>::then(&ab, c);
+                let bc = <Blocks as View<TileStats>>::then(b, c);
+                let a_bc = <Blocks as View<TileStats>>::then(a, &bc);
+                assert_eq!(ab_c, a_bc);
+            }
+        }
+    }
+
+    // End-to-end Session incremental edit producing split blank pieces inside/around lists & anchors.
+    let mut session =
+        Session::open("- a\nc[*\n- b\n\n#list#\n", DialectProfile::core()).expect("core session");
+    let (snap1, _) = session
+        .submit_edits(session.revision(), &[Edit::insert(8, "\n")])
+        .expect("insert blank line");
+    let fresh1 = Session::open(&snap1.text(), DialectProfile::core())
+        .expect("fresh session")
+        .snapshot();
+    assert_eq!(snap1.materialize_ast(), fresh1.materialize_ast());
+    for tile in 0..snap1.tile_count() {
+        assert_eq!(snap1.tile_nodes(tile), fresh1.tile_nodes(tile));
+        assert_eq!(snap1.tile_tokens(tile), fresh1.tile_tokens(tile));
+    }
+    let (snap2, _) = session
+        .submit_edits(session.revision(), &[Edit::delete(8, 9)])
+        .expect("delete blank line");
+    let fresh2 = Session::open(&snap2.text(), DialectProfile::core())
+        .expect("fresh session")
+        .snapshot();
+    assert_eq!(snap2.materialize_ast(), fresh2.materialize_ast());
+    for tile in 0..snap2.tile_count() {
+        assert_eq!(snap2.tile_nodes(tile), fresh2.tile_nodes(tile));
+        assert_eq!(snap2.tile_tokens(tile), fresh2.tile_tokens(tile));
+    }
+}
+
+#[test]
+fn short_piece_citation_nested_brackets_settle_across_edits() {
+    use markdown_core::session::driver::FaultSwitch;
+    use markdown_core::session::{parse_oneshot, Edit, Unit};
+
+    let switches = FaultSwitch {
+        row_tile: Some((2, 16)),
+        prose_span: Some(4),
+        window: Some(24),
+        ..FaultSwitch::default()
+    };
+
+    for src in [
+        "@a[x] [@a[x]] [@a[x]][r]\n\n[x]: /x\n[r]: /r\n",
+        "[[[[ [@a [x]] @b [x]\n\n[x]: /x\n",
+        "[@a [x]] @b       [p. 4]\n\n[x]: /x\n",
+    ] {
+        let split = src.len() / 2;
+        let mut session = Session::open_with_switches(
+            &src[..split],
+            DialectProfile::core(),
+            Unit::Utf8,
+            switches,
+        )
+        .expect("open");
+        let rev0 = session.snapshot().revision();
+        let (snap1, _) = session
+            .submit_edits(rev0, &[Edit::insert(split, &src[split..])])
+            .expect("append second half");
+        assert_eq!(snap1.materialize_ast(), parse_oneshot(src));
+
+        let (snap2, _) = session
+            .submit_edits(snap1.revision(), &[Edit::insert(split, "\n\nprobe\n\n")])
+            .expect("insert perturbation");
+        let mut_text = snap2.text();
+        assert_eq!(snap2.materialize_ast(), parse_oneshot(&mut_text));
+
+        let (snap3, _) = session
+            .submit_edits(
+                snap2.revision(),
+                &[Edit::delete(split, split + "\n\nprobe\n\n".len())],
+            )
+            .expect("undo perturbation");
+        assert_eq!(snap3.materialize_ast(), parse_oneshot(src));
+    }
+
+    // Fusable `@author` edit propagating across a pure-whitespace piece into `[p. 4]`.
+    let doc = "@a          [p. 4]\n";
+    let mut session =
+        Session::open_with_switches(doc, DialectProfile::core(), Unit::Utf8, switches)
+            .expect("open");
+    let (after, _) = session
+        .submit_edits(session.revision(), &[Edit::insert(2, "b")])
+        .expect("rename author");
+    let next_text = after.text();
+    assert_eq!(after.materialize_ast(), parse_oneshot(&next_text));
 }

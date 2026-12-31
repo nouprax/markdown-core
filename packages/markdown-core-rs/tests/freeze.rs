@@ -7,8 +7,8 @@
 
 use markdown_core::ast::{Kind, Node};
 use markdown_core::dump::dump;
-use markdown_core::oracle::baseline_parse;
 use markdown_core::session::{DialectProfile, Phase};
+use markdown_core_oracle::baseline_parse;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
@@ -46,17 +46,29 @@ fn all_profile_rules_have_exact_spec_rows() {
         Phase::Delimiter,
         Phase::PostText,
     ];
+    let live_table = markdown_core::element::core_phase_table();
     let mut code_ids = BTreeSet::new();
     for phase in phases {
-        for rule in profile.rules_in(phase) {
-            code_ids.insert(rule.id.0);
+        let prof_rules = profile.rules_in(phase);
+        let live_rules = live_table.rules_in(phase);
+        assert_eq!(
+            prof_rules.len(),
+            live_rules.len(),
+            "DialectProfile::rules_in({phase:?}) must match live PhaseTable length"
+        );
+        for (prof_rule, live_rule) in prof_rules.iter().zip(live_rules.iter()) {
+            assert_eq!(
+                prof_rule.id, live_rule.id,
+                "DialectProfile::rules_in({phase:?}) must mirror live PhaseTable execution order"
+            );
+            code_ids.insert(prof_rule.id.0);
         }
     }
 
     assert_eq!(
         code_ids.len(),
-        44,
-        "expected all 44 canonical rules in DialectProfile::core()"
+        50,
+        "expected all 50 canonical ElementSpec rules in DialectProfile::core()"
     );
     assert_eq!(
         code_ids, spec_ids,

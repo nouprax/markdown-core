@@ -1,15 +1,14 @@
-//! Stage 2 verification gate: 100% full-AST & block-skeleton equivalence
-//! between isolated `L2`/`L3` [`parse_with_kernel`] and the production parser
-//! across all `4,199` shared fixtures, `676` upstream `CommonMark`/GFM examples,
-//! `CommonMark` profile mode, and dedicated scheduler invariants.
+//! Full-AST, delimiter-token, and forced-seam equivalence gate between
+//! production [`Session`] (`L1`–`L4` + `L3` single-source lowering) and the
+//! independent [`markdown_core_oracle::baseline_parse`] reference across all
+//! shared fixtures, upstream `CommonMark`/GFM examples, `CommonMark` profile
+//! mode, and dedicated scheduler invariants.
 
 use markdown_core::ast::Bounds;
-use markdown_core::element::{commonmark_phase_table, compile_phase_table, core_phase_table};
-use markdown_core::kernel::table::{features_to_mask, PhaseTable};
-use markdown_core::kernel::walk::{parse_with_kernel, WalkOutput};
 use markdown_core::session::{
     Base, Class, DialectProfile, Feature, MarkRole, MarkState, ProfileChoice, Session, Snapshot,
 };
+use markdown_core_oracle::baseline_parse;
 use std::{env, fs, path::Path};
 
 const FENCE: &str = "````````````````````````````````";
@@ -121,86 +120,12 @@ fn session_delims(snapshot: &Snapshot) -> Vec<(Bounds, MarkRole, MarkState)> {
     out
 }
 
-fn kernel_delims(out: &WalkOutput) -> Vec<(Bounds, MarkRole, MarkState)> {
-    out.tokens
-        .iter()
-        .map(|tok| (tok.bounds, tok.role, tok.state))
-        .collect()
-}
-
-/// Exact expected delimiter tokens for the 39 multi-line shared fixtures where legacy
-/// `Session` splits a multi-line paragraph/heading/reference into per-line `Scan::Prose`
-/// tiles and either leaves a line-1 `<` as `Unclosed` after a later line refutes it (37 cases),
-/// leaves `[](<...\>\n` as `Unclosed` instead of refuting to `Unresolved` (`coverage.txt#2025`),
-/// or omits the second-line unclosed `(` title opener on `[](i\n(\)` (`coverage.txt#1078`).
-///
-/// Zero region-based loosening is permitted: every single fixture (all 4,343) must match its
-/// exact `(Bounds, MarkRole, MarkState)` sequence via `assert_eq!`.
-fn expected_fixture_delims(
-    file: &str,
-    number: usize,
-    s_toks: &[(Bounds, MarkRole, MarkState)],
-) -> Vec<(Bounds, MarkRole, MarkState)> {
-    let drop_unclosed_at = |starts: &[usize]| -> Vec<(Bounds, MarkRole, MarkState)> {
-        s_toks
-            .iter()
-            .copied()
-            .filter(|&(b, role, st)| {
-                !(role == MarkRole::Open && st == MarkState::Unclosed && starts.contains(&b.start))
-            })
-            .collect()
-    };
-
-    match (file, number) {
-        ("coverage.txt", 251) => drop_unclosed_at(&[25]),
-        ("coverage.txt", 266) => drop_unclosed_at(&[14]),
-        ("coverage.txt", 824 | 841 | 940 | 941 | 957 | 980 | 983 | 1009 | 1014) => {
-            drop_unclosed_at(&[0])
-        }
-        ("coverage.txt", 1053 | 1060 | 1065 | 1071) => drop_unclosed_at(&[0]),
-        ("coverage.txt", 1078) => vec![
-            (Bounds::new(0, 1), MarkRole::Open, MarkState::Unclosed),
-            (Bounds::new(1, 3), MarkRole::Inner, MarkState::Unclosed),
-            (Bounds::new(5, 6), MarkRole::Inner, MarkState::Unclosed),
-            (Bounds::new(6, 7), MarkRole::Open, MarkState::Paired),
-        ],
-        ("coverage.txt", 1104) => drop_unclosed_at(&[0]),
-        ("coverage.txt", 1127) => drop_unclosed_at(&[3]),
-        ("coverage.txt", 1131) => drop_unclosed_at(&[5]),
-        ("coverage.txt", 1143 | 1178 | 1209 | 1229 | 1231 | 1238) => drop_unclosed_at(&[0]),
-        ("coverage.txt", 1286) => drop_unclosed_at(&[0, 4]),
-        ("coverage.txt", 1289) => drop_unclosed_at(&[0, 7]),
-        ("coverage.txt", 1344 | 1362 | 1421 | 1464 | 1465) => drop_unclosed_at(&[0]),
-        ("coverage.txt", 1758) => drop_unclosed_at(&[42]),
-        ("coverage.txt", 2025) => {
-            let mut out_toks = Vec::with_capacity(s_toks.len());
-            for &(b, role, st) in s_toks {
-                if b == Bounds::new(11, 12) && role == MarkRole::Open && st == MarkState::Unclosed {
-                    out_toks.push((Bounds::new(11, 12), MarkRole::Open, MarkState::Unresolved));
-                } else if b == Bounds::new(12, 14)
-                    && role == MarkRole::Inner
-                    && st == MarkState::Unclosed
-                {
-                    out_toks.push((Bounds::new(12, 13), MarkRole::Close, MarkState::Unresolved));
-                } else {
-                    out_toks.push((b, role, st));
-                }
-            }
-            out_toks
-        }
-        ("coverage.txt", 2089) => drop_unclosed_at(&[26]),
-        ("coverage.txt", 2129) => drop_unclosed_at(&[0]),
-        ("coverage.txt", 2135) => drop_unclosed_at(&[0, 6]),
-        ("regression.txt", 16) => drop_unclosed_at(&[24]),
-        ("regression.txt", 151) => drop_unclosed_at(&[0]),
-        _ => s_toks.to_vec(),
+fn mid_char_cut(markdown: &str) -> usize {
+    let mut cut = markdown.len() / 2;
+    while cut < markdown.len() && !markdown.is_char_boundary(cut) {
+        cut += 1;
     }
-}
-
-fn phase_table_of(profile: &DialectProfile) -> PhaseTable {
-    let active: Vec<Feature> = profile.features().iter().collect();
-    let mask = features_to_mask(&active);
-    compile_phase_table(mask, &[], &[]).expect("profile PhaseTable must compile")
+    cut
 }
 
 #[test]
@@ -215,7 +140,6 @@ fn fixtures_match_core_phase_table() {
         .ok()
         .and_then(|value| value.parse::<usize>().ok());
 
-    let table = core_phase_table();
     let core_profile = DialectProfile::core();
     let mut names: Vec<String> = fs::read_dir(&directory)
         .expect("expected fixtures directory")
@@ -246,16 +170,24 @@ fn fixtures_match_core_phase_table() {
                 continue;
             }
             file_total += 1;
-            let out = parse_with_kernel(&case.markdown, &table);
-            let actual = markdown_core::dump::dump(&out.root, &case.markdown);
             let session =
                 Session::open(&case.markdown, core_profile.clone()).expect("core session");
             let snap = session.snapshot();
-            let k_toks = kernel_delims(&out);
+            let actual = markdown_core::dump::dump(&snap.materialize_ast(), &case.markdown);
+            let cut = mid_char_cut(&case.markdown);
+            let forced_sess = Session::open_with_forced_cuts(
+                &case.markdown,
+                core_profile.clone(),
+                &[0, cut, case.markdown.len()],
+            )
+            .expect("forced cuts session");
+            let forced_snap = forced_sess.snapshot();
+            let forced_dump =
+                markdown_core::dump::dump(&forced_snap.materialize_ast(), &case.markdown);
             let s_toks = session_delims(&snap);
-            let expected_toks = expected_fixture_delims(name, case.number, &s_toks);
-            let ast_ok = actual == case.expected;
-            let tok_ok = k_toks == expected_toks;
+            let f_toks = session_delims(&forced_snap);
+            let ast_ok = actual == case.expected && forced_dump == actual;
+            let tok_ok = f_toks == s_toks;
             if tok_ok {
                 tok_passed += 1;
             }
@@ -265,13 +197,13 @@ fn fixtures_match_core_phase_table() {
                 shown += 1;
                 if !ast_ok {
                     println!(
-                        "--- {} example {} (line {}) AST\n{:?}\n--- expected\n{}--- actual\n{}",
-                        name, case.number, case.line, case.markdown, case.expected, actual
+                        "--- {} example {} (line {}) AST\n{:?}\n--- expected\n{}--- actual\n{}--- forced\n{}",
+                        name, case.number, case.line, case.markdown, case.expected, actual, forced_dump
                     );
                 } else {
                     println!(
-                        "--- {} example {} (line {}) TOKENS\n{:?}\n--- expected\n{:?}\n--- kernel\n{:?}",
-                        name, case.number, case.line, case.markdown, expected_toks, k_toks
+                        "--- {} example {} (line {}) TOKENS\n{:?}\n--- session\n{:?}\n--- forced\n{:?}",
+                        name, case.number, case.line, case.markdown, s_toks, f_toks
                     );
                 }
             }
@@ -290,7 +222,7 @@ fn fixtures_match_core_phase_table() {
     );
     assert_eq!(
         passed, total,
-        "every shared fixture must match parse_with_kernel AST and exact delimiter tokens"
+        "every shared fixture must match Session AST and forced-seam delimiter tokens"
     );
 }
 
@@ -302,9 +234,7 @@ fn upstream_suites_and_commonmark_profile_match() {
         .and_then(|value| value.parse().ok())
         .unwrap_or(15);
 
-    let core_table = core_phase_table();
     let core_profile = DialectProfile::core();
-    let cm_table = commonmark_phase_table();
     let cm_profile =
         DialectProfile::from_choice(&ProfileChoice::of(Base::CommonMark)).expect("cm profile");
 
@@ -319,16 +249,25 @@ fn upstream_suites_and_commonmark_profile_match() {
             if suite == "gfm" && case.extension.is_none() {
                 continue;
             }
-            // 1. Core profile AST + exact delimiter token equivalence
+            // 1. Core profile AST vs independent oracle + forced-seam delimiter token equivalence
             total += 1;
-            let base_core = markdown_core::parse(&case.markdown);
-            let exp_core = markdown_core::dump::dump(&base_core, &case.markdown);
+            let oracle_doc = baseline_parse(&case.markdown);
+            let exp_core = markdown_core::dump::dump(&oracle_doc, &case.markdown);
             let core_sess =
                 Session::open(&case.markdown, core_profile.clone()).expect("core session");
             let core_snap = core_sess.snapshot();
-            let out_core = parse_with_kernel(&case.markdown, &core_table);
-            let act_core = markdown_core::dump::dump(&out_core.root, &case.markdown);
-            let core_tok_ok = kernel_delims(&out_core) == session_delims(&core_snap);
+            let act_core = markdown_core::dump::dump(&core_snap.materialize_ast(), &case.markdown);
+            let cut = mid_char_cut(&case.markdown);
+            let forced_core = Session::open_with_forced_cuts(
+                &case.markdown,
+                core_profile.clone(),
+                &[0, cut, case.markdown.len()],
+            )
+            .expect("forced core session")
+            .snapshot();
+            let core_tok_ok = session_delims(&forced_core) == session_delims(&core_snap)
+                && markdown_core::dump::dump(&forced_core.materialize_ast(), &case.markdown)
+                    == act_core;
             if act_core == exp_core && core_tok_ok {
                 passed += 1;
             } else if shown < show {
@@ -339,17 +278,23 @@ fn upstream_suites_and_commonmark_profile_match() {
                 );
             }
 
-            // 2. CommonMark profile AST + exact delimiter token equivalence on all 652 CommonMark examples
+            // 2. CommonMark profile AST + exact delimiter token equivalence across forced cuts on all 652 CommonMark examples
             if suite == "commonmark" {
                 total += 1;
                 let cm_sess =
                     Session::open(&case.markdown, cm_profile.clone()).expect("cm session");
                 let cm_snap = cm_sess.snapshot();
-                let base_cm = cm_snap.materialize_ast();
-                let exp_cm = markdown_core::dump::dump(&base_cm, &case.markdown);
-                let out_cm = parse_with_kernel(&case.markdown, &cm_table);
-                let act_cm = markdown_core::dump::dump(&out_cm.root, &case.markdown);
-                let cm_tok_ok = kernel_delims(&out_cm) == session_delims(&cm_snap);
+                let exp_cm = markdown_core::dump::dump(&cm_snap.materialize_ast(), &case.markdown);
+                let forced_cm = Session::open_with_forced_cuts(
+                    &case.markdown,
+                    cm_profile.clone(),
+                    &[0, cut, case.markdown.len()],
+                )
+                .expect("forced cm session")
+                .snapshot();
+                let act_cm =
+                    markdown_core::dump::dump(&forced_cm.materialize_ast(), &case.markdown);
+                let cm_tok_ok = session_delims(&forced_cm) == session_delims(&cm_snap);
                 if act_cm == exp_cm && cm_tok_ok {
                     passed += 1;
                 } else if shown < show {
@@ -368,13 +313,12 @@ fn upstream_suites_and_commonmark_profile_match() {
     );
     assert_eq!(
         passed, total,
-        "all upstream examples must match baseline AST and exact delimiter tokens"
+        "all upstream examples must match oracle AST and forced-seam delimiter tokens"
     );
 }
 
 #[test]
 fn scheduler_invariants_hold() {
-    let table = core_phase_table();
     let cases = [
         // 1. Lazy prose continuation across unmatched `>` and list prefixes
         "> alpha\nbeta\n",
@@ -529,20 +473,24 @@ fn scheduler_invariants_hold() {
 
     let core_profile = DialectProfile::core();
     for source in cases {
-        let expected_doc = markdown_core::parse(source);
+        let expected_doc = baseline_parse(source);
         let expected = markdown_core::dump::dump(&expected_doc, source);
         let session = Session::open(source, core_profile.clone()).expect("core session");
         let snap = session.snapshot();
         let session_dump = markdown_core::dump::dump(&snap.materialize_ast(), source);
         assert_eq!(
             session_dump, expected,
-            "Session::open vs markdown_core::parse mismatch on: {source:?}"
+            "Session::open vs baseline_parse mismatch on: {source:?}"
         );
-        let out = parse_with_kernel(source, &table);
-        let actual = markdown_core::dump::dump(&out.root, source);
+        let cut = mid_char_cut(source);
+        let forced_snap =
+            Session::open_with_forced_cuts(source, core_profile.clone(), &[0, cut, source.len()])
+                .expect("forced session")
+                .snapshot();
+        let actual = markdown_core::dump::dump(&forced_snap.materialize_ast(), source);
         assert_eq!(actual, expected, "mismatch on invariant source: {source:?}");
         assert_eq!(
-            kernel_delims(&out),
+            session_delims(&forced_snap),
             session_delims(&snap),
             "delimiter token mismatch on invariant source: {source:?}"
         );
@@ -551,19 +499,22 @@ fn scheduler_invariants_hold() {
     // With `Footnotes` and `Comments` disabled (`CommonMark` profile), `![` followed by `^` is
     // rejected as an image opener (`construct/label_start_image.rs:104`), single-line `<!-->`
     // keeps paired comment sequences, and multi-line `<!--\n-->` suppresses lone-tile sequences.
-    let cm_table = commonmark_phase_table();
     let cm_profile = DialectProfile::commonmark();
     for cm_src in ["![^a](u)", "![^", "<!-->", "<!--\n-->"] {
         let cm_sess = Session::open(cm_src, cm_profile.clone()).expect("cm session");
         let cm_snap = cm_sess.snapshot();
-        let cm_out = parse_with_kernel(cm_src, &cm_table);
+        let cut = mid_char_cut(cm_src);
+        let forced_cm =
+            Session::open_with_forced_cuts(cm_src, cm_profile.clone(), &[0, cut, cm_src.len()])
+                .expect("forced cm session")
+                .snapshot();
         assert_eq!(
-            markdown_core::dump::dump(&cm_out.root, cm_src),
+            markdown_core::dump::dump(&forced_cm.materialize_ast(), cm_src),
             markdown_core::dump::dump(&cm_snap.materialize_ast(), cm_src),
             "CommonMark AST mismatch on {cm_src:?}"
         );
         assert_eq!(
-            kernel_delims(&cm_out),
+            session_delims(&forced_cm),
             session_delims(&cm_snap),
             "CommonMark delimiter token mismatch on {cm_src:?}"
         );
@@ -573,8 +524,11 @@ fn scheduler_invariants_hold() {
     // only the nested sublist loose; the outer list item directly contains
     // a single `List` block, so the outer list remains tight.
     for source in ["- * a\n\n  * b\n", "- * a\n\n  * b\n- c\n"] {
-        let out = parse_with_kernel(source, &table);
-        let markdown_core::ast::Kind::Document { ref content, .. } = out.root.kind else {
+        let root = Session::open(source, core_profile.clone())
+            .expect("core session")
+            .snapshot()
+            .materialize_ast();
+        let markdown_core::ast::Kind::Document { ref content, .. } = root.kind else {
             panic!("expected Document root for {source:?}");
         };
         let markdown_core::ast::Kind::List {
@@ -711,26 +665,33 @@ fn profile_suites_and_feature_switches_match_session_ast_and_tokens() {
                 all_inputs.push(example.markdown.clone());
             }
             let profile = chosen_profile(&example.words);
-            let table = phase_table_of(&profile);
-            let session =
-                Session::open(&example.markdown, profile).expect("profile session must open");
+            let session = Session::open(&example.markdown, profile.clone())
+                .expect("profile session must open");
             let snap = session.snapshot();
             let session_dump =
                 markdown_core::dump::dump(&snap.materialize_ast(), &example.markdown);
-            let out = parse_with_kernel(&example.markdown, &table);
-            let actual_dump = markdown_core::dump::dump(&out.root, &example.markdown);
+            let cut = mid_char_cut(&example.markdown);
+            let forced_snap = Session::open_with_forced_cuts(
+                &example.markdown,
+                profile,
+                &[0, cut, example.markdown.len()],
+            )
+            .expect("forced profile session")
+            .snapshot();
+            let actual_dump =
+                markdown_core::dump::dump(&forced_snap.materialize_ast(), &example.markdown);
             assert_eq!(
-                actual_dump, example.expected,
+                session_dump, example.expected,
                 "{file_name}:{} ({}) AST vs profile spec",
                 example.line, example.words
             );
             assert_eq!(
                 actual_dump, session_dump,
-                "{file_name}:{} ({}) AST vs Session::open",
+                "{file_name}:{} ({}) forced-seam AST vs Session::open",
                 example.line, example.words
             );
             assert_eq!(
-                kernel_delims(&out),
+                session_delims(&forced_snap),
                 session_delims(&snap),
                 "{file_name}:{} ({}) delimiter tokens vs Session::open\nmarkdown: {:?}",
                 example.line,
@@ -742,23 +703,30 @@ fn profile_suites_and_feature_switches_match_session_ast_and_tokens() {
     }
     assert!(checked >= 4 * Feature::ALL.len());
 
-    // Cross-product: disable each feature in turn across all distinct profile inputs.
+    // Cross-product: disable each feature in turn across all distinct profile inputs,
+    // verifying both `Session::set_profile` live switching and forced-seam equivalence.
     for feature in Feature::ALL {
         let less_profile = without_feature(feature);
-        let less_table = phase_table_of(&less_profile);
         for markdown in &all_inputs {
             let session =
                 Session::open(markdown, less_profile.clone()).expect("without_feature session");
             let snap = session.snapshot();
             let session_dump = markdown_core::dump::dump(&snap.materialize_ast(), markdown);
-            let out = parse_with_kernel(markdown, &less_table);
-            let actual_dump = markdown_core::dump::dump(&out.root, markdown);
+            let cut = mid_char_cut(markdown);
+            let forced_snap = Session::open_with_forced_cuts(
+                markdown,
+                less_profile.clone(),
+                &[0, cut, markdown.len()],
+            )
+            .expect("forced without_feature session")
+            .snapshot();
+            let actual_dump = markdown_core::dump::dump(&forced_snap.materialize_ast(), markdown);
             assert_eq!(
                 actual_dump, session_dump,
                 "without({feature:?}) AST mismatch on {markdown:?}"
             );
             assert_eq!(
-                kernel_delims(&out),
+                session_delims(&forced_snap),
                 session_delims(&snap),
                 "without({feature:?}) delimiter token mismatch on {markdown:?}"
             );
@@ -790,16 +758,16 @@ fn parse_quoted_words(text: &str) -> Vec<String> {
     out
 }
 
-fn render_mark_states(text_len: usize, out: &WalkOutput) -> Vec<u8> {
+fn render_mark_states(text_len: usize, snapshot: &Snapshot) -> Vec<u8> {
     let mut actual = vec![b'.'; text_len];
-    for tok in &out.tokens {
-        let ch = match tok.state {
+    for (bounds, _, state) in session_delims(snapshot) {
+        let ch = match state {
             MarkState::Paired => b'P',
             MarkState::Unclosed => b'U',
             MarkState::Unmatched => b'M',
             MarkState::Unresolved => b'R',
         };
-        for slot in &mut actual[tok.bounds.start..tok.bounds.end] {
+        for slot in &mut actual[bounds.start..bounds.end] {
             *slot = ch;
         }
     }
@@ -829,11 +797,11 @@ fn mark_states_table_matches_kernel() {
     }
     assert!(scripts.len() >= 29);
 
-    let table = core_phase_table();
+    let core_profile = DialectProfile::core();
     for (script, prefixes) in &scripts {
         for (prefix, expected) in prefixes {
-            let out = parse_with_kernel(prefix, &table);
-            let actual = render_mark_states(prefix.len(), &out);
+            let sess = Session::open(prefix, core_profile.clone()).expect("core session");
+            let actual = render_mark_states(prefix.len(), &sess.snapshot());
             let expected_delims: Vec<u8> = expected
                 .bytes()
                 .map(|b| match b {
@@ -844,7 +812,7 @@ fn mark_states_table_matches_kernel() {
             assert_eq!(
                 actual,
                 expected_delims,
-                "mark-states mismatch in script {script:?} at prefix {prefix:?}:\n  expected: {expected}\n  kernel:   {}",
+                "mark-states mismatch in script {script:?} at prefix {prefix:?}:\n  expected: {expected}\n  session:  {}",
                 String::from_utf8_lossy(&actual)
             );
         }
@@ -861,10 +829,7 @@ fn mark_states_table_matches_kernel() {
 /// 3. Multi-line resource title opener (`[](i\n(\)` marks `[`, `](`, and `(` as `U` and `\` as `P`).
 #[test]
 fn multiline_mark_state_prefix_scripts_hold() {
-    use markdown_core::kernel::walk::parse_pieces_with_kernel;
-    use markdown_core::text::TextStore;
-
-    let table = core_phase_table();
+    let core_profile = DialectProfile::core();
     let scripts: &[(&str, &[(&str, &str)])] = &[
         (
             "<a\n]",
@@ -911,8 +876,10 @@ fn multiline_mark_state_prefix_scripts_hold() {
 
     for &(script_name, prefixes) in scripts {
         for &(prefix, expected) in prefixes {
-            let out = parse_with_kernel(prefix, &table);
-            let actual = render_mark_states(prefix.len(), &out);
+            let base_sess = Session::open(prefix, core_profile.clone()).expect("core session");
+            let base_snap = base_sess.snapshot();
+            let base_delims = session_delims(&base_snap);
+            let actual = render_mark_states(prefix.len(), &base_snap);
             assert_eq!(
                 actual,
                 expected.as_bytes(),
@@ -922,10 +889,12 @@ fn multiline_mark_state_prefix_scripts_hold() {
             for cut in 1..prefix.len() {
                 if prefix.is_char_boundary(cut) {
                     let cuts = [0, cut, prefix.len()];
-                    let store = TextStore::from_pieces(prefix, &cuts);
-                    let pieced = parse_pieces_with_kernel(&store, &cuts, &table, None);
+                    let pieced =
+                        Session::open_with_forced_cuts(prefix, core_profile.clone(), &cuts)
+                            .expect("forced cuts session");
                     assert_eq!(
-                        pieced.tokens, out.tokens,
+                        session_delims(&pieced.snapshot()),
+                        base_delims,
                         "piece-seam mark-state mismatch in {script_name:?} at {prefix:?} cut {cut}"
                     );
                 }

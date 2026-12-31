@@ -1,4 +1,5 @@
 import type { Markup } from "./markup/markup.js";
+import type { TableColumn } from "./markup/table.js";
 import type { Bounds } from "./markup/values.js";
 
 /**
@@ -74,23 +75,23 @@ export interface ContainerOpener {
  * container that holds nodes of the read, or a node of the tile that the read
  * is a part of.
  *
- * `shell` is the node, with its fields and none of the nodes it holds; its
- * `span` is empty, at zero, so no head changes when its node moves or is
+ * `shell` is the node, with its fields and none of the nodes it holds (a
+ * `table` shell also leaves `columns` empty, queried on demand via
+ * `Snapshot.tableColumns` and `Snapshot.partTableColumns`); its `span` is
+ * empty, at zero, so no head changes when its node moves or is
  * more, and the whole of it is asked for (`Snapshot.containerBounds`). `slot` tells which of the lists of nodes that
  * `shell` holds takes what the read has of it after the nodes of its head
  * (`ContainerOpener.headNodes`): the title of a callout, the head of a table,
  * the label of a directive and the term of a definition are `0` and the
  * content after them `1`, each `: ` of a definition is one more, and a node
- * that holds one list has `0`. `offset` tells how many nodes of that list are
- * before the read, where the node counts them: the column of the first cell,
- * in a row of a table. `closed` tells whether the fence that closes the node
- * is there, where a fence does: a fenced code block, a formula block, a
- * directive; a node that no fence closes is closed. `opener` is present in the read that the node starts in.
+ * that holds one list has `0`. `closed` tells whether the fence that closes
+ * the node is there, where a fence does: a fenced code block, a formula block,
+ * a directive; a node that no fence closes is closed. `opener` is present in
+ * the read that the node starts in.
  */
 export interface NodeHead {
     readonly shell: Markup;
     readonly slot: number;
-    readonly offset: number | null;
     readonly closed: boolean;
     readonly opener: ContainerOpener | null;
 }
@@ -121,4 +122,11 @@ export interface TileNodes {
     readonly path: readonly NodeHead[];
     readonly nodes: readonly Markup[];
     readonly piece: LeafPiece | null;
+}
+
+/** Zero-based starting column index and column slice for a part of a table row
+ * read via `Snapshot.partTableColumns`. */
+export interface PartTableColumns {
+    readonly startColumn: number;
+    readonly columns: readonly TableColumn[];
 }

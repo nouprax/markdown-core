@@ -15,7 +15,7 @@ use crate::event::{Event, Kind, Link, Name, Point, VOID_EVENTS};
 use crate::parser::ParseState;
 use crate::resolve::{call as call_resolve, Name as ResolveName};
 use crate::session::index::DefKey;
-use crate::session::profile::{Feature, RuleId};
+use crate::session::profile::Feature;
 use crate::session::tree::BareRole;
 use crate::state::{call, Name as StateName, State};
 use crate::subtokenize::Subresult;
@@ -1405,10 +1405,6 @@ impl<'a> Tokenizer<'a> {
 
     pub fn has_feature(&self, feature: Feature) -> bool {
         self.parse_state.has_feature(feature)
-    }
-
-    pub fn has_rule(&self, id: RuleId) -> bool {
-        self.parse_state.has_rule(id)
     }
 
     pub fn fed_end(&self) -> usize {

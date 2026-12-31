@@ -45,7 +45,6 @@ public final class com/nouprax/markdown/core/Callout : com/nouprax/markdown/core
 }
 
 public final class com/nouprax/markdown/core/Cause : java/lang/Enum {
-	public static final field CONTAINER Lcom/nouprax/markdown/core/Cause;
 	public static final field REFERENCE Lcom/nouprax/markdown/core/Cause;
 	public static final field STRUCTURE Lcom/nouprax/markdown/core/Cause;
 	public static final field TEXT Lcom/nouprax/markdown/core/Cause;
@@ -130,6 +129,23 @@ public final class com/nouprax/markdown/core/CommittedEdit {
 	public fun equals (Ljava/lang/Object;)Z
 	public final fun getNewRange ()Lcom/nouprax/markdown/core/Bounds;
 	public final fun getOldRange ()Lcom/nouprax/markdown/core/Bounds;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class com/nouprax/markdown/core/ContainerDelta {
+	public fun <init> (JLcom/nouprax/markdown/core/Bounds;ILjava/util/Set;)V
+	public final fun component1 ()J
+	public final fun component2 ()Lcom/nouprax/markdown/core/Bounds;
+	public final fun component3 ()I
+	public final fun component4 ()Ljava/util/Set;
+	public final fun copy (JLcom/nouprax/markdown/core/Bounds;ILjava/util/Set;)Lcom/nouprax/markdown/core/ContainerDelta;
+	public static synthetic fun copy$default (Lcom/nouprax/markdown/core/ContainerDelta;JLcom/nouprax/markdown/core/Bounds;ILjava/util/Set;ILjava/lang/Object;)Lcom/nouprax/markdown/core/ContainerDelta;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getAlteredFields ()Ljava/util/Set;
+	public final fun getBounds ()Lcom/nouprax/markdown/core/Bounds;
+	public final fun getDepth ()I
+	public final fun getOpenerOwner ()J
 	public fun hashCode ()I
 	public fun toString ()Ljava/lang/String;
 }
@@ -320,15 +336,17 @@ public final class com/nouprax/markdown/core/Edit$Companion {
 }
 
 public final class com/nouprax/markdown/core/EditDiff {
-	public fun <init> (JJLjava/util/List;Ljava/util/List;)V
+	public fun <init> (JJLjava/util/List;Ljava/util/List;Ljava/util/List;)V
 	public final fun component1 ()J
 	public final fun component2 ()J
 	public final fun component3 ()Ljava/util/List;
 	public final fun component4 ()Ljava/util/List;
-	public final fun copy (JJLjava/util/List;Ljava/util/List;)Lcom/nouprax/markdown/core/EditDiff;
-	public static synthetic fun copy$default (Lcom/nouprax/markdown/core/EditDiff;JJLjava/util/List;Ljava/util/List;ILjava/lang/Object;)Lcom/nouprax/markdown/core/EditDiff;
+	public final fun component5 ()Ljava/util/List;
+	public final fun copy (JJLjava/util/List;Ljava/util/List;Ljava/util/List;)Lcom/nouprax/markdown/core/EditDiff;
+	public static synthetic fun copy$default (Lcom/nouprax/markdown/core/EditDiff;JJLjava/util/List;Ljava/util/List;Ljava/util/List;ILjava/lang/Object;)Lcom/nouprax/markdown/core/EditDiff;
 	public fun equals (Ljava/lang/Object;)Z
 	public final fun getBaseRevision ()J
+	public final fun getContainers ()Ljava/util/List;
 	public final fun getNewRevision ()J
 	public final fun getTextEdits ()Ljava/util/List;
 	public final fun getTiles ()Ljava/util/List;
@@ -775,17 +793,15 @@ public final class com/nouprax/markdown/core/MetadataValue$Scalar : com/nouprax/
 }
 
 public final class com/nouprax/markdown/core/NodeHead {
-	public fun <init> (Lcom/nouprax/markdown/core/Markup;ILjava/lang/Integer;ZLcom/nouprax/markdown/core/ContainerOpener;)V
+	public fun <init> (Lcom/nouprax/markdown/core/Markup;IZLcom/nouprax/markdown/core/ContainerOpener;)V
 	public final fun component1 ()Lcom/nouprax/markdown/core/Markup;
 	public final fun component2 ()I
-	public final fun component3 ()Ljava/lang/Integer;
-	public final fun component4 ()Z
-	public final fun component5 ()Lcom/nouprax/markdown/core/ContainerOpener;
-	public final fun copy (Lcom/nouprax/markdown/core/Markup;ILjava/lang/Integer;ZLcom/nouprax/markdown/core/ContainerOpener;)Lcom/nouprax/markdown/core/NodeHead;
-	public static synthetic fun copy$default (Lcom/nouprax/markdown/core/NodeHead;Lcom/nouprax/markdown/core/Markup;ILjava/lang/Integer;ZLcom/nouprax/markdown/core/ContainerOpener;ILjava/lang/Object;)Lcom/nouprax/markdown/core/NodeHead;
+	public final fun component3 ()Z
+	public final fun component4 ()Lcom/nouprax/markdown/core/ContainerOpener;
+	public final fun copy (Lcom/nouprax/markdown/core/Markup;IZLcom/nouprax/markdown/core/ContainerOpener;)Lcom/nouprax/markdown/core/NodeHead;
+	public static synthetic fun copy$default (Lcom/nouprax/markdown/core/NodeHead;Lcom/nouprax/markdown/core/Markup;IZLcom/nouprax/markdown/core/ContainerOpener;ILjava/lang/Object;)Lcom/nouprax/markdown/core/NodeHead;
 	public fun equals (Ljava/lang/Object;)Z
 	public final fun getClosed ()Z
-	public final fun getOffset ()Ljava/lang/Integer;
 	public final fun getOpener ()Lcom/nouprax/markdown/core/ContainerOpener;
 	public final fun getShell ()Lcom/nouprax/markdown/core/Markup;
 	public final fun getSlot ()I
@@ -857,6 +873,19 @@ public final class com/nouprax/markdown/core/Paragraph : com/nouprax/markdown/co
 	public final fun getContent ()Ljava/util/List;
 	public fun getId-cjMMCNQ ()J
 	public fun getSpan ()Lcom/nouprax/markdown/core/Bounds;
+}
+
+public final class com/nouprax/markdown/core/PartTableColumns {
+	public fun <init> (ILjava/util/List;)V
+	public final fun component1 ()I
+	public final fun component2 ()Ljava/util/List;
+	public final fun copy (ILjava/util/List;)Lcom/nouprax/markdown/core/PartTableColumns;
+	public static synthetic fun copy$default (Lcom/nouprax/markdown/core/PartTableColumns;ILjava/util/List;ILjava/lang/Object;)Lcom/nouprax/markdown/core/PartTableColumns;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getColumns ()Ljava/util/List;
+	public final fun getStartColumn ()I
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
 }
 
 public abstract interface class com/nouprax/markdown/core/Partner {
@@ -1055,14 +1084,31 @@ public final class com/nouprax/markdown/core/Session$Companion {
 	public static synthetic fun open$default (Lcom/nouprax/markdown/core/Session$Companion;Ljava/lang/String;Lcom/nouprax/markdown/core/TextUnit;Lcom/nouprax/markdown/core/Profile;ILjava/lang/Object;)Lcom/nouprax/markdown/core/Session;
 }
 
+public final class com/nouprax/markdown/core/ShellField : java/lang/Enum {
+	public static final field ANCHOR Lcom/nouprax/markdown/core/ShellField;
+	public static final field ATTRIBUTES Lcom/nouprax/markdown/core/ShellField;
+	public static final field CALLOUT Lcom/nouprax/markdown/core/ShellField;
+	public static final field CLOSED Lcom/nouprax/markdown/core/ShellField;
+	public static final field CODE_INFO Lcom/nouprax/markdown/core/ShellField;
+	public static final field COLUMNS Lcom/nouprax/markdown/core/ShellField;
+	public static final field LEVEL Lcom/nouprax/markdown/core/ShellField;
+	public static final field TIGHT Lcom/nouprax/markdown/core/ShellField;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Lcom/nouprax/markdown/core/ShellField;
+	public static fun values ()[Lcom/nouprax/markdown/core/ShellField;
+}
+
 public final class com/nouprax/markdown/core/Snapshot : java/lang/AutoCloseable {
+	public final fun cellColumnAt (IJ)Ljava/lang/Integer;
 	public fun close ()V
 	public final fun containerBounds (II)Lcom/nouprax/markdown/core/Bounds;
 	public final fun document ()Lcom/nouprax/markdown/core/Document;
 	public final fun getRevision ()J
 	public final fun getTileCount ()I
 	public final fun getUnit ()Lcom/nouprax/markdown/core/TextUnit;
+	public final fun partTableColumns (ILcom/nouprax/markdown/core/Bounds;)Lcom/nouprax/markdown/core/PartTableColumns;
 	public final fun partnerOf (II)Lcom/nouprax/markdown/core/TokenPlace;
+	public final fun tableColumns (I)Ljava/util/List;
 	public final fun text ()Ljava/lang/String;
 	public final fun tileAt (J)Ljava/lang/Integer;
 	public final fun tileNodes (I)Lcom/nouprax/markdown/core/TileNodes;
@@ -1188,20 +1234,20 @@ public final class com/nouprax/markdown/core/ThematicBreak : com/nouprax/markdow
 }
 
 public final class com/nouprax/markdown/core/TileDelta {
-	public fun <init> (JLcom/nouprax/markdown/core/Bounds;Lcom/nouprax/markdown/core/Bounds;Lcom/nouprax/markdown/core/Bounds;Ljava/util/Set;)V
+	public fun <init> (JLcom/nouprax/markdown/core/Bounds;Lcom/nouprax/markdown/core/Bounds;Ljava/util/List;Ljava/util/Set;)V
 	public final fun component1 ()J
 	public final fun component2 ()Lcom/nouprax/markdown/core/Bounds;
 	public final fun component3 ()Lcom/nouprax/markdown/core/Bounds;
-	public final fun component4 ()Lcom/nouprax/markdown/core/Bounds;
+	public final fun component4 ()Ljava/util/List;
 	public final fun component5 ()Ljava/util/Set;
-	public final fun copy (JLcom/nouprax/markdown/core/Bounds;Lcom/nouprax/markdown/core/Bounds;Lcom/nouprax/markdown/core/Bounds;Ljava/util/Set;)Lcom/nouprax/markdown/core/TileDelta;
-	public static synthetic fun copy$default (Lcom/nouprax/markdown/core/TileDelta;JLcom/nouprax/markdown/core/Bounds;Lcom/nouprax/markdown/core/Bounds;Lcom/nouprax/markdown/core/Bounds;Ljava/util/Set;ILjava/lang/Object;)Lcom/nouprax/markdown/core/TileDelta;
+	public final fun copy (JLcom/nouprax/markdown/core/Bounds;Lcom/nouprax/markdown/core/Bounds;Ljava/util/List;Ljava/util/Set;)Lcom/nouprax/markdown/core/TileDelta;
+	public static synthetic fun copy$default (Lcom/nouprax/markdown/core/TileDelta;JLcom/nouprax/markdown/core/Bounds;Lcom/nouprax/markdown/core/Bounds;Ljava/util/List;Ljava/util/Set;ILjava/lang/Object;)Lcom/nouprax/markdown/core/TileDelta;
 	public fun equals (Ljava/lang/Object;)Z
 	public final fun getAfter ()Lcom/nouprax/markdown/core/Bounds;
 	public final fun getBefore ()Lcom/nouprax/markdown/core/Bounds;
 	public final fun getCauses ()Ljava/util/Set;
 	public final fun getOwner ()J
-	public final fun getTouched ()Lcom/nouprax/markdown/core/Bounds;
+	public final fun getTouchedParts ()Ljava/util/List;
 	public fun hashCode ()I
 	public fun toString ()Ljava/lang/String;
 }

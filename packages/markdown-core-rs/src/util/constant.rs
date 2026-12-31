@@ -1,95 +1,41 @@
 //! Constants needed to parse markdown.
 //!
-//! Most of these constants are magic numbers, such as the number of markers
-//! needed to parse [code (fenced)][raw_flow]
-//! ([`CODE_FENCED_SEQUENCE_SIZE_MIN`][]) or the max number of allowed markers
-//! in a [heading (atx)][heading_atx]
-//! ([`HEADING_ATX_OPEN_FENCE_SIZE_MAX`][]).
-//!
-//! Some constants are instead lists of things, such as the list of tag names
-//! considered in the **raw** production of [HTML (flow)][html_flow]
-//! ([`HTML_RAW_NAMES`][]), or the list of named character references
-//! ([`CHARACTER_REFERENCES`][]).
-//!
-//! [raw_flow]: crate::construct::raw_flow
-//! [header_atx]: crate::construct::header_atx
-//! [html_flow]: crate::construct::html_flow
+//! Most of these constants are numeric bounds (such as [`AUTOLINK_SCHEME_SIZE_MAX`])
+//! or lookup tables (such as [`HTML_RAW_NAMES`] and [`CHARACTER_REFERENCES`]).
 
-/// The number of characters allowed in a protocol of an [autolink][].
+/// The number of characters allowed in a protocol of an autolink.
 ///
 /// The protocol part is the `xxx` in `<xxx://example.com>`.
 /// 32 characters is fine, 33 is too many.
-///
-/// [autolink]: crate::construct::autolink
 pub const AUTOLINK_SCHEME_SIZE_MAX: usize = 32;
 
-/// The number of characters allowed in a domain of an email [autolink][].
+/// The number of characters allowed in a domain of an email autolink.
 ///
 /// There can be multiple “domains”.
 /// A domain part is each `xxx` in `<example@xxx.xxx.xxx>`.
 /// 63 characters is fine, 64 is too many.
-///
-/// [autolink]: crate::construct::autolink
 pub const AUTOLINK_DOMAIN_SIZE_MAX: usize = 63;
 
-/// The max number of characters in a decimal numeric
-/// [character reference][character_reference].
+/// The max number of characters in a decimal numeric character reference.
 ///
 /// To illustrate, this allows `&#9999999;` and disallows `&#99999990;`.
 /// This limit is imposed because all bigger numbers are invalid.
-///
-/// [character_reference]: crate::construct::character_reference
 pub const CHARACTER_REFERENCE_DECIMAL_SIZE_MAX: usize = 7;
 
-/// The max number of characters in a hexadecimal numeric
-/// [character reference][character_reference].
+/// The max number of characters in a hexadecimal numeric character reference.
 ///
 /// To illustrate, this allows `&#xff9999;` and disallows `&#xff99990;`.
 /// This limit is imposed because all bigger numbers are invalid.
-///
-/// [character_reference]: crate::construct::character_reference
 pub const CHARACTER_REFERENCE_HEXADECIMAL_SIZE_MAX: usize = 6;
 
-/// The max number of characters in a named
-/// [character reference][character_reference].
+/// The max number of characters in a named character reference.
 ///
 /// This is the number of the longest name in [`CHARACTER_REFERENCES`][].
 /// It allows `&CounterClockwiseContourIntegral;` and prevents the parser from
 /// continuing for eons.
-///
-/// [character_reference]: crate::construct::character_reference
 pub const CHARACTER_REFERENCE_NAMED_SIZE_MAX: usize = 31;
 
-/// The number of markers needed for [code (fenced)][raw_flow] to form.
-///
-/// Like many things in markdown, the number is `3`.
-///
-/// [raw_flow]: crate::construct::raw_flow
-pub const CODE_FENCED_SEQUENCE_SIZE_MIN: usize = 3;
-
-/// The number of markers needed for [frontmatter][] to form.
-///
-/// Like many things in markdown, the number is `3`.
-///
-/// [frontmatter]: crate::construct::frontmatter
-pub const FRONTMATTER_SEQUENCE_SIZE: usize = 3;
-
-/// The number of preceding spaces needed for a [hard break
-/// (trailing)][whitespace] to form.
-///
-/// [whitespace]: crate::construct::parts::whitespace
-pub const HARD_BREAK_PREFIX_SIZE_MIN: usize = 2;
-
-/// The max number of markers allowed to form a [heading (atx)][heading_atx].
-///
-/// This limitation is imposed by HTML, which imposes a max heading rank of
-/// `6`.
-///
-/// [header_atx]: crate::construct::header_atx
-pub const HEADING_ATX_OPEN_FENCE_SIZE_MAX: usize = 6;
-
-/// List of HTML tag names that form the **basic** production of
-/// [HTML (flow)][html_flow].
+/// List of HTML tag names that form the **basic** production of HTML (flow).
 ///
 /// The **basic** production allows interleaving HTML and markdown with blank
 /// lines and allows flow (block) elements to interrupt definitions, paragraphs,
@@ -106,8 +52,6 @@ pub const HEADING_ATX_OPEN_FENCE_SIZE_MAX: usize = 6;
 ///
 /// * [*§ 4.6 HTML blocks* in `CommonMark`](https://spec.commonmark.org/0.31/#html-blocks)
 /// * [*Remove source element as HTML block start condition* as `commonmark/commonmark-spec#710`](https://github.com/commonmark/commonmark-spec/pull/710)
-///
-/// [html_flow]: crate::construct::html_flow
 pub const HTML_BLOCK_NAMES: [&str; 62] = [
     "address",
     "article",
@@ -175,15 +119,10 @@ pub const HTML_BLOCK_NAMES: [&str; 62] = [
 
 /// Magic string of CDATA (after `<![`).
 ///
-/// Used in the **cdata** production of [HTML (flow)][html_flow] and
-/// [HTML (text)][html_text].
-///
-/// [html_flow]: crate::construct::html_flow
-/// [html_text]: crate::construct::html_text
+/// Used in the **cdata** production of HTML (flow) and HTML (text).
 pub const HTML_CDATA_PREFIX: [u8; 6] = *b"CDATA[";
 
-/// List of HTML tag names that form the **raw** production of
-/// [HTML (flow)][html_flow].
+/// List of HTML tag names that form the **raw** production of HTML (flow).
 ///
 /// The **raw** production allows blank lines and thus no interleaving with
 /// markdown.
@@ -198,8 +137,6 @@ pub const HTML_CDATA_PREFIX: [u8; 6] = *b"CDATA[";
 /// ## References
 ///
 /// * [*§ 4.6 HTML blocks* in `CommonMark`](https://spec.commonmark.org/0.31/#html-blocks)
-///
-/// [html_flow]: crate::construct::html_flow
 pub const HTML_RAW_NAMES: [&str; 4] = ["pre", "script", "style", "textarea"];
 
 /// The number of the longest tag name in [`HTML_RAW_NAMES`][].
@@ -209,20 +146,6 @@ pub const HTML_RAW_SIZE_MAX: usize = 8;
 
 /// To safeguard performance, labels are capped at a large number: `999`.
 pub const LINK_REFERENCE_SIZE_MAX: usize = 999;
-
-/// The max number of decimals allowed to form an (ordered)
-/// [list item][list-item].
-///
-/// `CommonMark` caps this at 10 digits (9 is fine, 10 not).
-/// This limit is imposed because bigger numbers result in integer overflows
-/// in some browsers.
-///
-/// ## References
-///
-/// * [*§ 5.2 List items* in `CommonMark`](https://spec.commonmark.org/0.31/#ordered-list-marker)
-///
-/// [list-item]: crate::construct::list_item
-pub const LIST_ITEM_VALUE_SIZE_MAX: usize = 10;
 
 /// Maximum allowed unbalanced parens in destination.
 ///
@@ -238,21 +161,12 @@ pub const RESOURCE_DESTINATION_BALANCE_MAX: usize = 32;
 ///
 /// This relates to the number of whitespace characters needed to form certain
 /// constructs in markdown, most notable the whitespace required to form
-/// [code (indented)][code_indented].
-///
-/// [code_indented]: crate::construct::code_indented
+/// indented code.
 pub const TAB_SIZE: usize = 4;
-
-/// The number of markers needed for a [thematic break][thematic_break] to form.
-///
-/// Like many things in markdown, the number is `3`.
-///
-/// [thematic_break]: crate::construct::thematic_break
-pub const THEMATIC_BREAK_MARKER_COUNT_MIN: usize = 3;
 
 // Important: please touch the below lists as few times as possible to keep Git small.
 
-/// List of names and values that form named [character reference][character_reference]s.
+/// List of names and values that form named character references.
 ///
 /// This list is sensitive to casing.
 ///
@@ -262,8 +176,6 @@ pub const THEMATIC_BREAK_MARKER_COUNT_MIN: usize = 3;
 /// ## References
 ///
 /// * [*§ 2.5 Entity and numeric character references* in `CommonMark`](https://spec.commonmark.org/0.31/#entity-and-numeric-character-references)
-///
-/// [character_reference]: crate::construct::character_reference
 pub static CHARACTER_REFERENCES: [(&str, &str); 2125] = [
     ("AElig", "Æ"),
     ("AMP", "&"),

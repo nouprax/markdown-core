@@ -5,12 +5,62 @@ use crate::contract::{
     ElemState, Feature, MarkRole, MarkState, Miss, Phase, RecTag, RuleId, NONE_LINK,
 };
 use crate::kernel::probe::{
-    BlockHooks, BlockProbe, BuiltChild, ByteMask, ContOutcome, ElemRole, ElementSpec, FlowKind,
-    LowerView, ProbeOutcome, SemanticHooks,
+    BlockHooks, BlockPeerKind, BlockProbe, BuiltChild, ByteMask, ContOutcome, ElemRole,
+    ElementSpec, FlowKind, LowerView, ProbeOutcome, SemanticHooks, SliceResume, SliceStepOut,
 };
 use crate::text::CloserMask;
 use crate::util::parts::strip_line_end;
 use crate::util::properties::decode;
+
+const FRONTMATTER_FLOW: FlowKind = FlowKind::RawLeaf {
+    concrete: true,
+    closer_mask: CloserMask::FRONT_RULE,
+};
+
+const fn peer_kind(state: ElemState) -> BlockPeerKind {
+    BlockPeerKind::RawLines {
+        fenced: true,
+        closed: state.flag != 0,
+        closer_mask: CloserMask::FRONT_RULE,
+    }
+}
+
+fn shell_of(_view: &LowerView<'_>, _state: ElemState, _sealed: bool) -> (Kind, u32, bool) {
+    (
+        Kind::Metadata {
+            fields: Box::default(),
+        },
+        0,
+        true,
+    )
+}
+
+fn piece_literal(view: &LowerView<'_>) -> (Bounds, String) {
+    if view.omit_text_data {
+        return (view.bounds, String::new());
+    }
+    let close_mark = RecTag::delimiter(MarkRole::Close, MarkState::Paired);
+    let inner_start = view
+        .text
+        .next_line_end(view.raw_bounds.start)
+        .max(view.bounds.start)
+        .min(view.bounds.end);
+    let inner_end = view
+        .leaves
+        .iter()
+        .rev()
+        .find(|l| l.tag == close_mark && l.rule_or_depth == RuleId::FRONTMATTER.0)
+        .map_or(view.bounds.end, |l| l.bounds.start)
+        .max(inner_start)
+        .min(view.bounds.end);
+    let raw = view.text.slice_str(Bounds::new(inner_start, inner_end));
+    let literal = if raw.contains('\r') {
+        raw.replace("\r\n", "\n").replace('\r', "\n")
+    } else {
+        raw
+    };
+    (view.bounds, literal)
+}
 
 pub const SPEC: ElementSpec = ElementSpec {
     id: RuleId::FRONTMATTER,
@@ -21,7 +71,13 @@ pub const SPEC: ElementSpec = ElementSpec {
     before: &[],
     after: &[],
     requires: &[],
-    block: Some(BlockHooks::simple(open, Some(cont))),
+    block: Some(BlockHooks {
+        step_slice: Some(step_slice),
+        peer_kind,
+        shell_of: Some(shell_of),
+        piece_literal: Some(|view, _, _| Some(piece_literal(view))),
+        ..BlockHooks::simple(open, Some(cont))
+    }),
     inline: None,
     semantic: SemanticHooks {
         role: ElemRole::Metadata,
@@ -52,23 +108,13 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
     }
 
     let doc_len = probe.store.len_bytes();
-    let mut pos = probe.line_bounds.end;
-    let mut found_close: Option<(usize, usize)> = None;
-    while pos < doc_len {
-        let line_end = probe.store.next_line_end(pos).min(doc_len);
-        let no_eol = strip_line_end(probe.store, Bounds::new(pos, line_end));
-        if is_exact_three_dashes(probe, pos, no_eol) {
-            found_close = Some((pos, line_end));
-            break;
-        }
-        if line_end <= pos {
-            break;
-        }
-        pos = line_end;
-    }
-    let Some((close_start, close_line_end)) = found_close else {
+    let Some(close_pos) = probe
+        .store
+        .line_from(probe.line_bounds.end, crate::util::line::Line::Rule)
+    else {
         return ProbeOutcome::Miss(Miss::Exhausted { read_to: doc_len });
     };
+    let close_line_end = probe.store.next_line_end(close_pos).min(doc_len);
 
     probe.emit_delimiter(
         Bounds::new(0, 3),
@@ -91,21 +137,18 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
         state: ElemState {
             rule: RuleId::FRONTMATTER,
             flag: 0,
-            word_a: close_start as u32,
-            word_b: probe.line_bounds.end as u32,
+            word_a: 0,
+            word_b: 0,
             aux: NONE_LINK,
         },
-        flow: FlowKind::RawLeaf {
-            concrete: true,
-            closer_mask: CloserMask::FRONT_RULE,
-        },
+        flow: FRONTMATTER_FLOW,
     }
 }
 
 fn cont(probe: &mut BlockProbe<'_, '_>, mut state: ElemState) -> ContOutcome {
     let line = probe.line_bounds;
     let no_eol = strip_line_end(probe.store, line);
-    if line.start == state.word_a as usize && is_exact_three_dashes(probe, line.start, no_eol) {
+    if is_exact_three_dashes(probe, line.start, no_eol) {
         state.flag = 1;
         probe.emit_delimiter(
             Bounds::new(line.start, no_eol),
@@ -118,10 +161,107 @@ fn cont(probe: &mut BlockProbe<'_, '_>, mut state: ElemState) -> ContOutcome {
             state,
         };
     }
-    probe.emit_leaf(line, RecTag::CONTENT, 0, RuleId::FRONTMATTER.0);
+    if let Some(cut_at) = probe.pick_slice_cut(line.start, no_eol, false, RuleId::FRONTMATTER) {
+        if line.start < cut_at {
+            probe.emit_leaf(
+                Bounds::new(line.start, cut_at),
+                RecTag::CONTENT,
+                0,
+                RuleId::FRONTMATTER.0,
+            );
+        }
+        return ContOutcome::ContinueSlice {
+            cut_at,
+            read_to: cut_at,
+            state,
+            resume: SliceResume::raw_line(state),
+            leaf_kept: Some((state, FRONTMATTER_FLOW)),
+            closed_cells: 0,
+            row_fresh: false,
+        };
+    }
+    if line.start < no_eol {
+        probe.emit_leaf(
+            Bounds::new(line.start, no_eol),
+            RecTag::CONTENT,
+            0,
+            RuleId::FRONTMATTER.0,
+        );
+    }
+    if no_eol < line.end {
+        probe.emit_leaf(
+            Bounds::new(no_eol, line.end),
+            RecTag::SPACE,
+            1,
+            RuleId::FRONTMATTER.0,
+        );
+    }
     ContOutcome::Continue {
         next_pos: line.end,
         state,
+    }
+}
+
+fn step_slice(probe: &mut BlockProbe<'_, '_>, resume: SliceResume) -> SliceStepOut {
+    let state = resume.state.unwrap_or(ElemState {
+        rule: RuleId::FRONTMATTER,
+        ..ElemState::default()
+    });
+    let from = probe.cursor.pos();
+    let no_eol = strip_line_end(probe.store, probe.line_bounds);
+    if let Some(cut_at) = probe.pick_slice_cut(from, no_eol, false, RuleId::FRONTMATTER) {
+        if from < cut_at {
+            probe.emit_leaf(
+                Bounds::new(from, cut_at),
+                RecTag::CONTENT,
+                0,
+                RuleId::FRONTMATTER.0,
+            );
+        }
+        return SliceStepOut {
+            slice_end: cut_at,
+            read_to: cut_at,
+            resume: SliceResume::raw_line(state),
+            leaf_after: Some((state, FRONTMATTER_FLOW)),
+            enter_frame: None,
+            exit_frame: None,
+            exit_sub_frame: None,
+            record_peer: None,
+            is_header: false,
+            check_prose_after: false,
+            closed_cells: 0,
+            row_fresh: false,
+        };
+    }
+    if from < no_eol {
+        probe.emit_leaf(
+            Bounds::new(from, no_eol),
+            RecTag::CONTENT,
+            0,
+            RuleId::FRONTMATTER.0,
+        );
+    }
+    if no_eol < probe.line_bounds.end {
+        probe.emit_leaf(
+            Bounds::new(no_eol, probe.line_bounds.end),
+            RecTag::SPACE,
+            1,
+            RuleId::FRONTMATTER.0,
+        );
+    }
+    SliceStepOut {
+        slice_end: probe.line_bounds.end,
+        read_to: probe.line_bounds.end,
+        resume: SliceResume::LINE_START,
+        leaf_after: Some((state, FRONTMATTER_FLOW)),
+        enter_frame: None,
+        exit_frame: None,
+        exit_sub_frame: None,
+        record_peer: None,
+        is_header: false,
+        check_prose_after: false,
+        closed_cells: 0,
+        row_fresh: false,
     }
 }
 
@@ -142,9 +282,25 @@ fn lower_block(
     built
 }
 
-fn lower(view: &LowerView<'_>, state: ElemState, _children: Vec<Node>) -> Kind {
-    let body_start = (state.word_b as usize).min(view.bounds.end);
-    let body_end = (state.word_a as usize).max(body_start).min(view.bounds.end);
+fn lower(view: &LowerView<'_>, _state: ElemState, _children: Vec<Node>) -> Kind {
+    if view.omit_text_data {
+        return Kind::Metadata {
+            fields: Box::default(),
+        };
+    }
+    let close_tag = RecTag::delimiter(MarkRole::Close, MarkState::Paired);
+    let body_start = view
+        .text
+        .next_line_end(view.raw_bounds.start)
+        .min(view.bounds.end);
+    let body_end = view
+        .leaves
+        .iter()
+        .rev()
+        .find(|l| l.tag == close_tag && l.rule_or_depth == RuleId::FRONTMATTER.0)
+        .map_or(view.bounds.end, |l| l.bounds.start)
+        .max(body_start)
+        .min(view.bounds.end);
     let raw = view.text.slice_str(Bounds::new(body_start, body_end));
     let normalized = if raw.contains('\r') {
         raw.replace("\r\n", "\n").replace('\r', "\n")

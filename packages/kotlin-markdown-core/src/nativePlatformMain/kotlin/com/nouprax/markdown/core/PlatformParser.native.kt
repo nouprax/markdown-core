@@ -11,11 +11,14 @@ import com.nouprax.markdown.core.internal.capi.markdown_core_session_revision
 import com.nouprax.markdown.core.internal.capi.markdown_core_session_set_profile
 import com.nouprax.markdown.core.internal.capi.markdown_core_session_snapshot
 import com.nouprax.markdown.core.internal.capi.markdown_core_session_text
+import com.nouprax.markdown.core.internal.capi.markdown_core_snapshot_cell_column_at
 import com.nouprax.markdown.core.internal.capi.markdown_core_snapshot_close
 import com.nouprax.markdown.core.internal.capi.markdown_core_snapshot_container_bounds
 import com.nouprax.markdown.core.internal.capi.markdown_core_snapshot_document
+import com.nouprax.markdown.core.internal.capi.markdown_core_snapshot_part_table_columns
 import com.nouprax.markdown.core.internal.capi.markdown_core_snapshot_partner_of
 import com.nouprax.markdown.core.internal.capi.markdown_core_snapshot_revision
+import com.nouprax.markdown.core.internal.capi.markdown_core_snapshot_table_columns
 import com.nouprax.markdown.core.internal.capi.markdown_core_snapshot_text
 import com.nouprax.markdown.core.internal.capi.markdown_core_snapshot_tile_at
 import com.nouprax.markdown.core.internal.capi.markdown_core_snapshot_tile_count
@@ -205,8 +208,16 @@ internal actual fun platformHeldNumber(
             ).toLong()
         }
 
-        else -> {
+        HELD_UNIT_AT -> {
             markdown_core_snapshot_unit_at(held.toCPointer<UByteVar>()?.reinterpret(), first.toUInt()).toLong()
+        }
+
+        else -> {
+            markdown_core_snapshot_cell_column_at(
+                held.toCPointer<UByteVar>()?.reinterpret(),
+                first.toUInt(),
+                second.toUInt(),
+            ).toLong()
         }
     }
 
@@ -247,8 +258,24 @@ internal actual fun platformHeldMessage(
                 )
             }
 
-            else -> {
+            HELD_TILE_NODES_IN -> {
                 markdown_core_snapshot_tile_nodes_in(
+                    held.toCPointer<UByteVar>()?.reinterpret(),
+                    tile.toUInt(),
+                    start.toUInt(),
+                    end.toUInt(),
+                )
+            }
+
+            HELD_TABLE_COLUMNS -> {
+                markdown_core_snapshot_table_columns(
+                    held.toCPointer<UByteVar>()?.reinterpret(),
+                    tile.toUInt(),
+                )
+            }
+
+            else -> {
+                markdown_core_snapshot_part_table_columns(
                     held.toCPointer<UByteVar>()?.reinterpret(),
                     tile.toUInt(),
                     start.toUInt(),

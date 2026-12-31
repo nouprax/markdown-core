@@ -19,7 +19,6 @@ final enum class com.nouprax.markdown.core/BibMode : kotlin/Enum<com.nouprax.mar
 }
 
 final enum class com.nouprax.markdown.core/Cause : kotlin/Enum<com.nouprax.markdown.core/Cause> { // com.nouprax.markdown.core/Cause|null[0]
-    enum entry CONTAINER // com.nouprax.markdown.core/Cause.CONTAINER|null[0]
     enum entry REFERENCE // com.nouprax.markdown.core/Cause.REFERENCE|null[0]
     enum entry STRUCTURE // com.nouprax.markdown.core/Cause.STRUCTURE|null[0]
     enum entry TEXT // com.nouprax.markdown.core/Cause.TEXT|null[0]
@@ -225,6 +224,23 @@ final enum class com.nouprax.markdown.core/ProfileBase : kotlin/Enum<com.nouprax
 
     final fun valueOf(kotlin/String): com.nouprax.markdown.core/ProfileBase // com.nouprax.markdown.core/ProfileBase.valueOf|valueOf#static(kotlin.String){}[0]
     final fun values(): kotlin/Array<com.nouprax.markdown.core/ProfileBase> // com.nouprax.markdown.core/ProfileBase.values|values#static(){}[0]
+}
+
+final enum class com.nouprax.markdown.core/ShellField : kotlin/Enum<com.nouprax.markdown.core/ShellField> { // com.nouprax.markdown.core/ShellField|null[0]
+    enum entry ANCHOR // com.nouprax.markdown.core/ShellField.ANCHOR|null[0]
+    enum entry ATTRIBUTES // com.nouprax.markdown.core/ShellField.ATTRIBUTES|null[0]
+    enum entry CALLOUT // com.nouprax.markdown.core/ShellField.CALLOUT|null[0]
+    enum entry CLOSED // com.nouprax.markdown.core/ShellField.CLOSED|null[0]
+    enum entry CODE_INFO // com.nouprax.markdown.core/ShellField.CODE_INFO|null[0]
+    enum entry COLUMNS // com.nouprax.markdown.core/ShellField.COLUMNS|null[0]
+    enum entry LEVEL // com.nouprax.markdown.core/ShellField.LEVEL|null[0]
+    enum entry TIGHT // com.nouprax.markdown.core/ShellField.TIGHT|null[0]
+
+    final val entries // com.nouprax.markdown.core/ShellField.entries|#static{}entries[0]
+        final fun <get-entries>(): kotlin.enums/EnumEntries<com.nouprax.markdown.core/ShellField> // com.nouprax.markdown.core/ShellField.entries.<get-entries>|<get-entries>#static(){}[0]
+
+    final fun valueOf(kotlin/String): com.nouprax.markdown.core/ShellField // com.nouprax.markdown.core/ShellField.valueOf|valueOf#static(kotlin.String){}[0]
+    final fun values(): kotlin/Array<com.nouprax.markdown.core/ShellField> // com.nouprax.markdown.core/ShellField.values|values#static(){}[0]
 }
 
 final enum class com.nouprax.markdown.core/TaskStatus : kotlin/Enum<com.nouprax.markdown.core/TaskStatus> { // com.nouprax.markdown.core/TaskStatus|null[0]
@@ -763,6 +779,28 @@ final class com.nouprax.markdown.core/CommittedEdit { // com.nouprax.markdown.co
     final fun toString(): kotlin/String // com.nouprax.markdown.core/CommittedEdit.toString|toString(){}[0]
 }
 
+final class com.nouprax.markdown.core/ContainerDelta { // com.nouprax.markdown.core/ContainerDelta|null[0]
+    constructor <init>(kotlin/Long, com.nouprax.markdown.core/Bounds, kotlin/Int, kotlin.collections/Set<com.nouprax.markdown.core/ShellField>) // com.nouprax.markdown.core/ContainerDelta.<init>|<init>(kotlin.Long;com.nouprax.markdown.core.Bounds;kotlin.Int;kotlin.collections.Set<com.nouprax.markdown.core.ShellField>){}[0]
+
+    final val alteredFields // com.nouprax.markdown.core/ContainerDelta.alteredFields|{}alteredFields[0]
+        final fun <get-alteredFields>(): kotlin.collections/Set<com.nouprax.markdown.core/ShellField> // com.nouprax.markdown.core/ContainerDelta.alteredFields.<get-alteredFields>|<get-alteredFields>(){}[0]
+    final val bounds // com.nouprax.markdown.core/ContainerDelta.bounds|{}bounds[0]
+        final fun <get-bounds>(): com.nouprax.markdown.core/Bounds // com.nouprax.markdown.core/ContainerDelta.bounds.<get-bounds>|<get-bounds>(){}[0]
+    final val depth // com.nouprax.markdown.core/ContainerDelta.depth|{}depth[0]
+        final fun <get-depth>(): kotlin/Int // com.nouprax.markdown.core/ContainerDelta.depth.<get-depth>|<get-depth>(){}[0]
+    final val openerOwner // com.nouprax.markdown.core/ContainerDelta.openerOwner|{}openerOwner[0]
+        final fun <get-openerOwner>(): kotlin/Long // com.nouprax.markdown.core/ContainerDelta.openerOwner.<get-openerOwner>|<get-openerOwner>(){}[0]
+
+    final fun component1(): kotlin/Long // com.nouprax.markdown.core/ContainerDelta.component1|component1(){}[0]
+    final fun component2(): com.nouprax.markdown.core/Bounds // com.nouprax.markdown.core/ContainerDelta.component2|component2(){}[0]
+    final fun component3(): kotlin/Int // com.nouprax.markdown.core/ContainerDelta.component3|component3(){}[0]
+    final fun component4(): kotlin.collections/Set<com.nouprax.markdown.core/ShellField> // com.nouprax.markdown.core/ContainerDelta.component4|component4(){}[0]
+    final fun copy(kotlin/Long = ..., com.nouprax.markdown.core/Bounds = ..., kotlin/Int = ..., kotlin.collections/Set<com.nouprax.markdown.core/ShellField> = ...): com.nouprax.markdown.core/ContainerDelta // com.nouprax.markdown.core/ContainerDelta.copy|copy(kotlin.Long;com.nouprax.markdown.core.Bounds;kotlin.Int;kotlin.collections.Set<com.nouprax.markdown.core.ShellField>){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // com.nouprax.markdown.core/ContainerDelta.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // com.nouprax.markdown.core/ContainerDelta.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // com.nouprax.markdown.core/ContainerDelta.toString|toString(){}[0]
+}
+
 final class com.nouprax.markdown.core/ContainerOpener { // com.nouprax.markdown.core/ContainerOpener|null[0]
     constructor <init>(com.nouprax.markdown.core/Bounds, kotlin/Int) // com.nouprax.markdown.core/ContainerOpener.<init>|<init>(com.nouprax.markdown.core.Bounds;kotlin.Int){}[0]
 
@@ -979,10 +1017,12 @@ final class com.nouprax.markdown.core/Edit { // com.nouprax.markdown.core/Edit|n
 }
 
 final class com.nouprax.markdown.core/EditDiff { // com.nouprax.markdown.core/EditDiff|null[0]
-    constructor <init>(kotlin/Long, kotlin/Long, kotlin.collections/List<com.nouprax.markdown.core/CommittedEdit>, kotlin.collections/List<com.nouprax.markdown.core/TileDelta>) // com.nouprax.markdown.core/EditDiff.<init>|<init>(kotlin.Long;kotlin.Long;kotlin.collections.List<com.nouprax.markdown.core.CommittedEdit>;kotlin.collections.List<com.nouprax.markdown.core.TileDelta>){}[0]
+    constructor <init>(kotlin/Long, kotlin/Long, kotlin.collections/List<com.nouprax.markdown.core/CommittedEdit>, kotlin.collections/List<com.nouprax.markdown.core/TileDelta>, kotlin.collections/List<com.nouprax.markdown.core/ContainerDelta>) // com.nouprax.markdown.core/EditDiff.<init>|<init>(kotlin.Long;kotlin.Long;kotlin.collections.List<com.nouprax.markdown.core.CommittedEdit>;kotlin.collections.List<com.nouprax.markdown.core.TileDelta>;kotlin.collections.List<com.nouprax.markdown.core.ContainerDelta>){}[0]
 
     final val baseRevision // com.nouprax.markdown.core/EditDiff.baseRevision|{}baseRevision[0]
         final fun <get-baseRevision>(): kotlin/Long // com.nouprax.markdown.core/EditDiff.baseRevision.<get-baseRevision>|<get-baseRevision>(){}[0]
+    final val containers // com.nouprax.markdown.core/EditDiff.containers|{}containers[0]
+        final fun <get-containers>(): kotlin.collections/List<com.nouprax.markdown.core/ContainerDelta> // com.nouprax.markdown.core/EditDiff.containers.<get-containers>|<get-containers>(){}[0]
     final val newRevision // com.nouprax.markdown.core/EditDiff.newRevision|{}newRevision[0]
         final fun <get-newRevision>(): kotlin/Long // com.nouprax.markdown.core/EditDiff.newRevision.<get-newRevision>|<get-newRevision>(){}[0]
     final val textEdits // com.nouprax.markdown.core/EditDiff.textEdits|{}textEdits[0]
@@ -994,7 +1034,8 @@ final class com.nouprax.markdown.core/EditDiff { // com.nouprax.markdown.core/Ed
     final fun component2(): kotlin/Long // com.nouprax.markdown.core/EditDiff.component2|component2(){}[0]
     final fun component3(): kotlin.collections/List<com.nouprax.markdown.core/CommittedEdit> // com.nouprax.markdown.core/EditDiff.component3|component3(){}[0]
     final fun component4(): kotlin.collections/List<com.nouprax.markdown.core/TileDelta> // com.nouprax.markdown.core/EditDiff.component4|component4(){}[0]
-    final fun copy(kotlin/Long = ..., kotlin/Long = ..., kotlin.collections/List<com.nouprax.markdown.core/CommittedEdit> = ..., kotlin.collections/List<com.nouprax.markdown.core/TileDelta> = ...): com.nouprax.markdown.core/EditDiff // com.nouprax.markdown.core/EditDiff.copy|copy(kotlin.Long;kotlin.Long;kotlin.collections.List<com.nouprax.markdown.core.CommittedEdit>;kotlin.collections.List<com.nouprax.markdown.core.TileDelta>){}[0]
+    final fun component5(): kotlin.collections/List<com.nouprax.markdown.core/ContainerDelta> // com.nouprax.markdown.core/EditDiff.component5|component5(){}[0]
+    final fun copy(kotlin/Long = ..., kotlin/Long = ..., kotlin.collections/List<com.nouprax.markdown.core/CommittedEdit> = ..., kotlin.collections/List<com.nouprax.markdown.core/TileDelta> = ..., kotlin.collections/List<com.nouprax.markdown.core/ContainerDelta> = ...): com.nouprax.markdown.core/EditDiff // com.nouprax.markdown.core/EditDiff.copy|copy(kotlin.Long;kotlin.Long;kotlin.collections.List<com.nouprax.markdown.core.CommittedEdit>;kotlin.collections.List<com.nouprax.markdown.core.TileDelta>;kotlin.collections.List<com.nouprax.markdown.core.ContainerDelta>){}[0]
     final fun equals(kotlin/Any?): kotlin/Boolean // com.nouprax.markdown.core/EditDiff.equals|equals(kotlin.Any?){}[0]
     final fun hashCode(): kotlin/Int // com.nouprax.markdown.core/EditDiff.hashCode|hashCode(){}[0]
     final fun toString(): kotlin/String // com.nouprax.markdown.core/EditDiff.toString|toString(){}[0]
@@ -1263,12 +1304,10 @@ final class com.nouprax.markdown.core/Metadata : com.nouprax.markdown.core/Marku
 }
 
 final class com.nouprax.markdown.core/NodeHead { // com.nouprax.markdown.core/NodeHead|null[0]
-    constructor <init>(com.nouprax.markdown.core/Markup, kotlin/Int, kotlin/Int?, kotlin/Boolean, com.nouprax.markdown.core/ContainerOpener?) // com.nouprax.markdown.core/NodeHead.<init>|<init>(com.nouprax.markdown.core.Markup;kotlin.Int;kotlin.Int?;kotlin.Boolean;com.nouprax.markdown.core.ContainerOpener?){}[0]
+    constructor <init>(com.nouprax.markdown.core/Markup, kotlin/Int, kotlin/Boolean, com.nouprax.markdown.core/ContainerOpener?) // com.nouprax.markdown.core/NodeHead.<init>|<init>(com.nouprax.markdown.core.Markup;kotlin.Int;kotlin.Boolean;com.nouprax.markdown.core.ContainerOpener?){}[0]
 
     final val closed // com.nouprax.markdown.core/NodeHead.closed|{}closed[0]
         final fun <get-closed>(): kotlin/Boolean // com.nouprax.markdown.core/NodeHead.closed.<get-closed>|<get-closed>(){}[0]
-    final val offset // com.nouprax.markdown.core/NodeHead.offset|{}offset[0]
-        final fun <get-offset>(): kotlin/Int? // com.nouprax.markdown.core/NodeHead.offset.<get-offset>|<get-offset>(){}[0]
     final val opener // com.nouprax.markdown.core/NodeHead.opener|{}opener[0]
         final fun <get-opener>(): com.nouprax.markdown.core/ContainerOpener? // com.nouprax.markdown.core/NodeHead.opener.<get-opener>|<get-opener>(){}[0]
     final val shell // com.nouprax.markdown.core/NodeHead.shell|{}shell[0]
@@ -1278,10 +1317,9 @@ final class com.nouprax.markdown.core/NodeHead { // com.nouprax.markdown.core/No
 
     final fun component1(): com.nouprax.markdown.core/Markup // com.nouprax.markdown.core/NodeHead.component1|component1(){}[0]
     final fun component2(): kotlin/Int // com.nouprax.markdown.core/NodeHead.component2|component2(){}[0]
-    final fun component3(): kotlin/Int? // com.nouprax.markdown.core/NodeHead.component3|component3(){}[0]
-    final fun component4(): kotlin/Boolean // com.nouprax.markdown.core/NodeHead.component4|component4(){}[0]
-    final fun component5(): com.nouprax.markdown.core/ContainerOpener? // com.nouprax.markdown.core/NodeHead.component5|component5(){}[0]
-    final fun copy(com.nouprax.markdown.core/Markup = ..., kotlin/Int = ..., kotlin/Int? = ..., kotlin/Boolean = ..., com.nouprax.markdown.core/ContainerOpener? = ...): com.nouprax.markdown.core/NodeHead // com.nouprax.markdown.core/NodeHead.copy|copy(com.nouprax.markdown.core.Markup;kotlin.Int;kotlin.Int?;kotlin.Boolean;com.nouprax.markdown.core.ContainerOpener?){}[0]
+    final fun component3(): kotlin/Boolean // com.nouprax.markdown.core/NodeHead.component3|component3(){}[0]
+    final fun component4(): com.nouprax.markdown.core/ContainerOpener? // com.nouprax.markdown.core/NodeHead.component4|component4(){}[0]
+    final fun copy(com.nouprax.markdown.core/Markup = ..., kotlin/Int = ..., kotlin/Boolean = ..., com.nouprax.markdown.core/ContainerOpener? = ...): com.nouprax.markdown.core/NodeHead // com.nouprax.markdown.core/NodeHead.copy|copy(com.nouprax.markdown.core.Markup;kotlin.Int;kotlin.Boolean;com.nouprax.markdown.core.ContainerOpener?){}[0]
     final fun equals(kotlin/Any?): kotlin/Boolean // com.nouprax.markdown.core/NodeHead.equals|equals(kotlin.Any?){}[0]
     final fun hashCode(): kotlin/Int // com.nouprax.markdown.core/NodeHead.hashCode|hashCode(){}[0]
     final fun toString(): kotlin/String // com.nouprax.markdown.core/NodeHead.toString|toString(){}[0]
@@ -1298,6 +1336,22 @@ final class com.nouprax.markdown.core/Paragraph : com.nouprax.markdown.core/Mark
         final fun <get-id>(): com.nouprax.markdown.core/MarkupID // com.nouprax.markdown.core/Paragraph.id.<get-id>|<get-id>(){}[0]
     final val span // com.nouprax.markdown.core/Paragraph.span|{}span[0]
         final fun <get-span>(): com.nouprax.markdown.core/Bounds // com.nouprax.markdown.core/Paragraph.span.<get-span>|<get-span>(){}[0]
+}
+
+final class com.nouprax.markdown.core/PartTableColumns { // com.nouprax.markdown.core/PartTableColumns|null[0]
+    constructor <init>(kotlin/Int, kotlin.collections/List<com.nouprax.markdown.core/TableColumn>) // com.nouprax.markdown.core/PartTableColumns.<init>|<init>(kotlin.Int;kotlin.collections.List<com.nouprax.markdown.core.TableColumn>){}[0]
+
+    final val columns // com.nouprax.markdown.core/PartTableColumns.columns|{}columns[0]
+        final fun <get-columns>(): kotlin.collections/List<com.nouprax.markdown.core/TableColumn> // com.nouprax.markdown.core/PartTableColumns.columns.<get-columns>|<get-columns>(){}[0]
+    final val startColumn // com.nouprax.markdown.core/PartTableColumns.startColumn|{}startColumn[0]
+        final fun <get-startColumn>(): kotlin/Int // com.nouprax.markdown.core/PartTableColumns.startColumn.<get-startColumn>|<get-startColumn>(){}[0]
+
+    final fun component1(): kotlin/Int // com.nouprax.markdown.core/PartTableColumns.component1|component1(){}[0]
+    final fun component2(): kotlin.collections/List<com.nouprax.markdown.core/TableColumn> // com.nouprax.markdown.core/PartTableColumns.component2|component2(){}[0]
+    final fun copy(kotlin/Int = ..., kotlin.collections/List<com.nouprax.markdown.core/TableColumn> = ...): com.nouprax.markdown.core/PartTableColumns // com.nouprax.markdown.core/PartTableColumns.copy|copy(kotlin.Int;kotlin.collections.List<com.nouprax.markdown.core.TableColumn>){}[0]
+    final fun equals(kotlin/Any?): kotlin/Boolean // com.nouprax.markdown.core/PartTableColumns.equals|equals(kotlin.Any?){}[0]
+    final fun hashCode(): kotlin/Int // com.nouprax.markdown.core/PartTableColumns.hashCode|hashCode(){}[0]
+    final fun toString(): kotlin/String // com.nouprax.markdown.core/PartTableColumns.toString|toString(){}[0]
 }
 
 final class com.nouprax.markdown.core/Position { // com.nouprax.markdown.core/Position|null[0]
@@ -1415,10 +1469,13 @@ final class com.nouprax.markdown.core/Snapshot : kotlin/AutoCloseable { // com.n
     final val unit // com.nouprax.markdown.core/Snapshot.unit|{}unit[0]
         final fun <get-unit>(): com.nouprax.markdown.core/TextUnit // com.nouprax.markdown.core/Snapshot.unit.<get-unit>|<get-unit>(){}[0]
 
+    final fun cellColumnAt(kotlin/Int, kotlin/Long): kotlin/Int? // com.nouprax.markdown.core/Snapshot.cellColumnAt|cellColumnAt(kotlin.Int;kotlin.Long){}[0]
     final fun close() // com.nouprax.markdown.core/Snapshot.close|close(){}[0]
     final fun containerBounds(kotlin/Int, kotlin/Int): com.nouprax.markdown.core/Bounds? // com.nouprax.markdown.core/Snapshot.containerBounds|containerBounds(kotlin.Int;kotlin.Int){}[0]
     final fun document(): com.nouprax.markdown.core/Document // com.nouprax.markdown.core/Snapshot.document|document(){}[0]
+    final fun partTableColumns(kotlin/Int, com.nouprax.markdown.core/Bounds): com.nouprax.markdown.core/PartTableColumns? // com.nouprax.markdown.core/Snapshot.partTableColumns|partTableColumns(kotlin.Int;com.nouprax.markdown.core.Bounds){}[0]
     final fun partnerOf(kotlin/Int, kotlin/Int): com.nouprax.markdown.core/TokenPlace? // com.nouprax.markdown.core/Snapshot.partnerOf|partnerOf(kotlin.Int;kotlin.Int){}[0]
+    final fun tableColumns(kotlin/Int): kotlin.collections/List<com.nouprax.markdown.core/TableColumn>? // com.nouprax.markdown.core/Snapshot.tableColumns|tableColumns(kotlin.Int){}[0]
     final fun text(): kotlin/String // com.nouprax.markdown.core/Snapshot.text|text(){}[0]
     final fun tileAt(kotlin/Long): kotlin/Int? // com.nouprax.markdown.core/Snapshot.tileAt|tileAt(kotlin.Long){}[0]
     final fun tileNodes(kotlin/Int): com.nouprax.markdown.core/TileNodes // com.nouprax.markdown.core/Snapshot.tileNodes|tileNodes(kotlin.Int){}[0]
@@ -1583,7 +1640,7 @@ final class com.nouprax.markdown.core/ThematicBreak : com.nouprax.markdown.core/
 }
 
 final class com.nouprax.markdown.core/TileDelta { // com.nouprax.markdown.core/TileDelta|null[0]
-    constructor <init>(kotlin/Long, com.nouprax.markdown.core/Bounds?, com.nouprax.markdown.core/Bounds?, com.nouprax.markdown.core/Bounds?, kotlin.collections/Set<com.nouprax.markdown.core/Cause>) // com.nouprax.markdown.core/TileDelta.<init>|<init>(kotlin.Long;com.nouprax.markdown.core.Bounds?;com.nouprax.markdown.core.Bounds?;com.nouprax.markdown.core.Bounds?;kotlin.collections.Set<com.nouprax.markdown.core.Cause>){}[0]
+    constructor <init>(kotlin/Long, com.nouprax.markdown.core/Bounds?, com.nouprax.markdown.core/Bounds?, kotlin.collections/List<com.nouprax.markdown.core/Bounds>, kotlin.collections/Set<com.nouprax.markdown.core/Cause>) // com.nouprax.markdown.core/TileDelta.<init>|<init>(kotlin.Long;com.nouprax.markdown.core.Bounds?;com.nouprax.markdown.core.Bounds?;kotlin.collections.List<com.nouprax.markdown.core.Bounds>;kotlin.collections.Set<com.nouprax.markdown.core.Cause>){}[0]
 
     final val after // com.nouprax.markdown.core/TileDelta.after|{}after[0]
         final fun <get-after>(): com.nouprax.markdown.core/Bounds? // com.nouprax.markdown.core/TileDelta.after.<get-after>|<get-after>(){}[0]
@@ -1593,15 +1650,15 @@ final class com.nouprax.markdown.core/TileDelta { // com.nouprax.markdown.core/T
         final fun <get-causes>(): kotlin.collections/Set<com.nouprax.markdown.core/Cause> // com.nouprax.markdown.core/TileDelta.causes.<get-causes>|<get-causes>(){}[0]
     final val owner // com.nouprax.markdown.core/TileDelta.owner|{}owner[0]
         final fun <get-owner>(): kotlin/Long // com.nouprax.markdown.core/TileDelta.owner.<get-owner>|<get-owner>(){}[0]
-    final val touched // com.nouprax.markdown.core/TileDelta.touched|{}touched[0]
-        final fun <get-touched>(): com.nouprax.markdown.core/Bounds? // com.nouprax.markdown.core/TileDelta.touched.<get-touched>|<get-touched>(){}[0]
+    final val touchedParts // com.nouprax.markdown.core/TileDelta.touchedParts|{}touchedParts[0]
+        final fun <get-touchedParts>(): kotlin.collections/List<com.nouprax.markdown.core/Bounds> // com.nouprax.markdown.core/TileDelta.touchedParts.<get-touchedParts>|<get-touchedParts>(){}[0]
 
     final fun component1(): kotlin/Long // com.nouprax.markdown.core/TileDelta.component1|component1(){}[0]
     final fun component2(): com.nouprax.markdown.core/Bounds? // com.nouprax.markdown.core/TileDelta.component2|component2(){}[0]
     final fun component3(): com.nouprax.markdown.core/Bounds? // com.nouprax.markdown.core/TileDelta.component3|component3(){}[0]
-    final fun component4(): com.nouprax.markdown.core/Bounds? // com.nouprax.markdown.core/TileDelta.component4|component4(){}[0]
+    final fun component4(): kotlin.collections/List<com.nouprax.markdown.core/Bounds> // com.nouprax.markdown.core/TileDelta.component4|component4(){}[0]
     final fun component5(): kotlin.collections/Set<com.nouprax.markdown.core/Cause> // com.nouprax.markdown.core/TileDelta.component5|component5(){}[0]
-    final fun copy(kotlin/Long = ..., com.nouprax.markdown.core/Bounds? = ..., com.nouprax.markdown.core/Bounds? = ..., com.nouprax.markdown.core/Bounds? = ..., kotlin.collections/Set<com.nouprax.markdown.core/Cause> = ...): com.nouprax.markdown.core/TileDelta // com.nouprax.markdown.core/TileDelta.copy|copy(kotlin.Long;com.nouprax.markdown.core.Bounds?;com.nouprax.markdown.core.Bounds?;com.nouprax.markdown.core.Bounds?;kotlin.collections.Set<com.nouprax.markdown.core.Cause>){}[0]
+    final fun copy(kotlin/Long = ..., com.nouprax.markdown.core/Bounds? = ..., com.nouprax.markdown.core/Bounds? = ..., kotlin.collections/List<com.nouprax.markdown.core/Bounds> = ..., kotlin.collections/Set<com.nouprax.markdown.core/Cause> = ...): com.nouprax.markdown.core/TileDelta // com.nouprax.markdown.core/TileDelta.copy|copy(kotlin.Long;com.nouprax.markdown.core.Bounds?;com.nouprax.markdown.core.Bounds?;kotlin.collections.List<com.nouprax.markdown.core.Bounds>;kotlin.collections.Set<com.nouprax.markdown.core.Cause>){}[0]
     final fun equals(kotlin/Any?): kotlin/Boolean // com.nouprax.markdown.core/TileDelta.equals|equals(kotlin.Any?){}[0]
     final fun hashCode(): kotlin/Int // com.nouprax.markdown.core/TileDelta.hashCode|hashCode(){}[0]
     final fun toString(): kotlin/String // com.nouprax.markdown.core/TileDelta.toString|toString(){}[0]

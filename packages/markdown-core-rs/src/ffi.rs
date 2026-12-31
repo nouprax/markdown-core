@@ -742,3 +742,88 @@ pub unsafe extern "C" fn markdown_core_snapshot_unit_at(held: *const Held, offse
         })
         .unwrap_or(u32::MAX)
 }
+
+/// Zero-based table column index of the cell containing `offset` (counted in
+/// the session's unit) inside `tile`, or `u32::MAX` when `offset` is not in a
+/// table cell of `tile`, is out of bounds, or `held` is null.
+///
+/// # Safety
+///
+/// `held` is a live snapshot pointer or null.
+#[no_mangle]
+pub unsafe extern "C" fn markdown_core_snapshot_cell_column_at(
+    held: *const Held,
+    tile: u32,
+    offset: u32,
+) -> u32 {
+    // SAFETY: `held` is valid for shared read, or null.
+    unsafe { held.as_ref() }
+        .and_then(|held| {
+            let at = held
+                .snapshot
+                .source_text()
+                .to_byte(offset as usize, held.unit)
+                .ok()?;
+            held.snapshot.cell_column_at(tile as usize, at)
+        })
+        .unwrap_or(u32::MAX)
+}
+
+/// Full column alignment vector of the enclosing table when `tile` belongs to
+/// a table, encoded as a caller-owned `MCB4` message (status 6), or a failure
+/// message (status 1) when `tile` is out of bounds or `held` is null.
+///
+/// # Safety
+///
+/// `held` is a live snapshot pointer or null.
+#[no_mangle]
+pub unsafe extern "C" fn markdown_core_snapshot_table_columns(
+    held: *const Held,
+    tile: u32,
+) -> *mut u8 {
+    // SAFETY: `held` is valid for shared read, or null.
+    let Some(held) = (unsafe { held.as_ref() }) else {
+        return boxed_wire(wire::failure_wire(wire::CLOSED));
+    };
+    let snapshot = &held.snapshot;
+    if snapshot.tile_bounds_at(tile as usize).is_none() {
+        return boxed_wire(wire::failure_wire(wire::BOUNDS));
+    }
+    let cols = snapshot.table_columns(tile as usize);
+    boxed_wire(wire::encode_table_columns(
+        cols.as_deref().map(|slice| (0, slice)),
+    ))
+}
+
+/// Starting zero-based column index and column alignment slice for the part of
+/// `tile` read for `start` to `end` (in the session's unit), encoded as a
+/// caller-owned `MCB4` message (status 6), or a failure message (status 1)
+/// when `tile` or `start..end` is out of bounds or `held` is null.
+///
+/// # Safety
+///
+/// `held` is a live snapshot pointer or null.
+#[no_mangle]
+pub unsafe extern "C" fn markdown_core_snapshot_part_table_columns(
+    held: *const Held,
+    tile: u32,
+    start: u32,
+    end: u32,
+) -> *mut u8 {
+    // SAFETY: `held` is valid for shared read, or null.
+    let Some(held) = (unsafe { held.as_ref() }) else {
+        return boxed_wire(wire::failure_wire(wire::CLOSED));
+    };
+    let snapshot = &held.snapshot;
+    let Some(bounds) =
+        part(held, start, end).filter(|&b| snapshot.tile_part_bounds(tile as usize, b).is_some())
+    else {
+        return boxed_wire(wire::failure_wire(wire::BOUNDS));
+    };
+    let found = snapshot.part_table_columns(tile as usize, bounds);
+    boxed_wire(wire::encode_table_columns(
+        found
+            .as_ref()
+            .map(|(start_col, cols)| (*start_col, cols.as_slice())),
+    ))
+}

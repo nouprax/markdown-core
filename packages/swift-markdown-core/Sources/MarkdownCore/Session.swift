@@ -65,10 +65,54 @@ public struct Causes: OptionSet, Sendable, Hashable {
     /// A definition one of the tile's hosts looks up appeared, went or
     /// resolves to another target.
     public static let reference = Causes(rawValue: 4)
-    /// A field of a container around the tile changed (a list's `tight`, a
-    /// table's columns, a fence's `closed`, opener attributes or a block
-    /// identifier), with the tile's own source unchanged.
-    public static let container = Causes(rawValue: 8)
+}
+
+/// Which shell fields of an enclosing container changed in a ``ContainerDelta``.
+public struct ShellFields: OptionSet, Sendable, Hashable {
+    /// The altered fields as bits, as the wire carries them.
+    public let rawValue: UInt8
+
+    /// Creates a set of shell fields from its bits.
+    public init(rawValue: UInt8) {
+        self.rawValue = rawValue
+    }
+
+    /// The container's anchor changed.
+    public static let anchor = ShellFields(rawValue: 1)
+    /// The container's attributes changed.
+    public static let attributes = ShellFields(rawValue: 2)
+    /// A callout's variant or fold state changed.
+    public static let callout = ShellFields(rawValue: 4)
+    /// A fenced code block's info or language changed.
+    public static let codeInfo = ShellFields(rawValue: 8)
+    /// Whether a fenced container is closed by a closing fence changed.
+    public static let closed = ShellFields(rawValue: 16)
+    /// Whether a list is tight or loose changed.
+    public static let tight = ShellFields(rawValue: 32)
+    /// A table's column count or alignments changed.
+    public static let columns = ShellFields(rawValue: 64)
+    /// A heading's level changed.
+    public static let level = ShellFields(rawValue: 128)
+}
+
+/// One enclosing container shell whose properties changed in an ``EditDiff``.
+public struct ContainerDelta: Sendable, Hashable {
+    /// The owner identity of the container's opening piece.
+    public let openerOwner: UInt64
+    /// The container's full span in the new revision, in the session's ``TextUnit``.
+    public let bounds: Bounds
+    /// The container's nesting depth in its tiles' paths.
+    public let depth: UInt16
+    /// Every shell field that changed on the container.
+    public let alteredFields: ShellFields
+
+    /// Creates a container delta value.
+    public init(openerOwner: UInt64, bounds: Bounds, depth: UInt16, alteredFields: ShellFields) {
+        self.openerOwner = openerOwner
+        self.bounds = bounds
+        self.depth = depth
+        self.alteredFields = alteredFields
+    }
 }
 
 /// One changed tile of an ``EditDiff``.
@@ -79,28 +123,35 @@ public struct TileDelta: Sendable, Hashable {
     public let before: Bounds?
     /// Where the tile is in the new revision; `nil` for a removed tile.
     public let after: Bounds?
-    /// The part of `after` that does not read as it did, which
+    /// Disjoint parts of `after` that do not read as they did, which
     /// ``Snapshot/nodes(inTile:around:)`` and
     /// ``Snapshot/tokens(inTile:around:)`` read alone: what the tile holds
-    /// before it and after it reads as it did, but for where it is. `nil`
-    /// for a removed tile.
-    public let touched: Bounds?
+    /// outside them reads as it did, but for where it is. Empty for a removed
+    /// tile.
+    public let touchedParts: [Bounds]
     /// Every cause that holds for the tile.
     public let causes: Causes
 
     /// Creates a tile delta value.
-    public init(owner: UInt64, before: Bounds?, after: Bounds?, touched: Bounds?, causes: Causes) {
+    public init(
+        owner: UInt64,
+        before: Bounds?,
+        after: Bounds?,
+        touchedParts: [Bounds],
+        causes: Causes
+    ) {
         self.owner = owner
         self.before = before
         self.after = after
-        self.touched = touched
+        self.touchedParts = touchedParts
         self.causes = causes
     }
 }
 
-/// What ``Session/applyEdits(_:baseRevision:)`` committed: the text edits and
-/// every tile that is not what it was. A tile that is not listed is unchanged
-/// except for the shift ``textEdits`` gives.
+/// What ``Session/applyEdits(_:baseRevision:)`` committed: the text edits,
+/// every tile that is not what it was, and every enclosing container whose
+/// shell fields changed. A tile that is not listed is unchanged except for the
+/// shift ``textEdits`` gives.
 public struct EditDiff: Sendable, Hashable {
     /// Revision before the edit batch.
     public let baseRevision: UInt64
@@ -110,18 +161,22 @@ public struct EditDiff: Sendable, Hashable {
     public let textEdits: [CommittedEdit]
     /// The changed tiles, ordered by new position, then old.
     public let tiles: [TileDelta]
+    /// Enclosing container shells whose properties changed.
+    public let containers: [ContainerDelta]
 
     /// Creates an edit diff value.
     public init(
         baseRevision: UInt64,
         newRevision: UInt64,
         textEdits: [CommittedEdit],
-        tiles: [TileDelta]
+        tiles: [TileDelta],
+        containers: [ContainerDelta]
     ) {
         self.baseRevision = baseRevision
         self.newRevision = newRevision
         self.textEdits = textEdits
         self.tiles = tiles
+        self.containers = containers
     }
 }
 
@@ -282,128 +337,5 @@ public final class Session {
     private func requireOpen() throws -> OpaquePointer {
         guard let active = handle else { throw MarkdownCoreError(code: .sessionClosed) }
         return active
-    }
-}
-
-struct SessionWire {
-    private let data: UnsafeBufferPointer<UInt8>
-    private var offset = 9
-
-    static func encodeEdits(_ edits: [Edit]) throws -> [UInt8] {
-        var total = 4
-        var utf8Chunks: [[UInt8]] = []
-        utf8Chunks.reserveCapacity(edits.count)
-        for edit in edits {
-            guard edit.start >= 0, edit.end >= 0 else { throw MarkdownCoreError(code: .outOfBounds) }
-            let bytes = Array(edit.text.utf8)
-            utf8Chunks.append(bytes)
-            total += 20 + bytes.count
-        }
-        var out: [UInt8] = []
-        out.reserveCapacity(total)
-        appendU32(&out, UInt32(edits.count))
-        for (index, edit) in edits.enumerated() {
-            let bytes = utf8Chunks[index]
-            appendU64(&out, UInt64(edit.start))
-            appendU64(&out, UInt64(edit.end))
-            appendU32(&out, UInt32(bytes.count))
-            out.append(contentsOf: bytes)
-        }
-        return out
-    }
-
-    static func decodeDiff(_ wire: UnsafePointer<UInt8>) throws -> EditDiff {
-        let size = UInt32(littleEndian: UnsafeRawPointer(wire + 4).loadUnaligned(as: UInt32.self))
-        var reader = SessionWire(data: UnsafeBufferPointer(start: wire, count: Int(size)))
-        return try reader.readDiff()
-    }
-
-    static func decodeText(_ wire: UnsafePointer<UInt8>) throws -> String {
-        let size = UInt32(littleEndian: UnsafeRawPointer(wire + 4).loadUnaligned(as: UInt32.self))
-        var reader = SessionWire(data: UnsafeBufferPointer(start: wire, count: Int(size)))
-        return try reader.readText()
-    }
-
-    private static func appendU32(_ out: inout [UInt8], _ value: UInt32) {
-        withUnsafeBytes(of: value.littleEndian) { out.append(contentsOf: $0) }
-    }
-
-    private static func appendU64(_ out: inout [UInt8], _ value: UInt64) {
-        withUnsafeBytes(of: value.littleEndian) { out.append(contentsOf: $0) }
-    }
-
-    private mutating func readDiff() throws -> EditDiff {
-        if data[8] == 1 {
-            throw WireDecoder.failure(data)
-        }
-        let baseRevision = u64()
-        let newRevision = u64()
-        let editCount = Int(u32())
-        var textEdits: [CommittedEdit] = []
-        textEdits.reserveCapacity(editCount)
-        for _ in 0..<editCount {
-            textEdits.append(CommittedEdit(oldRange: bounds(), newRange: bounds()))
-        }
-        let tileCount = Int(u32())
-        var tiles: [TileDelta] = []
-        tiles.reserveCapacity(tileCount)
-        for _ in 0..<tileCount {
-            let owner = u64()
-            let before = flag() ? bounds() : nil
-            let here = flag()
-            let after = here ? bounds() : nil
-            let touched = here ? bounds() : nil
-            let causes = Causes(rawValue: byte())
-            tiles.append(TileDelta(owner: owner, before: before, after: after, touched: touched, causes: causes))
-        }
-        return EditDiff(
-            baseRevision: baseRevision,
-            newRevision: newRevision,
-            textEdits: textEdits,
-            tiles: tiles
-        )
-    }
-
-    private mutating func readText() throws -> String {
-        if data[8] == 1 {
-            throw WireDecoder.failure(data)
-        }
-        let count = Int(u32())
-        let first = offset
-        offset += count
-        // swiftlint:disable:next optional_data_string_conversion
-        return String(decoding: data[first..<offset], as: UTF8.self)
-    }
-
-    private mutating func byte() -> UInt8 {
-        let value = data[offset]
-        offset += 1
-        return value
-    }
-
-    private mutating func flag() -> Bool {
-        byte() != 0
-    }
-
-    private mutating func bounds() -> Bounds {
-        Bounds(start: u32(), end: u32())
-    }
-
-    private mutating func u32() -> UInt32 {
-        var value: UInt32 = 0
-        for shift in 0..<4 {
-            value |= UInt32(data[offset + shift]) << (shift * 8)
-        }
-        offset += 4
-        return value
-    }
-
-    private mutating func u64() -> UInt64 {
-        var value: UInt64 = 0
-        for shift in 0..<8 {
-            value |= UInt64(data[offset + shift]) << (shift * 8)
-        }
-        offset += 8
-        return value
     }
 }

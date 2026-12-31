@@ -2,10 +2,10 @@
 //! (`docs/architecture/editor-integration.md` A1.1 to A1.3, A2.2b).
 
 use markdown_core::ast::{Bounds, Fields, Kind, Node};
-use markdown_core::oracle::baseline_parse;
 use markdown_core::session::{
     Class, Mark, MarkRole, MarkState, NodeHead, Partner, Snapshot, TileNodes, Token, TokenOwner,
 };
+use markdown_core_oracle::baseline_parse;
 
 fn narrow(index: usize) -> u16 {
     u16::try_from(index).expect("expected a small index")
@@ -28,7 +28,7 @@ fn same(head: &NodeHead, node: &Node) -> bool {
     {
         return false;
     }
-    let lone = head.slot == 0 && head.offset.is_none();
+    let lone = head.slot == 0;
     // A fence closes a fenced code block, a formula block and a directive.
     let fenced = matches!(
         shell.kind,
@@ -67,17 +67,9 @@ fn same(head: &NodeHead, node: &Node) -> bool {
         (Kind::ListItem { status, .. }, Kind::ListItem { status: other, .. }) => {
             status == other && lone
         }
-        // The columns that the read has cells in: a row in it tells which.
-        (Kind::Table { columns, .. }, Kind::Table { columns: other, .. }) => {
-            head.slot <= 1
-                && (columns.is_empty()
-                    || other
-                        .windows(columns.len())
-                        .any(|part| part == &columns[..]))
-        }
-        (Kind::TableRow { .. }, Kind::TableRow { cells }) => {
-            head.slot == 0 && head.offset.is_some_and(|from| from as usize <= cells.len())
-        }
+        // Table shell columns are empty on ordinal-free `NodeHead`; `part_table_columns` provides them.
+        (Kind::Table { columns, .. }, Kind::Table { .. }) => head.slot <= 1 && columns.is_empty(),
+        (Kind::TableRow { .. }, Kind::TableRow { .. }) => head.slot == 0,
         (
             Kind::CodeBlock {
                 info,
@@ -474,6 +466,144 @@ fn check_pairs(source: &str, list: &[Token], part: Bounds, tokens: &[Token]) {
     }
 }
 
+fn same_kind_shape(left: &Kind, right: &Kind) -> bool {
+    if core::mem::discriminant(left) != core::mem::discriminant(right) {
+        return false;
+    }
+    match (left, right) {
+        (Kind::Document { metadata: a, .. }, Kind::Document { metadata: b, .. }) => {
+            a.is_some() == b.is_some()
+        }
+        (
+            Kind::Callout {
+                collapsed: ca,
+                title: ta,
+                ..
+            },
+            Kind::Callout {
+                collapsed: cb,
+                title: tb,
+                ..
+            },
+        ) => ca == cb && ta.is_some() == tb.is_some(),
+        (Kind::Heading { level: a, .. }, Kind::Heading { level: b, .. }) => a == b,
+        (
+            Kind::List {
+                flavor: fa,
+                start: sa,
+                delimiter: da,
+                tight: ta,
+                ..
+            },
+            Kind::List {
+                flavor: fb,
+                start: sb,
+                delimiter: db,
+                tight: tb,
+                ..
+            },
+        ) => fa == fb && sa == sb && da == db && ta == tb,
+        (Kind::ListItem { status: a, .. }, Kind::ListItem { status: b, .. }) => a == b,
+        (
+            Kind::CodeBlock {
+                fenced: fa,
+                closed: ca,
+                ..
+            },
+            Kind::CodeBlock {
+                fenced: fb,
+                closed: cb,
+                ..
+            },
+        ) => fa == fb && ca == cb,
+        (Kind::Table { columns: a, .. }, Kind::Table { columns: b, .. }) => a == b,
+        (Kind::Formula { mode: a, .. }, Kind::Formula { mode: b, .. }) => a == b,
+        (
+            Kind::Definition {
+                bodies: ba,
+                compact: ca,
+                ..
+            },
+            Kind::Definition {
+                bodies: bb,
+                compact: cb,
+                ..
+            },
+        ) => ca == cb && ba.len() == bb.len(),
+        (Kind::DirectiveBlock { label: a, .. }, Kind::DirectiveBlock { label: b, .. })
+        | (Kind::Directive { label: a, .. }, Kind::Directive { label: b, .. }) => {
+            a.is_some() == b.is_some()
+        }
+        _ => true,
+    }
+}
+
+fn same_node_shape(full: &Node, omit: &Node) -> bool {
+    let mut stack = vec![(full, omit)];
+    while let Some((a, b)) = stack.pop() {
+        if a.span != b.span
+            || a.anchor.is_some() != b.anchor.is_some()
+            || !same_kind_shape(&a.kind, &b.kind)
+        {
+            return false;
+        }
+        let ka = a.owned();
+        let kb = b.owned();
+        if ka.len() != kb.len() {
+            return false;
+        }
+        for (ca, cb) in ka.into_iter().zip(kb) {
+            stack.push((ca, cb));
+        }
+    }
+    true
+}
+
+fn check_skeleton(source: &str, tile: usize, full: &TileNodes, omit: &TileNodes) {
+    assert_eq!(
+        full.bounds, omit.bounds,
+        "OmitText bounds mismatch on tile {tile} in {source:?}"
+    );
+    assert_eq!(
+        full.piece.as_ref().map(|p| p.bounds),
+        omit.piece.as_ref().map(|p| p.bounds),
+        "OmitText piece bounds mismatch on tile {tile} in {source:?}"
+    );
+    assert_eq!(
+        full.path.len(),
+        omit.path.len(),
+        "OmitText path arity mismatch on tile {tile} ({:?}) in {source:?}\nfull: {:#?}\nomit: {:#?}",
+        full.bounds,
+        full.path,
+        omit.path
+    );
+    for (idx, (fh, oh)) in full.path.iter().zip(&omit.path).enumerate() {
+        assert!(
+            fh.slot == oh.slot
+                && fh.closed == oh.closed
+                && fh.opener == oh.opener
+                && same_node_shape(&fh.shell, &oh.shell),
+            "OmitText head[{idx}] mismatch on tile {tile} ({:?}) in {source:?}\nfull: {fh:#?}\nomit: {oh:#?}",
+            full.bounds
+        );
+    }
+    assert_eq!(
+        full.nodes.len(),
+        omit.nodes.len(),
+        "OmitText node arity mismatch on tile {tile} ({:?}) in {source:?}\nfull: {:#?}\nomit: {:#?}",
+        full.bounds,
+        full.nodes,
+        omit.nodes
+    );
+    for (idx, (fn_i, on_i)) in full.nodes.iter().zip(&omit.nodes).enumerate() {
+        assert!(
+            same_node_shape(fn_i, on_i),
+            "OmitText node[{idx}] shape mismatch on tile {tile} ({:?}) in {source:?}\nfull: {fn_i:#?}\nomit: {on_i:#?}",
+            full.bounds
+        );
+    }
+}
+
 /// The parts of `tile` that are read alone are read as the tile is: each
 /// is read from a place in it, the parts follow each other and cover the
 /// tile, and the tokens of a part are those of the tile in it.
@@ -490,6 +620,10 @@ fn check_parts(
         Some(whole),
         "the whole of tile {tile} in {source:?}"
     );
+    let whole_omit = snapshot
+        .tile_skeleton_in(tile, all)
+        .expect("expected OmitText skeleton for whole tile");
+    check_skeleton(source, tile, whole, &whole_omit);
     assert!(snapshot
         .tile_nodes_in(tile, Bounds::new(all.start, all.end + 1))
         .is_none());
@@ -515,6 +649,10 @@ fn check_parts(
         let nodes = snapshot
             .tile_nodes_in(tile, place)
             .expect("expected a part");
+        let omit_nodes = snapshot
+            .tile_skeleton_in(tile, place)
+            .expect("expected an OmitText part");
+        check_skeleton(source, tile, &nodes, &omit_nodes);
         let list = snapshot
             .tile_tokens_in(tile, place)
             .expect("expected a part");
@@ -607,7 +745,42 @@ fn check_parts(
             let Kind::Table { columns, .. } = &table.shell.kind else {
                 panic!("expected a table around a row in {source:?}");
             };
-            assert!(columns.len() <= nodes.nodes.len(), "columns in {source:?}");
+            assert!(
+                columns.is_empty(),
+                "shell columns must be empty in {source:?}"
+            );
+            let (from_col, part_cols) =
+                snapshot.part_table_columns(tile, part).unwrap_or_else(|| {
+                    panic!("expected part_table_columns for {part:?} in {source:?}")
+                });
+            assert!(
+                part_cols.len() <= nodes.nodes.len(),
+                "columns in {source:?}"
+            );
+            for (cell_idx, cell_node) in nodes.nodes.iter().enumerate() {
+                if cell_node.span.start < cell_node.span.end
+                    && (cell_idx == 0 || nodes.nodes[cell_idx - 1].span != cell_node.span)
+                {
+                    let mid =
+                        cell_node.span.start + (cell_node.span.end - cell_node.span.start) / 2;
+                    for probe_at in [cell_node.span.start, mid, cell_node.span.end - 1] {
+                        let taken_in_later_pad = nodes.nodes[cell_idx + 1..].iter().any(|later| {
+                            later.span != cell_node.span
+                                && later.span.start <= probe_at
+                                && probe_at < later.span.end
+                        });
+                        if taken_in_later_pad {
+                            continue;
+                        }
+                        let found_col = snapshot.cell_column_at(tile, probe_at);
+                        assert_eq!(
+                            found_col,
+                            Some(from_col + narrow_wide(cell_idx)),
+                            "cell_column_at({probe_at}) on {part:?} in {source:?}"
+                        );
+                    }
+                }
+            }
             assert_eq!(
                 table.slot == 0,
                 whole.path[at - 1]

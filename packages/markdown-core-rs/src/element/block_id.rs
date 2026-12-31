@@ -3,8 +3,8 @@
 use crate::ast::{Attributes, Bounds, Kind, Node};
 use crate::contract::{ElemState, Feature, MarkRole, MarkState, Miss, Phase, RecTag, RuleId};
 use crate::kernel::probe::{
-    BlockGroupEnv, BlockHooks, BlockProbe, BlockSeqState, BlockSidecar, BuiltChild, ByteMask,
-    ClaimSink, ElemRole, ElementSpec, FlowKind, LowerView, ProbeOutcome, SemanticHooks,
+    BlockGroupEnv, BlockHooks, BlockPeerKind, BlockProbe, BlockSeqState, BlockSidecar, BuiltChild,
+    ByteMask, ClaimSink, ElemRole, ElementSpec, FlowKind, LowerView, ProbeOutcome, SemanticHooks,
 };
 use crate::kernel::run::{advance_col_in, scan_indent};
 use crate::text::TextStore;
@@ -12,6 +12,13 @@ use crate::util::constant::TAB_SIZE;
 use crate::util::parts::{
     is_blank_range, scan_indent_at, strip_line_end, trim_end_spaces_tabs, LinePos,
 };
+
+const fn peer_kind(state: ElemState) -> BlockPeerKind {
+    BlockPeerKind::AnchorLine {
+        alone: (state.flag & 2) != 0,
+        blank_before: (state.flag & 4) != 0,
+    }
+}
 
 pub const SPEC: ElementSpec = ElementSpec {
     id: RuleId::BLOCK_IDENTIFIER,
@@ -23,7 +30,11 @@ pub const SPEC: ElementSpec = ElementSpec {
     after: &[],
     requires: &[],
     block: Some(BlockHooks {
+        peer_kind,
+        can_interrupt_prose: false,
         peel_prose_tail: Some(peel_prose_tail),
+        find_tail_start: Some(find_tail_block_id_open),
+        tail_end_bytes: ByteMask::of(b"#"),
         ..BlockHooks::simple(open, None)
     }),
     inline: None,
@@ -34,6 +45,59 @@ pub const SPEC: ElementSpec = ElementSpec {
     },
 };
 
+fn scan_back_block_id_chars(store: &TextStore, floor: usize, end: usize) -> usize {
+    let doc_len = store.len_bytes();
+    if end <= floor || end > doc_len {
+        return end;
+    }
+    let mut pos = end;
+    while pos > floor {
+        let (leaf, base) = store.leaf_at(pos - 1);
+        let hi = (pos - base).min(leaf.len());
+        let lo = floor.saturating_sub(base).min(hi);
+        let slice = &leaf[lo..hi];
+        let mut idx = slice.len();
+        while idx > 0 && is_block_id_char(slice[idx - 1]) {
+            idx -= 1;
+        }
+        pos = base + lo + idx;
+        if idx > 0 {
+            break;
+        }
+    }
+    pos
+}
+
+fn locate_tail_block_id(
+    store: &TextStore,
+    floor: usize,
+    line_end: usize,
+) -> Option<(usize, usize, usize)> {
+    let id_end = trim_end_spaces_tabs(store, floor, line_end);
+    if id_end < floor + 3 || store.byte_at(id_end - 1) != Some(b'#') {
+        return None;
+    }
+    let val_start = scan_back_block_id_chars(store, floor, id_end - 1);
+    if val_start == floor || val_start == id_end - 1 || store.byte_at(val_start - 1) != Some(b'#') {
+        return None;
+    }
+    let id_start = val_start - 1;
+    let before_ws = trim_end_spaces_tabs(store, floor, id_start);
+    Some((before_ws, id_start, id_end))
+}
+
+fn find_tail_block_id_open(store: &TextStore, from: usize, line_no_eol: usize) -> Option<usize> {
+    let line_s = store.line_start_from(from);
+    let (before_ws, id_start, _id_end) = locate_tail_block_id(store, line_s, line_no_eol)?;
+    if before_ws == line_s || before_ws < id_start {
+        return Some(before_ws);
+    }
+    if id_start > line_s && store.byte_at(id_start - 1) == Some(b'>') {
+        return Some(id_start);
+    }
+    None
+}
+
 const fn is_block_id_char(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'-'
 }
@@ -43,32 +107,13 @@ fn scan_block_id_token(
     start: usize,
     line_end_no_eol: usize,
 ) -> Option<(Bounds, String)> {
-    let mut cur = store.cursor_in(Bounds::new(start, line_end_no_eol));
-    if cur.peek() != Some(b'#') {
-        return None;
-    }
-    cur.step(1);
-    let id_start = cur.pos();
-    let first = cur.peek()?;
-    if !is_block_id_char(first) {
-        return None;
-    }
-    cur.step(1);
-    while cur.peek().is_some_and(is_block_id_char) {
-        cur.step(1);
-    }
-    let id_end = cur.pos();
-    if cur.peek() != Some(b'#') {
-        return None;
-    }
-    cur.step(1);
-    let token_end = cur.pos();
-    if !is_blank_range(store, token_end, line_end_no_eol) {
+    let (_before_ws, id_start, id_end) = locate_tail_block_id(store, start, line_end_no_eol)?;
+    if id_start != start {
         return None;
     }
     Some((
-        Bounds::new(start, token_end),
-        store.slice_str(Bounds::new(id_start, id_end)),
+        Bounds::new(id_start, id_end),
+        store.slice_str(Bounds::new(id_start + 1, id_end - 1)),
     ))
 }
 
@@ -97,22 +142,8 @@ fn peel_prose_tail(
     let last_line = prose_lines[last_idx];
     let last_end = strip_line_end(store, last_line).min(clean_end);
     let last_start = skip_line_holes(last_line.start, last_end, holes);
-    let id_end = trim_end_spaces_tabs(store, last_start, last_end);
-    if id_end < last_start + 3 || store.byte_at(id_end - 1) != Some(b'#') {
-        return None;
-    }
-    let mut val_start = id_end - 1;
-    while val_start > last_start && store.byte_at(val_start - 1).is_some_and(is_block_id_char) {
-        val_start -= 1;
-    }
-    if val_start == last_start
-        || val_start == id_end - 1
-        || store.byte_at(val_start - 1) != Some(b'#')
-    {
-        return None;
-    }
-    let id_start = val_start - 1;
-    let before_ws = trim_end_spaces_tabs(store, last_start, id_start);
+    let (before_ws, id_start, id_end) = locate_tail_block_id(store, last_start, last_end)?;
+    let val_start = id_start + 1;
     let alone = before_ws == last_start;
     if !alone && before_ws == id_start {
         return None;
@@ -151,8 +182,8 @@ fn peel_prose_tail(
         ElemState {
             rule: RuleId::BLOCK_IDENTIFIER,
             flag: u16::from(alone),
-            word_a: id_bounds.start as u32,
-            word_b: id_bounds.end as u32,
+            word_a: 0,
+            word_b: (id_bounds.end - id_bounds.start) as u32,
             aux: text_slot,
         },
     );
@@ -298,8 +329,8 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
         state: ElemState {
             rule: RuleId::BLOCK_IDENTIFIER,
             flag,
-            word_a: token_bounds.start as u32,
-            word_b: token_bounds.end as u32,
+            word_a: (token_bounds.start - from) as u32,
+            word_b: (token_bounds.end - token_bounds.start) as u32,
             aux: id_slot,
         },
         flow: FlowKind::OneLine,
@@ -450,8 +481,10 @@ fn group_blocks(
 
 fn lower(view: &LowerView<'_>, state: ElemState, _children: Vec<Node>) -> Kind {
     let id = view.aux_text(state.aux).unwrap_or("");
-    let tok_start = (state.word_a as usize).max(view.bounds.start);
-    let tok_end = (state.word_b as usize).max(tok_start).min(view.bounds.end);
+    let tok_start = (view.raw_bounds.start + state.word_a as usize).max(view.bounds.start);
+    let tok_end = (tok_start + state.word_b as usize)
+        .max(tok_start)
+        .min(view.bounds.end);
     Kind::Paragraph {
         content: vec![Node::new(
             Kind::Text {

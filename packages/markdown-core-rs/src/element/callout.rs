@@ -3,11 +3,34 @@
 use crate::ast::{Attributes, Bounds, Kind, Node};
 use crate::contract::{ElemState, Feature, MarkRole, MarkState, Miss, Phase, RecTag, RuleId};
 use crate::kernel::probe::{
-    BlockHooks, BlockProbe, BlockSidecar, BuiltChild, ByteMask, ElemRole, ElementSpec, FlowKind,
-    LowerView, ProbeOutcome, SemanticHooks,
+    BlockHooks, BlockPeerKind, BlockProbe, BlockSidecar, BuiltChild, ByteMask, ElemRole,
+    ElementSpec, FlowKind, LowerView, ProbeOutcome, SemanticHooks, SliceResume, SliceStepOut,
 };
 use crate::util::constant::TAB_SIZE;
 use crate::util::parts::{skip_spaces_tabs, strip_line_end, trim_end_spaces_tabs};
+
+const fn peer_kind(_: ElemState) -> BlockPeerKind {
+    BlockPeerKind::Header
+}
+
+fn shell_of(view: &LowerView<'_>, state: ElemState, _sealed: bool) -> (Kind, u32, bool) {
+    let variant = view.aux_text(state.aux).map(str::to_string);
+    let collapsed = match state.flag & 0x3 {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    };
+    (
+        Kind::Callout {
+            variant,
+            collapsed,
+            title: None,
+            content: Vec::new(),
+        },
+        1,
+        true,
+    )
+}
 
 pub const SPEC: ElementSpec = ElementSpec {
     id: RuleId::CALLOUT_HEADER,
@@ -31,7 +54,14 @@ pub const SPEC: ElementSpec = ElementSpec {
     ],
     after: &[],
     requires: &[RuleId::BLOCK_QUOTE],
-    block: Some(BlockHooks::simple(open, None)),
+    block: Some(BlockHooks {
+        step_slice: Some(step_slice),
+        peer_kind,
+        shell_of: Some(shell_of),
+        can_interrupt_prose: false,
+        peels_inline_tail: true,
+        ..BlockHooks::simple(open, None)
+    }),
     inline: None,
     semantic: SemanticHooks {
         role: ElemRole::BlockSidecar,
@@ -120,7 +150,7 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
     );
     probe.emit_leaf(
         Bounds::new(var_start, var_end),
-        RecTag::LITERAL,
+        RecTag::CONTENT,
         0,
         RuleId::CALLOUT_HEADER.0,
     );
@@ -140,6 +170,30 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
     }
 
     let title_start = skip_spaces_tabs(probe.store, marker_end, line_no_eol);
+    if let Some(cut_at) =
+        probe.pick_slice_cut(title_start, line_no_eol, true, RuleId::CALLOUT_HEADER)
+    {
+        let state = ElemState {
+            rule: RuleId::CALLOUT_HEADER,
+            flag: fold_code | (1 << 2),
+            word_a: 0,
+            word_b: 0,
+            aux: var_slot,
+        };
+        probe.emit_linked_host(Bounds::new(title_start, cut_at), 0, None, (false, true));
+        return ProbeOutcome::ClaimSlice {
+            cut_at,
+            read_to: cut_at,
+            state,
+            flow: FlowKind::ContainerHeader,
+            resume: SliceResume::inline(state),
+            leaf_kept: Some((state, FlowKind::ContainerHeader)),
+            enter_folded: None,
+            closed_cells: 0,
+            row_fresh: false,
+        };
+    }
+
     let peeled = probe.peel_tail_inline_attrs(title_start, line_no_eol, true);
     let host_end = peeled.as_ref().map_or(line_no_eol, |(te, _)| *te);
     let trimmed_end = trim_end_spaces_tabs(probe.store, title_start, host_end);
@@ -166,6 +220,63 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
     }
 }
 
+fn step_slice(probe: &mut BlockProbe<'_, '_>, resume: SliceResume) -> SliceStepOut {
+    let state = resume.state.unwrap_or(ElemState {
+        rule: RuleId::CALLOUT_HEADER,
+        flag: 1 << 2,
+        ..ElemState::default()
+    });
+    let from = probe.cursor.pos();
+    let line_no_eol = strip_line_end(probe.store, probe.line_bounds);
+    if let Some(cut_at) = probe.pick_slice_cut(from, line_no_eol, true, RuleId::CALLOUT_HEADER) {
+        probe.emit_linked_host(Bounds::new(from, cut_at), 0, None, (true, true));
+        return SliceStepOut {
+            slice_end: cut_at,
+            read_to: cut_at,
+            resume: SliceResume::inline(state),
+            leaf_after: Some((state, FlowKind::ContainerHeader)),
+            enter_frame: None,
+            exit_frame: None,
+            exit_sub_frame: None,
+            record_peer: None,
+            is_header: true,
+            check_prose_after: false,
+            closed_cells: 0,
+            row_fresh: false,
+        };
+    }
+
+    let peeled = probe.peel_tail_inline_attrs(from, line_no_eol, true);
+    let host_end = peeled.as_ref().map_or_else(
+        || trim_end_spaces_tabs(probe.store, from, line_no_eol),
+        |(te, _)| *te,
+    );
+    probe.emit_linked_host(
+        Bounds::new(from, host_end.max(from)),
+        0,
+        None,
+        (true, false),
+    );
+    if let Some((_, attr_sink)) = peeled {
+        probe.emit_claim_sink(attr_sink, false);
+    }
+
+    SliceStepOut {
+        slice_end: probe.line_bounds.end,
+        read_to: probe.line_bounds.end,
+        resume: SliceResume::LINE_START,
+        leaf_after: None,
+        enter_frame: None,
+        exit_frame: Some((line_no_eol, state, false)),
+        exit_sub_frame: None,
+        record_peer: Some(state),
+        is_header: true,
+        check_prose_after: false,
+        closed_cells: 0,
+        row_fresh: false,
+    }
+}
+
 fn lower_block(
     view: &LowerView<'_>,
     state: ElemState,
@@ -178,10 +289,10 @@ fn lower_block(
         let title_leaves: Vec<_> = view
             .leaves
             .iter()
-            .filter(|l| !(l.tag == RecTag::LITERAL && l.rule_or_depth == RuleId::CALLOUT_HEADER.0))
+            .filter(|l| !(l.tag == RecTag::CONTENT && l.rule_or_depth == RuleId::CALLOUT_HEADER.0))
             .cloned()
             .collect();
-        view.assemble_inlines_from(&title_leaves, children, true)
+        view.assemble_inline_slice_from(&title_leaves, children)
     } else {
         Vec::new()
     };

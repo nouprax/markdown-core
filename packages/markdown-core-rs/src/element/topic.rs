@@ -169,7 +169,7 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
         max_read = max_read.max((name_end + 1).min(probe.host_bounds.end));
     }
 
-    probe.emit_delimiter(
+    probe.emit_lone_delimiter(
         Bounds::new(pos, name_start),
         MarkRole::Open,
         MarkState::Paired,
@@ -191,7 +191,11 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
 }
 
 fn lower(view: &LowerView<'_>, _state: ElemState, _children: Vec<Node>) -> Kind {
-    Kind::Topic {
-        name: view.content_str(),
-    }
+    let name = if view.whole_in_window {
+        view.content_str()
+    } else {
+        let name_s = (view.actual_bounds.start + 1).min(view.actual_bounds.end);
+        view.slice_in(Bounds::new(name_s, view.actual_bounds.end))
+    };
+    Kind::Topic { name }
 }

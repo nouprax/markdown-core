@@ -36,8 +36,10 @@ pub const SPEC: ElementSpec = ElementSpec {
     requires: &[],
     block: None,
     inline: Some(InlineHooks {
+        is_escape_prefix: true,
         post_text_mode: escape_post_text_mode,
         decode_for_post_text: Some(decode_for_post_text),
+        veto_cut_at: Some(veto_escape_cut),
         ..InlineHooks::simple(scan, None)
     }),
     semantic: SemanticHooks {
@@ -53,6 +55,14 @@ pub const SPEC: ElementSpec = ElementSpec {
         command: None,
     },
 };
+
+const fn veto_escape_cut(
+    _store: &TextStore,
+    _span: (usize, usize, usize),
+    (prev2, prev1, _byte): (u8, u8, u8),
+) -> bool {
+    prev1 == b'\\' || (prev2 == b'\\' && matches!(prev1, b' ' | b'\t'))
+}
 
 fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
     let mut cur = probe.cursor;
@@ -90,13 +100,18 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
         }
     }
 
-    probe.emit_delimiter(
+    probe.emit_lone_delimiter(
         Bounds::new(pos, slash_end),
         MarkRole::Open,
         MarkState::Paired,
         RuleId::CHAR_ESCAPE,
     );
-    probe.emit_content(Bounds::new(slash_end, end), false);
+    probe.emit_leaf(
+        Bounds::new(slash_end, end),
+        crate::contract::RecTag::LITERAL,
+        0,
+        RuleId::CHAR_ESCAPE.0,
+    );
 
     InlineOutcome::Atom {
         next_pos: end,

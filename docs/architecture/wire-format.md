@@ -9,7 +9,11 @@ ABI of `src/ffi.rs`, and one message shape. The message is a projection
 of the [canonical AST contract](../specs/canonical-ast.json): record layouts
 are not listed here because they *are* the contract's kinds, values and
 fields, in the contract's order. Adding a field to a kind changes the wire the
-same way it changes every binding's model.
+same way it changes every binding's model. **MCB4** is an internal,
+co-versioned in-memory contract between `markdown-core-rs` and the bindings
+shipped from the same commit and release; messages are never persisted or
+exchanged across versions, so wire layout refinements travel atomically with
+every binding under the `MCB4` header.
 
 ## Ownership and lifetime
 
@@ -48,6 +52,10 @@ uint8_t *markdown_core_snapshot_tile_nodes_in(const markdown_core_snapshot *snap
 uint64_t markdown_core_snapshot_partner_of(const markdown_core_snapshot *snapshot, uint32_t tile, uint32_t token);
 uint64_t markdown_core_snapshot_container_bounds(const markdown_core_snapshot *snapshot, uint32_t tile, uint16_t depth);
 uint32_t markdown_core_snapshot_unit_at(const markdown_core_snapshot *snapshot, uint32_t offset);
+uint32_t markdown_core_snapshot_cell_column_at(const markdown_core_snapshot *snapshot, uint32_t tile, uint32_t offset);
+uint8_t *markdown_core_snapshot_table_columns(const markdown_core_snapshot *snapshot, uint32_t tile);
+uint8_t *markdown_core_snapshot_part_table_columns(const markdown_core_snapshot *snapshot, uint32_t tile,
+                                                   uint32_t start, uint32_t end);
 ```
 
 `markdown_core_wire_parse` parses `source` and returns one caller-owned
@@ -90,15 +98,17 @@ that names no feature or no base each fail with status `1`, failure `7`.
 session is closed, is read from any thread without a lock on the session, and
 is released on any thread with `markdown_core_snapshot_close`. Its readers
 return the document (status `0`), the text (status `3`), the tokens of one
-tile (status `4`) and the nodes of one tile (status `5`), and answer four
+tile or part (status `4`), the nodes of one tile or part (status `5`) and the
+table column slice of one tile or part (status `6`), and answer five
 questions without a message: the tile at an offset or of a diff's owner
 (`UINT32_MAX` for none), the partner of a token (tile in the upper 32 bits,
 token index in the lower; `UINT64_MAX` for none), the whole of a container
 of a tile's path (start in the upper 32 bits, end in the lower; `UINT64_MAX`
-for none), and the offset in the session's unit of a byte of the UTF-8 text
-(`UINT32_MAX` past the text or inside a character). Offsets in and out are
-in the session's unit, but the byte that `markdown_core_snapshot_unit_at`
-takes.
+for none), the zero-based table column index of a tile at an offset
+(`UINT32_MAX` outside any table row), and the offset in the session's unit of
+a byte of the UTF-8 text (`UINT32_MAX` past the text or inside a character).
+Offsets in and out are in the session's unit, but the byte that
+`markdown_core_snapshot_unit_at` takes.
 
 ## Primitives
 
@@ -132,15 +142,19 @@ a reader that received only a pointer knows where the message ends.
   **post-order**, ending with the `Document`'s record, followed by the
   document's definition tables.
 - Status 2 is a session edit diff: `u64 base_revision`, `u64 new_revision`,
-  `[(Bounds, Bounds)]` committed text edits (old range, new range), and the
-  changed tiles: a `u32` count, then per tile `u64 owner`, `Bool` then the
-  `Bounds` it had when the flag is set (unset: the tile was inserted), `Bool`
-  then, when the flag is set, the `Bounds` it has and the `Bounds` of the part
-  of it that does not read as it did (unset: the tile was removed), and `u8`
-  causes, a bit set: `1` text, `2` structure, `4` reference, `8`
-  container. Tiles are ordered by new position, then old. Every offset is in
-  the session's unit: one of the text before the edit counts in that text,
-  and one of the text after it in the new text.
+  `[(Bounds, Bounds)]` committed text edits (old range, new range), the changed
+  tiles: a `u32` count, then per tile `u64 owner`, `Bool` then the `Bounds` it
+  had when the flag is set (unset: the tile was inserted), `Bool` then, when
+  the flag is set, the `Bounds` it has followed by a `u32` count and `[Bounds]`
+  of the disjoint touched parts of it that do not read as they did (unset: the
+  tile was removed), and `u8` causes, a bit set: `1` text, `2` structure, `4`
+  reference; followed by the changed container shells: a `u32` count, then per
+  container `u64 opener_owner`, `Bounds` of the container in the new text,
+  `u16` depth (little-endian), and `u8` altered shell fields (`1` anchor, `2`
+  attributes, `4` callout, `8` code_info, `16` closed, `32` tight, `64`
+  columns, `128` level). Tiles are ordered by new position, then old. Every
+  offset is in the session's unit: one of the text before the edit counts in
+  that text, and one of the text after it in the new text.
 - Status 3 is a session source text export: one `String`.
 - Status 4 is the tokens of one tile: the tile's `Bounds`, a `u32` count, then
   per token its `Bounds`, `u8` class (`0` content, `1` delimiter, `2` prefix,
@@ -155,17 +169,20 @@ a reader that received only a pointer knows where the message ends.
   order and partition the tile.
 - Status 5 is what one tile, or a part of one, adds to the document: the
   `Bounds` that were read; its path, a `u32` count of heads, outermost first,
-  each written as what it tells beside its node: `u32` slot, `Bool` then the
-  `u32` offset where the node counts one, `Bool` closed (the fence that
-  closes the node is there, or no fence closes such a node), and `Bool` then the
-  opener's `Bounds` and `u32` head node count when the node starts in what
-  was read; `Bool` then the `Bounds` and `String` literal of the lines the
-  tile holds of a fenced block; then the body of a status `0` message: the
-  records, in post-order, of a `Document` whose span is what was read, and
-  its tables. The content of that document is the nodes that were read and,
-  after them, the node of each head in the order of the path, as the record
-  of that node with no node in it. A node's pre-order ordinal among the
+  each written as what it tells beside its node: `u32` slot, `Bool` closed
+  (the fence that closes the node is there, or no fence closes such a node),
+  and `Bool` then the opener's `Bounds` and `u32` head node count when the node
+  starts in what was read; `Bool` then the `Bounds` and `String` literal of the
+  lines the tile holds of a fenced block; then the body of a status `0`
+  message: the records, in post-order, of a `Document` whose span is what was
+  read, and its tables. The content of that document is the nodes that were
+  read and, after them, the node of each head in the order of the path, as the
+  record of that node with no node in it. A node's pre-order ordinal among the
   nodes that were read, which a token's owner names, is its id less 2.
+- Status 6 is the table column slice of one tile or a part of one: `Bool`
+  present (`0` when the queried tile or part is outside any table), and when
+  present `u32` starting zero-based column index followed by `[TableColumn]`
+  (`u32` count and that many `u8` `Flow` ordinals).
 
 The span of a node is a range of the UTF-8 text wherever a node is: in a
 status `0` message and in a status `5` message alike, so that a node of a

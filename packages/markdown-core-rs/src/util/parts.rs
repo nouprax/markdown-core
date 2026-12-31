@@ -7,7 +7,8 @@
 
 use crate::ast::{Attributes, Bounds, Record};
 use crate::contract::{MarkRole, MarkState, Miss};
-use crate::text::{RopeCursor, TextStore};
+use crate::sum::Walk;
+use crate::text::{CloserMask, RopeCursor, TextStore};
 use crate::util::character_reference::decode_at;
 use crate::util::constant::{
     AUTOLINK_DOMAIN_SIZE_MAX, AUTOLINK_SCHEME_SIZE_MAX, LINK_REFERENCE_SIZE_MAX,
@@ -153,12 +154,52 @@ pub fn skip_spaces_tabs(store: &TextStore, mut at: usize, end: usize) -> usize {
     at
 }
 
-/// Trims trailing `' '` and `'\t'` inside `[start, end)`.
-pub fn trim_end_spaces_tabs(store: &TextStore, start: usize, mut end: usize) -> usize {
-    while end > start && matches!(store.byte_at(end - 1), Some(b' ' | b'\t')) {
-        end -= 1;
+/// Trims trailing `' '` and `'\t'` inside `[start, end)` in `O(trimmed + log n)`.
+pub fn trim_end_spaces_tabs(store: &TextStore, start: usize, end: usize) -> usize {
+    let doc_len = store.len_bytes();
+    if end <= start || end > doc_len {
+        return end;
     }
-    end
+    let mut pos = end;
+    while pos > start {
+        let (leaf, base) = store.leaf_at(pos - 1);
+        let hi = (pos - base).min(leaf.len());
+        let lo = start.saturating_sub(base).min(hi);
+        let slice = &leaf[lo..hi];
+        let mut idx = slice.len();
+        while idx > 0 && matches!(slice[idx - 1], b' ' | b'\t') {
+            idx -= 1;
+        }
+        pos = base + lo + idx;
+        if idx > 0 {
+            break;
+        }
+    }
+    pos
+}
+
+/// Trims trailing occurrences of `code` inside `[start, end)` in `O(trimmed + log n)`.
+pub fn trim_end_char_code(store: &TextStore, start: usize, end: usize, code: u8) -> usize {
+    let doc_len = store.len_bytes();
+    if end <= start || end > doc_len {
+        return end;
+    }
+    let mut pos = end;
+    while pos > start {
+        let (leaf, base) = store.leaf_at(pos - 1);
+        let hi = (pos - base).min(leaf.len());
+        let lo = start.saturating_sub(base).min(hi);
+        let slice = &leaf[lo..hi];
+        let mut idx = slice.len();
+        while idx > 0 && slice[idx - 1] == code {
+            idx -= 1;
+        }
+        pos = base + lo + idx;
+        if idx > 0 {
+            break;
+        }
+    }
+    pos
 }
 
 /// Decodes character references (`&amp;`, `&#123;`, `&#x1F;`) and optionally
@@ -221,12 +262,21 @@ fn decode_string_inner(
 
 /// Scans `Content::String` (`CharacterReference` and `CharacterEscape`) delimiter tokens
 /// within `bounds` over a hole-aware [`RopeCursor`].
+/// Sub-string delimiter token produced inside destinations, titles, labels, or fence info strings.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StrMark {
+    pub bounds: Bounds,
+    pub role: MarkRole,
+    pub state: MarkState,
+    pub lone: bool,
+}
+
 pub fn scan_str_delims_cur(
     base_cur: &RopeCursor<'_>,
     bounds: Bounds,
     allow_esc: bool,
     allow_ref: bool,
-) -> Vec<(Bounds, MarkRole, MarkState)> {
+) -> Vec<StrMark> {
     let mut out = Vec::new();
     if (!allow_esc && !allow_ref) || bounds.start >= bounds.end {
         return out;
@@ -241,11 +291,12 @@ pub fn scan_str_delims_cur(
                 break;
             };
             if next.is_ascii_punctuation() {
-                out.push((
-                    Bounds::new(pos, slash_end),
-                    MarkRole::Open,
-                    MarkState::Paired,
-                ));
+                out.push(StrMark {
+                    bounds: Bounds::new(pos, slash_end),
+                    role: MarkRole::Open,
+                    state: MarkState::Paired,
+                    lone: true,
+                });
                 cur.step(1);
             }
             continue;
@@ -316,14 +367,34 @@ pub fn scan_str_delims_cur(
                     .and_then(|s| decode_at(s, 0))
                     .is_some_and(|(_, taken)| taken == len);
                 if valid {
-                    out.push((Bounds::new(pos, amp_end), MarkRole::Open, MarkState::Paired));
+                    out.push(StrMark {
+                        bounds: Bounds::new(pos, amp_end),
+                        role: MarkRole::Open,
+                        state: MarkState::Paired,
+                        lone: false,
+                    });
                     if let Some(nb) = num_bounds {
-                        out.push((nb, MarkRole::Inner, MarkState::Paired));
+                        out.push(StrMark {
+                            bounds: nb,
+                            role: MarkRole::Inner,
+                            state: MarkState::Paired,
+                            lone: false,
+                        });
                     }
                     if let Some(xb) = hex_bounds {
-                        out.push((xb, MarkRole::Inner, MarkState::Paired));
+                        out.push(StrMark {
+                            bounds: xb,
+                            role: MarkRole::Inner,
+                            state: MarkState::Paired,
+                            lone: false,
+                        });
                     }
-                    out.push((sb, MarkRole::Close, MarkState::Paired));
+                    out.push(StrMark {
+                        bounds: sb,
+                        role: MarkRole::Close,
+                        state: MarkState::Paired,
+                        lone: false,
+                    });
                     cur = look;
                     continue;
                 }
@@ -340,7 +411,7 @@ pub struct ParsedAttrs {
     pub anchor: Option<String>,
     pub attrs: Attributes,
     pub end_pos: usize,
-    pub inner_marks: Vec<(usize, MarkRole)>,
+    pub inner_marks: Vec<(usize, MarkRole, bool)>,
 }
 
 const fn is_attr_name_byte(byte: u8) -> bool {
@@ -354,29 +425,120 @@ const fn is_attr_unquoted_byte(byte: u8) -> bool {
     !matches!(byte, b'\t' | b'\n' | b'\r' | b' ' | b'}')
 }
 
-/// Scans `{...}` attributes starting at `start` over a hole-aware [`RopeCursor`].
-///
-/// # Errors
-///
-/// Returns [`Miss`] when `{...}` is unclosed or malformed.
-pub fn scan_attributes_cur(
+trait AttrScanSink {
+    const COLLECT: bool;
+    fn enter_top(&mut self, pos: usize) -> bool;
+    fn allow_quote(&self, quote: u8, after_open: usize) -> bool;
+    fn note_unclosed_quote(&mut self, quote: u8, after_open: usize);
+    fn enter_unquoted(&mut self, val_pos: usize) -> bool;
+    fn finish_unquoted(&mut self, val_pos: usize, end_pos: usize);
+    fn push_mark(&mut self, pos: usize, role: MarkRole, lone: bool);
+    fn push_id(&mut self, token: String);
+    fn push_class(&mut self, token: String);
+    fn push_named(&mut self, name: String, val: String);
+}
+
+#[derive(Default)]
+struct BuildAttrsSink {
+    anchor: Option<String>,
+    classes: Vec<String>,
+    records: Vec<Record>,
+    inner_marks: Vec<(usize, MarkRole, bool)>,
+}
+
+impl BuildAttrsSink {
+    fn into_parsed(mut self, end_pos: usize) -> ParsedAttrs {
+        if self.anchor.as_deref() == Some("") {
+            self.anchor = None;
+        }
+        ParsedAttrs {
+            anchor: self.anchor,
+            attrs: Attributes {
+                classes: self.classes,
+                records: self.records,
+            },
+            end_pos,
+            inner_marks: self.inner_marks,
+        }
+    }
+}
+
+impl AttrScanSink for BuildAttrsSink {
+    const COLLECT: bool = true;
+
+    #[inline]
+    fn enter_top(&mut self, _pos: usize) -> bool {
+        true
+    }
+
+    #[inline]
+    fn allow_quote(&self, _quote: u8, _after_open: usize) -> bool {
+        true
+    }
+
+    #[inline]
+    fn note_unclosed_quote(&mut self, _quote: u8, _after_open: usize) {}
+
+    #[inline]
+    fn enter_unquoted(&mut self, _val_pos: usize) -> bool {
+        true
+    }
+
+    #[inline]
+    fn finish_unquoted(&mut self, _val_pos: usize, _end_pos: usize) {}
+
+    #[inline]
+    fn push_mark(&mut self, pos: usize, role: MarkRole, lone: bool) {
+        self.inner_marks.push((pos, role, lone));
+    }
+
+    #[inline]
+    fn push_id(&mut self, token: String) {
+        self.anchor = Some(token);
+    }
+
+    #[inline]
+    fn push_class(&mut self, token: String) {
+        self.classes.push(token);
+    }
+
+    #[inline]
+    fn push_named(&mut self, name: String, val: String) {
+        if name == "id" {
+            self.anchor = Some(val);
+        } else if name == "class" {
+            for cls in val.split([' ', '\t', '\n', '\u{c}', '\r']) {
+                if !cls.is_empty() {
+                    self.classes.push(cls.to_string());
+                }
+            }
+        } else {
+            self.records.push(Record { name, value: val });
+        }
+    }
+}
+
+fn run_attributes_cur<S: AttrScanSink>(
     base_cur: &RopeCursor<'_>,
     start: usize,
     limit: usize,
     one_line: bool,
-) -> Result<ParsedAttrs, Miss> {
+    require_close_brace: bool,
+    sink: &mut S,
+) -> Result<usize, Miss> {
     let mut cur = base_cur.with_bounds(Bounds::new(start, limit));
-    if cur.peek() != Some(b'{') {
-        return Err(Miss::Refused { at: start });
+    if require_close_brace {
+        if cur.peek() != Some(b'{') {
+            return Err(Miss::Refused { at: start });
+        }
+        cur.step(1);
     }
-    cur.step(1);
-
-    let mut anchor: Option<String> = None;
-    let mut classes: Vec<String> = Vec::new();
-    let mut records: Vec<Record> = Vec::new();
-    let mut inner_marks: Vec<(usize, MarkRole)> = Vec::new();
 
     loop {
+        if !sink.enter_top(cur.pos()) {
+            return Err(Miss::Refused { at: cur.pos() });
+        }
+
         let mut saw_eol = one_line;
         while let Some(b) = cur.peek() {
             if matches!(b, b' ' | b'\t') {
@@ -394,18 +556,17 @@ pub fn scan_attributes_cur(
         }
 
         let Some(byte) = cur.peek() else {
-            return Err(Miss::Exhausted { read_to: cur.pos() });
+            return if require_close_brace {
+                Err(Miss::Exhausted { read_to: cur.pos() })
+            } else {
+                Ok(cur.pos())
+            };
         };
         if byte == b'}' {
-            let end_pos = cur.pos() + 1;
-            if anchor.as_deref() == Some("") {
-                anchor = None;
-            }
-            return Ok(ParsedAttrs {
-                anchor,
-                attrs: Attributes { classes, records },
-                end_pos,
-                inner_marks,
+            return Ok(if require_close_brace {
+                cur.pos() + 1
+            } else {
+                cur.pos()
             });
         }
 
@@ -423,11 +584,13 @@ pub fn scan_attributes_cur(
                 val_end = cur.pos() + 1;
                 cur.step(1);
             }
-            let token = cur.slice_str(Bounds::new(val_start, val_end));
-            if is_id {
-                anchor = Some(token);
-            } else {
-                classes.push(token);
+            if S::COLLECT {
+                let token = cur.slice_str(Bounds::new(val_start, val_end));
+                if is_id {
+                    sink.push_id(token);
+                } else {
+                    sink.push_class(token);
+                }
             }
             continue;
         }
@@ -442,74 +605,111 @@ pub fn scan_attributes_cur(
             name_end = cur.pos() + 1;
             cur.step(1);
         }
-        let name = cur.slice_str(Bounds::new(name_start, name_end));
+        let name = if S::COLLECT {
+            cur.slice_str(Bounds::new(name_start, name_end))
+        } else {
+            String::new()
+        };
 
         let val = match cur.peek() {
+            None if !require_close_brace => {
+                if S::COLLECT {
+                    "true".to_string()
+                } else {
+                    String::new()
+                }
+            }
             None => return Err(Miss::Exhausted { read_to: cur.pos() }),
             Some(b'=') => {
-                inner_marks.push((cur.pos(), MarkRole::Open));
+                if S::COLLECT {
+                    sink.push_mark(cur.pos(), MarkRole::Open, true);
+                }
                 cur.step(1);
                 let val_pos = cur.pos();
-                let mut parsed_quoted: Option<String> = None;
+                let mut matched_quote = false;
+                let mut raw_val = String::new();
                 if let Some(quote @ (b'"' | b'\'')) = cur.peek() {
-                    let mut q_cur = cur;
-                    q_cur.step(1);
-                    let mut raw_val = String::new();
-                    let mut part_start = q_cur.pos();
-                    let mut close_quote_pos: Option<usize> = None;
-                    while let Some(qb) = q_cur.peek() {
-                        if qb == b'\\'
-                            && q_cur.peek_rel(1).is_some_and(|n| n.is_ascii_punctuation())
-                        {
-                            let part_str = q_cur.slice_str(Bounds::new(part_start, q_cur.pos()));
-                            raw_val.push_str(&decode_escaped_str(&part_str, false));
-                            q_cur.step(1);
-                            if let Some(esc) = q_cur.peek() {
-                                raw_val.push(char::from(esc));
+                    if sink.allow_quote(quote, val_pos + 1) {
+                        let mut q_cur = cur;
+                        q_cur.step(1);
+                        let q_start = q_cur.pos();
+                        let mut part_start = q_start;
+                        let mut close_quote_pos: Option<usize> = None;
+                        let mut hit_eol = false;
+                        while let Some(qb) = q_cur.peek() {
+                            if qb == b'\\'
+                                && q_cur.peek_rel(1).is_some_and(|n| n.is_ascii_punctuation())
+                            {
+                                if S::COLLECT {
+                                    let part_str =
+                                        q_cur.slice_str(Bounds::new(part_start, q_cur.pos()));
+                                    raw_val.push_str(&decode_escaped_str(&part_str, false));
+                                }
                                 q_cur.step(1);
-                            }
-                            part_start = q_cur.pos();
-                        } else if qb == quote {
-                            let tail = q_cur.slice_str(Bounds::new(part_start, q_cur.pos()));
-                            raw_val.push_str(&decode_escaped_str(&tail, false));
-                            close_quote_pos = Some(q_cur.pos());
-                            q_cur.step(1);
-                            break;
-                        } else if matches!(qb, b'\n' | b'\r') {
-                            if one_line {
+                                if let Some(esc) = q_cur.peek() {
+                                    if S::COLLECT {
+                                        raw_val.push(char::from(esc));
+                                    }
+                                    q_cur.step(1);
+                                }
+                                part_start = q_cur.pos();
+                            } else if qb == quote {
+                                if S::COLLECT {
+                                    let tail =
+                                        q_cur.slice_str(Bounds::new(part_start, q_cur.pos()));
+                                    raw_val.push_str(&decode_escaped_str(&tail, false));
+                                }
+                                close_quote_pos = Some(q_cur.pos());
+                                q_cur.step(1);
                                 break;
-                            }
-                            let tail = q_cur.slice_str(Bounds::new(part_start, q_cur.pos()));
-                            raw_val.push_str(&decode_escaped_str(&tail, false));
-                            raw_val.push(' ');
-                            if qb == b'\r' && q_cur.peek_rel(1) == Some(b'\n') {
-                                q_cur.step(2);
+                            } else if matches!(qb, b'\n' | b'\r') {
+                                hit_eol = true;
+                                if one_line {
+                                    break;
+                                }
+                                if S::COLLECT {
+                                    let tail =
+                                        q_cur.slice_str(Bounds::new(part_start, q_cur.pos()));
+                                    raw_val.push_str(&decode_escaped_str(&tail, false));
+                                    raw_val.push(' ');
+                                }
+                                if qb == b'\r' && q_cur.peek_rel(1) == Some(b'\n') {
+                                    q_cur.step(2);
+                                } else {
+                                    q_cur.step(1);
+                                }
+                                while matches!(q_cur.peek(), Some(b' ' | b'\t')) {
+                                    q_cur.step(1);
+                                }
+                                if matches!(q_cur.peek(), Some(b'\n' | b'\r')) {
+                                    break;
+                                }
+                                hit_eol = false;
+                                part_start = q_cur.pos();
                             } else {
                                 q_cur.step(1);
                             }
-                            while matches!(q_cur.peek(), Some(b' ' | b'\t')) {
-                                q_cur.step(1);
-                            }
-                            if matches!(q_cur.peek(), Some(b'\n' | b'\r')) {
-                                break;
-                            }
-                            part_start = q_cur.pos();
-                        } else {
-                            q_cur.step(1);
                         }
-                    }
-                    if let Some(cq_pos) = close_quote_pos {
-                        inner_marks.push((val_pos, MarkRole::Open));
-                        inner_marks.push((cq_pos, MarkRole::Close));
-                        cur = q_cur;
-                        parsed_quoted = Some(raw_val);
+                        if let Some(cq_pos) = close_quote_pos {
+                            if S::COLLECT {
+                                sink.push_mark(val_pos, MarkRole::Open, false);
+                                sink.push_mark(cq_pos, MarkRole::Close, false);
+                            }
+                            cur = q_cur;
+                            matched_quote = true;
+                        } else if one_line && !hit_eol {
+                            sink.note_unclosed_quote(quote, q_start);
+                        }
                     }
                 }
 
-                if let Some(qv) = parsed_quoted {
-                    qv
+                if matched_quote {
+                    raw_val
                 } else {
                     cur.advance_to(val_pos);
+                    if !sink.enter_unquoted(val_pos) {
+                        return Err(Miss::Refused { at: val_pos });
+                    }
                     let u_start = cur.pos();
                     let mut u_end = u_start;
                     while cur.peek().is_some_and(is_attr_unquoted_byte) {
@@ -524,27 +724,69 @@ pub fn scan_attributes_cur(
                             cur.step(1);
                         }
                     }
-                    let raw_u = cur.slice_str(Bounds::new(u_start, u_end));
-                    decode_string_inner(&raw_u, true, false, false)
+                    sink.finish_unquoted(val_pos, cur.pos());
+                    if S::COLLECT {
+                        let raw_u = cur.slice_str(Bounds::new(u_start, u_end));
+                        decode_string_inner(&raw_u, true, false, false)
+                    } else {
+                        String::new()
+                    }
                 }
             }
-            Some(b'\t' | b' ' | b'}') => "true".to_string(),
-            Some(b'\n' | b'\r') if !one_line => "true".to_string(),
+            Some(b'\t' | b' ' | b'}') => {
+                if S::COLLECT {
+                    "true".to_string()
+                } else {
+                    String::new()
+                }
+            }
+            Some(b'\n' | b'\r') if !one_line => {
+                if S::COLLECT {
+                    "true".to_string()
+                } else {
+                    String::new()
+                }
+            }
             Some(_) => return Err(Miss::Refused { at: cur.pos() }),
         };
 
-        if name == "id" {
-            anchor = Some(val);
-        } else if name == "class" {
-            for cls in val.split([' ', '\t', '\n', '\u{c}', '\r']) {
-                if !cls.is_empty() {
-                    classes.push(cls.to_string());
-                }
-            }
-        } else {
-            records.push(Record { name, value: val });
+        if S::COLLECT {
+            sink.push_named(name, val);
         }
     }
+}
+
+/// Scans `{...}` attributes starting at `start` over a hole-aware [`RopeCursor`].
+///
+/// # Errors
+///
+/// Returns [`Miss`] when `{...}` is unclosed or malformed.
+pub fn scan_attributes_cur(
+    base_cur: &RopeCursor<'_>,
+    start: usize,
+    limit: usize,
+    one_line: bool,
+) -> Result<ParsedAttrs, Miss> {
+    let mut sink = BuildAttrsSink::default();
+    let end_pos = run_attributes_cur(base_cur, start, limit, one_line, true, &mut sink)?;
+    Ok(sink.into_parsed(end_pos))
+}
+
+/// Scans a token-aligned interior slice `[start, limit)` of an attribute body without requiring
+/// enclosing `{` / `}` braces, sharing the single [`run_attributes_cur`] parser.
+///
+/// # Errors
+///
+/// Returns [`Miss`] if any token in `[start, limit)` is malformed.
+pub fn scan_attributes_slice_cur(
+    base_cur: &RopeCursor<'_>,
+    start: usize,
+    limit: usize,
+    one_line: bool,
+) -> Result<ParsedAttrs, Miss> {
+    let mut sink = BuildAttrsSink::default();
+    let end_pos = run_attributes_cur(base_cur, start, limit, one_line, false, &mut sink)?;
+    Ok(sink.into_parsed(end_pos))
 }
 
 /// Scans `{...}` attributes starting at `start` (`store.byte_at(start) == Some(b'{')`).
@@ -560,6 +802,220 @@ pub fn scan_attributes(
 ) -> Result<ParsedAttrs, Miss> {
     let cur = store.cursor_in(Bounds::new(start, limit));
     scan_attributes_cur(&cur, start, limit, one_line)
+}
+
+struct TailAttrMemo {
+    base: usize,
+    trim_e: usize,
+    dead_top: Vec<u64>,
+    dead_unq: Vec<u64>,
+    no_dquote_from: usize,
+    no_squote_from: usize,
+    seen_top: Vec<usize>,
+    seen_unq: Vec<(usize, usize)>,
+}
+
+impl TailAttrMemo {
+    fn new(base: usize, trim_e: usize) -> Self {
+        let span = trim_e.saturating_sub(base);
+        let words_len = span.div_ceil(64);
+        Self {
+            base,
+            trim_e,
+            dead_top: vec![0u64; words_len],
+            dead_unq: vec![0u64; words_len],
+            no_dquote_from: trim_e,
+            no_squote_from: trim_e,
+            seen_top: Vec::new(),
+            seen_unq: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn bit_is_set(words: &[u64], rel: usize) -> bool {
+        let word_idx = rel >> 6;
+        let bit_idx = rel & 63;
+        words
+            .get(word_idx)
+            .is_some_and(|&w| (w & (1u64 << bit_idx)) != 0)
+    }
+
+    #[inline]
+    fn set_bit(words: &mut [u64], rel: usize) {
+        let word_idx = rel >> 6;
+        let bit_idx = rel & 63;
+        if let Some(slot) = words.get_mut(word_idx) {
+            *slot |= 1u64 << bit_idx;
+        }
+    }
+
+    fn record_dead(&mut self) {
+        for &pos in &self.seen_top {
+            if pos >= self.base && pos < self.trim_e {
+                Self::set_bit(&mut self.dead_top, pos - self.base);
+            }
+        }
+        let hi_cap = self.trim_e;
+        let base = self.base;
+        for &(u_lo, u_hi) in &self.seen_unq {
+            let mut pos = u_lo.max(base);
+            let lim = u_hi.min(hi_cap);
+            while pos < lim {
+                let rel = pos - base;
+                if Self::bit_is_set(&self.dead_unq, rel) {
+                    break;
+                }
+                Self::set_bit(&mut self.dead_unq, rel);
+                pos += 1;
+            }
+        }
+    }
+
+    fn reaches_end(&mut self, base_cur: &RopeCursor<'_>, start: usize) -> bool {
+        self.seen_top.clear();
+        self.seen_unq.clear();
+        if run_attributes_cur(base_cur, start, self.trim_e, true, true, self)
+            .is_ok_and(|end_pos| end_pos == self.trim_e)
+        {
+            return true;
+        }
+        self.record_dead();
+        false
+    }
+}
+
+impl AttrScanSink for TailAttrMemo {
+    const COLLECT: bool = false;
+
+    #[inline]
+    fn enter_top(&mut self, pos: usize) -> bool {
+        if pos >= self.base
+            && pos < self.trim_e
+            && Self::bit_is_set(&self.dead_top, pos - self.base)
+        {
+            return false;
+        }
+        self.seen_top.push(pos);
+        true
+    }
+
+    #[inline]
+    fn allow_quote(&self, quote: u8, after_open: usize) -> bool {
+        let no_quote_from = if quote == b'"' {
+            self.no_dquote_from
+        } else {
+            self.no_squote_from
+        };
+        after_open < no_quote_from
+    }
+
+    #[inline]
+    fn note_unclosed_quote(&mut self, quote: u8, after_open: usize) {
+        if quote == b'"' {
+            self.no_dquote_from = self.no_dquote_from.min(after_open);
+        } else {
+            self.no_squote_from = self.no_squote_from.min(after_open);
+        }
+    }
+
+    #[inline]
+    fn enter_unquoted(&mut self, val_pos: usize) -> bool {
+        !(val_pos >= self.base
+            && val_pos < self.trim_e
+            && Self::bit_is_set(&self.dead_unq, val_pos - self.base))
+    }
+
+    #[inline]
+    fn finish_unquoted(&mut self, val_pos: usize, end_pos: usize) {
+        self.seen_unq.push((val_pos, end_pos));
+    }
+
+    #[inline]
+    fn push_mark(&mut self, _pos: usize, _role: MarkRole, _lone: bool) {}
+
+    #[inline]
+    fn push_id(&mut self, _token: String) {}
+
+    #[inline]
+    fn push_class(&mut self, _token: String) {}
+
+    #[inline]
+    fn push_named(&mut self, _name: String, _val: String) {}
+}
+
+/// Locates the leftmost unescaped `{` in `[floor, line_no_eol)` that opens a valid single-line
+/// `{...}` attribute block ending at `trimmed_end = trim_end_spaces_tabs(store, floor, line_no_eol)`.
+///
+/// Runs in `O(|tail| + log n)` sublinear time when the tail lacks quotes, and in strict
+/// `O(trimmed_end - first_candidate)` worst-case linear time with zero candidate-count caps
+/// across arbitrary quoted or unquoted `{` runs, sharing the single [`run_attributes_cur`] grammar.
+#[must_use]
+pub fn locate_tail_attributes(
+    store: &TextStore,
+    floor: usize,
+    line_no_eol: usize,
+) -> Option<(usize, usize)> {
+    let trim_e = trim_end_spaces_tabs(store, floor, line_no_eol);
+    if trim_e <= floor + 1 || store.byte_at(trim_e - 1) != Some(b'}') {
+        return None;
+    }
+
+    let mut candidates: Vec<usize> = Vec::new();
+    let mut saw_quote_in_tail = false;
+    store.walk_leaves_back(
+        floor,
+        trim_e - 1,
+        CloserMask(CloserMask::OPEN_BRACE),
+        |chunk_start, slice, after_mask| {
+            let mut saw_quote = saw_quote_in_tail || after_mask.has_bit(CloserMask::QUOTE_CHAR);
+            let mut idx = slice.len();
+            while idx > 0 {
+                idx -= 1;
+                let code = slice[idx];
+                if code == b'{' {
+                    let brace_pos = chunk_start + idx;
+                    let mut sl_idx = idx;
+                    while sl_idx > 0 && slice[sl_idx - 1] == b'\\' {
+                        sl_idx -= 1;
+                    }
+                    let local_slashes = idx - sl_idx;
+                    let odd_slashes = if sl_idx > 0 || chunk_start <= floor {
+                        local_slashes % 2 == 1
+                    } else {
+                        let cross_start = trim_end_char_code(store, floor, chunk_start, b'\\');
+                        (local_slashes + (chunk_start - cross_start)) % 2 == 1
+                    };
+                    if !odd_slashes {
+                        candidates.push(brace_pos);
+                        let after_ws_or_start = if brace_pos == floor {
+                            true
+                        } else if idx > 0 {
+                            matches!(slice[idx - 1], b' ' | b'\t')
+                        } else {
+                            matches!(store.byte_at(brace_pos - 1), Some(b' ' | b'\t'))
+                        };
+                        if after_ws_or_start && !saw_quote {
+                            return Walk::Stop;
+                        }
+                    }
+                } else if matches!(code, b'"' | b'\'') {
+                    saw_quote = true;
+                }
+            }
+            saw_quote_in_tail = saw_quote;
+            Walk::Pass
+        },
+    );
+
+    let &base = candidates.last()?;
+    let base_cur = store.cursor_in(Bounds::new(base, trim_e));
+    let mut memo = TailAttrMemo::new(base, trim_e);
+    for &cand in candidates.iter().rev() {
+        if memo.reaches_end(&base_cur, cand) {
+            return Some((cand, trim_e));
+        }
+    }
+    None
 }
 
 const fn is_directive_name_end(byte: Option<u8>) -> bool {
@@ -810,6 +1266,16 @@ pub fn scan_destination_cur(
     Ok((decode_escaped_str(&raw, true), end))
 }
 
+/// Parsed title value, its closing byte offset, the furthest byte inspected (`read_to`),
+/// and whether scanning reached `limit` before falling back to an escaped closing marker.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ParsedTitle {
+    pub value: String,
+    pub end_pos: usize,
+    pub read_to: usize,
+    pub exhausted: bool,
+}
+
 /// Scans a link/definition title (`"..."`, `'...'`, or `(...)`) over a hole-aware [`RopeCursor`],
 /// including `cmark`'s exact fallback (`parts::title::rerun`) to the last escaped closing marker.
 ///
@@ -821,7 +1287,7 @@ pub fn scan_title_cur(
     start: usize,
     limit: usize,
     allow_blank_line: bool,
-) -> Result<(String, usize), Miss> {
+) -> Result<ParsedTitle, Miss> {
     let mut cur = base_cur.with_bounds(Bounds::new(start, limit));
     let Some(open) = cur.peek() else {
         return Err(Miss::Exhausted { read_to: start });
@@ -852,15 +1318,22 @@ pub fn scan_title_cur(
         }
         if b == close {
             let raw = cur.slice_str(Bounds::new(inner_start.min(pos), pos));
-            return Ok((decode_string_inner(&raw, true, true, true), pos + 1));
+            return Ok(ParsedTitle {
+                value: decode_string_inner(&raw, true, true, true),
+                end_pos: pos + 1,
+                read_to: pos + 1,
+                exhausted: false,
+            });
         }
         if open == b'(' && b == b'(' {
             if let Some(esc_close_pos) = last_escaped_close {
                 let raw = cur.slice_str(Bounds::new(inner_start.min(esc_close_pos), esc_close_pos));
-                return Ok((
-                    decode_string_inner(&raw, true, true, true),
-                    esc_close_pos + 1,
-                ));
+                return Ok(ParsedTitle {
+                    value: decode_string_inner(&raw, true, true, true),
+                    end_pos: esc_close_pos + 1,
+                    read_to: pos + 1,
+                    exhausted: false,
+                });
             }
             return Err(Miss::Refused { at: pos });
         }
@@ -878,10 +1351,12 @@ pub fn scan_title_cur(
                 if let Some(esc_close_pos) = last_escaped_close {
                     let raw =
                         cur.slice_str(Bounds::new(inner_start.min(esc_close_pos), esc_close_pos));
-                    return Ok((
-                        decode_string_inner(&raw, true, true, true),
-                        esc_close_pos + 1,
-                    ));
+                    return Ok(ParsedTitle {
+                        value: decode_string_inner(&raw, true, true, true),
+                        end_pos: esc_close_pos + 1,
+                        read_to: look.pos(),
+                        exhausted: false,
+                    });
                 }
                 return Err(Miss::Refused { at: look.pos() });
             }
@@ -892,10 +1367,12 @@ pub fn scan_title_cur(
 
     if let Some(esc_close_pos) = last_escaped_close {
         let raw = cur.slice_str(Bounds::new(inner_start.min(esc_close_pos), esc_close_pos));
-        return Ok((
-            decode_string_inner(&raw, true, true, true),
-            esc_close_pos + 1,
-        ));
+        return Ok(ParsedTitle {
+            value: decode_string_inner(&raw, true, true, true),
+            end_pos: esc_close_pos + 1,
+            read_to: cur.pos(),
+            exhausted: true,
+        });
     }
     Err(Miss::Exhausted { read_to: cur.pos() })
 }
@@ -1159,6 +1636,7 @@ fn finish_email_tail(cur: &mut RopeCursor<'_>, host_end: usize) -> Result<usize,
 pub fn scan_autolink_inner_cur(
     cur: &mut RopeCursor<'_>,
     host_end: usize,
+    find_stop: impl FnOnce(usize, usize) -> Option<(usize, u8)>,
 ) -> Result<(usize, bool), Miss> {
     let Some(first) = cur.peek() else {
         return Err(Miss::Exhausted { read_to: host_end });
@@ -1177,20 +1655,16 @@ pub fn scan_autolink_inner_cur(
             };
             if b == b':' && scheme_len >= 2 {
                 cur.step(1);
-                loop {
-                    let Some(ub) = cur.peek() else {
-                        return Err(Miss::Exhausted { read_to: host_end });
-                    };
-                    if ub == b'>' {
-                        return Ok((cur.pos(), false));
+                return match find_stop(cur.pos(), host_end) {
+                    Some((stop_pos, b'>')) => {
+                        cur.advance_to(stop_pos);
+                        Ok((stop_pos, false))
                     }
-                    if ub <= 0x1F || matches!(ub, b' ' | b'<' | 0x7F) {
-                        return Err(Miss::Refused {
-                            at: (cur.pos() + 1).min(host_end),
-                        });
-                    }
-                    cur.step(1);
-                }
+                    Some((stop_pos, _)) => Err(Miss::Refused {
+                        at: (stop_pos + 1).min(host_end),
+                    }),
+                    None => Err(Miss::Exhausted { read_to: host_end }),
+                };
             }
             if (b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
                 && scheme_len < AUTOLINK_SCHEME_SIZE_MAX
@@ -1226,4 +1700,83 @@ pub fn scan_autolink_inner_cur(
             });
         }
     }
+}
+
+/// True when `pos` lies inside a multi-byte HTML opener or closer (`<!--`, `-->`, `<?`, `?>`,
+/// `<![CDATA[`, `]]>`, or `</name>`).
+#[must_use]
+pub fn veto_html_cut_at(store: &TextStore, from: usize, line_no_eol: usize, pos: usize) -> bool {
+    if pos <= from || pos >= line_no_eol {
+        return false;
+    }
+    let lo = pos.saturating_sub(11).max(from);
+    let hi = (pos + 9).min(line_no_eol);
+    let span = hi - lo;
+    let mut win = [0u8; 20];
+    let (leaf, base) = store.leaf_at(lo);
+    let rel_lo = lo.saturating_sub(base);
+    let slice: &[u8] = if rel_lo + span <= leaf.len() {
+        &leaf[rel_lo..rel_lo + span]
+    } else {
+        let mut len = 0usize;
+        let mut chunks = store.raw_chunks(lo, hi);
+        while let Some(ch) = chunks.next_bytes() {
+            win[len..len + ch.len()].copy_from_slice(ch);
+            len += ch.len();
+        }
+        &win[..len]
+    };
+    let rel_pos = pos - lo;
+    if rel_pos == 0 || rel_pos >= slice.len() {
+        return false;
+    }
+    let prev1 = slice[rel_pos - 1];
+    let cur_b = slice[rel_pos];
+    let prev2 = if rel_pos >= 2 { slice[rel_pos - 2] } else { 0 };
+    let prev3 = if rel_pos >= 3 { slice[rel_pos - 3] } else { 0 };
+    let next1 = if rel_pos + 1 < slice.len() {
+        slice[rel_pos + 1]
+    } else {
+        0
+    };
+    if (prev1 == b'<' && matches!(cur_b, b'!' | b'?' | b'/'))
+        || (prev1 == b'?' && cur_b == b'>')
+        || (cur_b == b'-'
+            && ((prev2 == b'<' && prev1 == b'!' && next1 == b'-')
+                || (prev3 == b'<' && prev2 == b'!' && prev1 == b'-')
+                || (prev1 == b'-' && next1 == b'>')))
+        || (cur_b == b'>' && ((prev2 == b'-' && prev1 == b'-') || (prev2 == b']' && prev1 == b']')))
+        || (prev1 == b']' && cur_b == b']' && next1 == b'>')
+    {
+        return true;
+    }
+    let want_cdata = matches!(cur_b, b'!' | b'[' | b'C' | b'D' | b'A' | b'T');
+    let want_close = cur_b.is_ascii_alphabetic() || cur_b == b'>';
+    if (!want_cdata && !want_close) || !slice[..rel_pos].contains(&b'<') {
+        return false;
+    }
+    if want_cdata && slice.len() >= 9 {
+        let c_lo = rel_pos.saturating_sub(8);
+        let c_hi = (rel_pos - 1).min(slice.len() - 9);
+        let mut s = c_lo;
+        while s <= c_hi {
+            if &slice[s..s + 9] == b"<![CDATA[" {
+                return true;
+            }
+            s += 1;
+        }
+    }
+    if want_close && rel_pos >= 2 {
+        let mut s = 0usize;
+        while s + 1 < rel_pos && lo + s + 2 < line_no_eol {
+            if slice[s] == b'<'
+                && slice[s + 1] == b'/'
+                && slice[s + 2..rel_pos].iter().all(u8::is_ascii_alphabetic)
+            {
+                return true;
+            }
+            s += 1;
+        }
+    }
+    false
 }

@@ -29,6 +29,9 @@ internal object WireDecoder {
         unit: TextUnit,
     ): TileNodes = Reader(message, unit).decodeTile()
 
+    /** Decodes a table column message (`status = 6`) or throws on failure (`status = 1`). */
+    fun decodeTableColumns(message: ByteArray): PartTableColumns? = Reader(message, TextUnit.UTF8).decodeTableColumns()
+
     /** Encodes [edits] into the binary request buffer read by `markdown_core_session_edit`. */
     fun encodeEdits(edits: kotlin.collections.List<Edit>): ByteArray {
         val textArrays =
@@ -144,16 +147,26 @@ internal object WireDecoder {
                     val before = if (u8() != 0) Bounds(u32(), u32()) else null
                     val here = u8() != 0
                     val after = if (here) Bounds(u32(), u32()) else null
-                    val touched = if (here) Bounds(u32(), u32()) else null
+                    val touchedParts = if (here) list { Bounds(u32(), u32()) } else emptyList()
                     val bits = u8()
                     val causes = Cause.entries.filter { bits and (1 shl it.ordinal) != 0 }
-                    TileDelta(owner, before, after, touched, causes.toSet())
+                    TileDelta(owner, before, after, touchedParts, causes.toSet())
+                }
+            val containers =
+                list {
+                    val openerOwner = int()
+                    val whole = Bounds(u32(), u32())
+                    val depth = little(take(2), 2).toInt()
+                    val bits = u8()
+                    val alteredFields = ShellField.entries.filter { bits and (1 shl it.ordinal) != 0 }
+                    ContainerDelta(openerOwner, whole, depth, alteredFields.toSet())
                 }
             return EditDiff(
                 baseRevision = baseRevision,
                 newRevision = newRevision,
                 textEdits = textEdits,
                 tiles = tiles,
+                containers = containers,
             )
         }
 
@@ -161,6 +174,15 @@ internal object WireDecoder {
             offset = STATUS_OFFSET
             if (u8() == FAILURE) throw failure()
             return string()
+        }
+
+        fun decodeTableColumns(): PartTableColumns? {
+            offset = STATUS_OFFSET
+            if (u8() == FAILURE) throw failure()
+            if (u8() == 0) return null
+            val startColumn = count()
+            val columns = list { TableColumn(index(flows)) }
+            return PartTableColumns(startColumn, columns)
         }
 
         fun decodeTokens(): kotlin.collections.List<Token> {
@@ -203,7 +225,6 @@ internal object WireDecoder {
                 list {
                     Head(
                         slot = count(),
-                        offset = optional { count() },
                         closed = u8() != 0,
                         opener = optional { ContainerOpener(bounds(), count()) },
                     )
@@ -216,7 +237,7 @@ internal object WireDecoder {
             val count = content.size - heads.size
             val path =
                 heads.mapIndexed { place, head ->
-                    NodeHead(content[count + place], head.slot, head.offset, head.closed, head.opener)
+                    NodeHead(content[count + place], head.slot, head.closed, head.opener)
                 }
             return TileNodes(bounds, path, content.take(count), piece)
         }
@@ -226,7 +247,6 @@ internal object WireDecoder {
         /** What a head of a path tells beside its node. */
         private class Head(
             val slot: Int,
-            val offset: Int?,
             val closed: Boolean,
             val opener: ContainerOpener?,
         )

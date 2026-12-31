@@ -5,12 +5,12 @@ use crate::contract::{
     ElemState, Feature, MarkRole, MarkState, Miss, Phase, RecTag, RuleId, NONE_LINK,
 };
 use crate::kernel::inline::{
-    ESC_MODE_FORMULA_PAREN, ESC_MODE_FORMULA_SQUARE, ESC_MODE_FORMULA_TWO,
+    ESC_MODE_FORMULA_ONE, ESC_MODE_FORMULA_PAREN, ESC_MODE_FORMULA_SQUARE, ESC_MODE_FORMULA_TWO,
 };
 use crate::kernel::probe::{
-    BlockHooks, BlockProbe, BuiltChild, ByteMask, CommandHooks, ContOutcome, ElemRole, ElementSpec,
-    FlowKind, InlineHooks, InlineOutcome, InlineProbe, LowerView, ProbeOutcome, SemanticHooks,
-    SlotSpec,
+    BlockHooks, BlockPeerKind, BlockProbe, BuiltChild, ByteMask, CommandHooks, ContOutcome,
+    ElemRole, ElementSpec, FlowKind, InlineHooks, InlineOutcome, InlineProbe, LowerView,
+    ProbeOutcome, SemanticHooks, SliceResume, SliceStepOut, SlotSpec,
 };
 use crate::text::{CloserMask, TextStore};
 use crate::util::constant::TAB_SIZE;
@@ -19,6 +19,43 @@ use crate::util::parts::{
 };
 
 const TRIM_WS: &[char] = &[' ', '\t', '\n', '\r'];
+
+const FORMULA_FLOW_KIND: FlowKind = FlowKind::RawLeaf {
+    concrete: true,
+    closer_mask: CloserMask::FORMULA_CLOSE,
+};
+
+const fn flow_peer_kind(state: ElemState) -> BlockPeerKind {
+    BlockPeerKind::RawLines {
+        fenced: true,
+        closed: (state.flag & 1) != 0,
+        closer_mask: CloserMask::FORMULA_CLOSE,
+    }
+}
+
+fn flow_shell_of(_view: &LowerView<'_>, _state: ElemState, sealed: bool) -> (Kind, u32, bool) {
+    (
+        Kind::FormulaBlock {
+            literal: String::new(),
+        },
+        0,
+        sealed,
+    )
+}
+
+fn flow_piece_literal(
+    view: &LowerView<'_>,
+    state: ElemState,
+    has_more_after: bool,
+) -> (Bounds, String) {
+    let closed = (state.flag & 1) != 0;
+    let has_vacant_eof_line = !has_more_after && !closed && (state.flag & (1 << 3)) != 0;
+    (view.bounds, view.fenced_literal(has_vacant_eof_line))
+}
+
+const fn flow_accepts_block_attrs(_: ElemState) -> bool {
+    false
+}
 
 pub const FLOW_SPEC: ElementSpec = ElementSpec {
     id: RuleId::FORMULA_FLOW,
@@ -41,7 +78,16 @@ pub const FLOW_SPEC: ElementSpec = ElementSpec {
     ],
     after: &[],
     requires: &[],
-    block: Some(BlockHooks::simple(open_flow, Some(cont_flow))),
+    block: Some(BlockHooks {
+        step_slice: Some(step_flow_slice),
+        peer_kind: flow_peer_kind,
+        accepts_block_attrs: flow_accepts_block_attrs,
+        shell_of: Some(flow_shell_of),
+        piece_literal: Some(|view, state, has_more| {
+            Some(flow_piece_literal(view, state, has_more))
+        }),
+        ..BlockHooks::simple(open_flow, Some(cont_flow))
+    }),
     inline: None,
     semantic: SemanticHooks {
         lower_block: Some(lower_flow_block),
@@ -194,10 +240,7 @@ fn open_flow(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
             word_b: 0,
             aux: NONE_LINK,
         },
-        flow: FlowKind::RawLeaf {
-            concrete: true,
-            closer_mask: CloserMask::FORMULA_CLOSE,
-        },
+        flow: FORMULA_FLOW_KIND,
     }
 }
 
@@ -208,33 +251,82 @@ fn cont_flow(probe: &mut BlockProbe<'_, '_>, mut state: ElemState) -> ContOutcom
 
     state.flag &= !(1 << 3);
     let c_start = skip_spaces_tabs(probe.store, from, line_no_eol);
-    if let Some((_, c_end)) = match_flow_fence(probe.store, c_start, line_no_eol, Some(form)) {
-        state.flag |= 1;
-        if from < c_start {
+    let closer_end = match probe.store.byte_at(c_start) {
+        Some(b'$') if form == 0 && probe.store.byte_at(c_start + 1) == Some(b'$') => {
+            Some(c_start + 2)
+        }
+        Some(b'\\')
+            if form == 1
+                && probe.store.byte_at(c_start + 1) == Some(b'\\')
+                && probe.store.byte_at(c_start + 2) == Some(b']') =>
+        {
+            Some(c_start + 3)
+        }
+        _ => None,
+    };
+    let mut closer_read_to = from;
+    if let Some(c_end) = closer_end {
+        let first_nb = skip_spaces_tabs(probe.store, c_end, line_no_eol);
+        if first_nb >= line_no_eol {
+            state.flag |= 1;
+            if from < c_start {
+                probe.emit_leaf(
+                    Bounds::new(from, c_start),
+                    RecTag::SPACE,
+                    0,
+                    RuleId::FORMULA_FLOW.0,
+                );
+            }
+            probe.emit_delimiter(
+                Bounds::new(c_start, c_end),
+                MarkRole::Close,
+                MarkState::Paired,
+                RuleId::FORMULA_FLOW,
+            );
+            if c_end < line_no_eol {
+                probe.emit_leaf(
+                    Bounds::new(c_start.max(c_end), line_no_eol),
+                    RecTag::SPACE,
+                    0,
+                    RuleId::FORMULA_FLOW.0,
+                );
+            }
+            return ContOutcome::Close {
+                next_pos: line_no_eol,
+                state,
+            };
+        }
+        closer_read_to = (first_nb + 1).min(line_no_eol);
+    }
+
+    if let Some(cut_at) = probe.pick_slice_cut(from, line_no_eol, false, RuleId::FORMULA_FLOW) {
+        if probe.virt_spaces > 0 {
+            let mut s = " ".repeat(usize::from(probe.virt_spaces));
+            if from < cut_at {
+                s.push_str(&probe.store.slice_str(Bounds::new(from, cut_at)));
+            }
+            probe.emit_decoded(
+                Bounds::new(from, cut_at.max(from)),
+                s,
+                false,
+                RuleId::FORMULA_FLOW,
+            );
+        } else if from < cut_at {
             probe.emit_leaf(
-                Bounds::new(from, c_start),
-                RecTag::SPACE,
+                Bounds::new(from, cut_at),
+                RecTag::CONTENT,
                 0,
                 RuleId::FORMULA_FLOW.0,
             );
         }
-        probe.emit_delimiter(
-            Bounds::new(c_start, c_end),
-            MarkRole::Close,
-            MarkState::Paired,
-            RuleId::FORMULA_FLOW,
-        );
-        if c_end < line_no_eol {
-            probe.emit_leaf(
-                Bounds::new(c_start.max(c_end), line_no_eol),
-                RecTag::SPACE,
-                0,
-                RuleId::FORMULA_FLOW.0,
-            );
-        }
-        return ContOutcome::Close {
-            next_pos: line_no_eol,
+        return ContOutcome::ContinueSlice {
+            cut_at,
+            read_to: cut_at.max(closer_read_to),
             state,
+            resume: SliceResume::raw_line(state),
+            leaf_kept: Some((state, FORMULA_FLOW_KIND)),
+            closed_cells: 0,
+            row_fresh: false,
         };
     }
 
@@ -270,6 +362,69 @@ fn cont_flow(probe: &mut BlockProbe<'_, '_>, mut state: ElemState) -> ContOutcom
     ContOutcome::Continue {
         next_pos: probe.line_bounds.end,
         state,
+    }
+}
+
+fn step_flow_slice(probe: &mut BlockProbe<'_, '_>, resume: SliceResume) -> SliceStepOut {
+    let state = resume.state.unwrap_or(ElemState {
+        rule: RuleId::FORMULA_FLOW,
+        ..ElemState::default()
+    });
+    let from = probe.cursor.pos();
+    let line_no_eol = strip_line_end(probe.store, probe.line_bounds);
+    if let Some(cut_at) = probe.pick_slice_cut(from, line_no_eol, false, RuleId::FORMULA_FLOW) {
+        if from < cut_at {
+            probe.emit_leaf(
+                Bounds::new(from, cut_at),
+                RecTag::CONTENT,
+                0,
+                RuleId::FORMULA_FLOW.0,
+            );
+        }
+        return SliceStepOut {
+            slice_end: cut_at,
+            read_to: cut_at,
+            resume: SliceResume::raw_line(state),
+            leaf_after: Some((state, FORMULA_FLOW_KIND)),
+            enter_frame: None,
+            exit_frame: None,
+            exit_sub_frame: None,
+            record_peer: None,
+            is_header: false,
+            check_prose_after: false,
+            closed_cells: 0,
+            row_fresh: false,
+        };
+    }
+    if from < line_no_eol {
+        probe.emit_leaf(
+            Bounds::new(from, line_no_eol),
+            RecTag::CONTENT,
+            0,
+            RuleId::FORMULA_FLOW.0,
+        );
+    }
+    if line_no_eol < probe.line_bounds.end {
+        probe.emit_leaf(
+            Bounds::new(line_no_eol, probe.line_bounds.end),
+            RecTag::SPACE,
+            3,
+            RuleId::FORMULA_FLOW.0,
+        );
+    }
+    SliceStepOut {
+        slice_end: probe.line_bounds.end,
+        read_to: probe.line_bounds.end,
+        resume: SliceResume::LINE_START,
+        leaf_after: Some((state, FORMULA_FLOW_KIND)),
+        enter_frame: None,
+        exit_frame: None,
+        exit_sub_frame: None,
+        record_peer: None,
+        is_header: false,
+        check_prose_after: false,
+        closed_cells: 0,
+        row_fresh: false,
     }
 }
 
@@ -410,7 +565,12 @@ fn scan_dollar(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
     // Only contiguous unconsumed plain-text `$` bytes immediately before `pos`
     // suppress opening on odd runs (e.g. `$$x$` where `$$` had no closer);
     // dollars already consumed by earlier formulas or escapes are never rescanned.
-    if !probe.prev_plain_dollars.is_multiple_of(2) {
+    let prev_dollars = if probe.prev_plain_run.0 == b'$' {
+        probe.prev_plain_run.1
+    } else {
+        0
+    };
+    if !prev_dollars.is_multiple_of(2) {
         return InlineOutcome::Miss(Miss::Refused {
             at: (pos + 1).min(probe.host_bounds.end),
         });
@@ -488,97 +648,72 @@ fn scan_dollar(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
             read_to: probe.host_bounds.end,
         });
     }
-    let mut prev_byte: Option<u8> = None;
-    let mut body_bytes = 0usize;
-    let mut after_line_break = false;
+    let mut first_body_cur = cur;
+    first_body_cur.step(1);
+    let after_first_body = first_body_cur.pos();
+    if starts_with_tick {
+        if let Some(refused_at) = probe.span_refusal_limit(sub_mode, after_first_body) {
+            return InlineOutcome::Miss(Miss::Refused { at: refused_at });
+        }
+    }
+    let mut search_from = open_end;
 
-    while let Some(b) = cur.peek() {
-        let at = cur.pos();
-        if after_line_break {
-            if matches!(b, b' ' | b'\t') {
-                cur.step(1);
-                continue;
-            }
-            after_line_break = false;
-        }
-        if matches!(b, b'\r' | b'\n') {
-            prev_byte = Some(b'\n');
-            body_bytes += 1;
-            if b == b'\r' && cur.peek_rel(1) == Some(b'\n') {
-                cur.step(2);
-            } else {
-                cur.step(1);
-            }
-            after_line_break = true;
-            continue;
-        }
-        if b == b'\\' {
-            cur.step(1);
-            body_bytes += 1;
-            prev_byte = Some(b'\\');
-            if let Some(next) = cur.peek() {
-                if next.is_ascii_punctuation() {
-                    cur.step(1);
-                    body_bytes += 1;
-                    prev_byte = Some(next);
+    while let Some(cand) = probe.ahead.find_esc_close(
+        search_from,
+        ESC_MODE_FORMULA_ONE,
+        false,
+        probe.host_bounds.end,
+    ) {
+        let at = cand.start;
+        let close_end = cand.end;
+        let prev_b = cur.prev_pos_before(open_end, at).map(|(_, b)| b);
+        let mut after_cur = cur.with_bounds(Bounds::new(close_end, probe.host_bounds.end));
+        let next_after = after_cur.peek();
+        let can_close = prev_b.is_some()
+            && !is_formula_ws(prev_b)
+            && !matches!(next_after, Some(b'$' | b'0'..=b'9'));
+        if can_close {
+            let tick_ok = !starts_with_tick || (at > after_first_body && prev_b == Some(b'`'));
+            if !tick_ok {
+                if prev_b != Some(b'`') {
+                    probe.mark_span_refusal(sub_mode, after_first_body, at + 1, close_end);
                 }
+                return InlineOutcome::Miss(Miss::Refused { at: close_end });
             }
-            continue;
+            let read_to = (close_end + 1).min(probe.host_bounds.end);
+            probe.emit_delimiter(
+                Bounds::new(pos, open_end),
+                MarkRole::Open,
+                MarkState::Paired,
+                RuleId::FORMULA_INLINE,
+            );
+            if open_end < at {
+                probe.emit_content(Bounds::new(open_end, at), false);
+            }
+            probe.emit_delimiter(
+                Bounds::new(at, close_end),
+                MarkRole::Close,
+                MarkState::Paired,
+                RuleId::FORMULA_INLINE,
+            );
+            return InlineOutcome::Atom {
+                next_pos: close_end,
+                read_to,
+                state: ElemState {
+                    rule: RuleId::FORMULA_INLINE,
+                    flag: if starts_with_tick { 4 } else { 0 },
+                    word_a: 0,
+                    word_b: 0,
+                    aux: NONE_LINK,
+                },
+            };
         }
-        if b == b'$' {
-            let next_after = cur.peek_rel(1);
-            let can_close = prev_byte.is_some()
-                && !is_formula_ws(prev_byte)
-                && !matches!(next_after, Some(b'$' | b'0'..=b'9'));
-            if can_close {
-                let tick_ok = !starts_with_tick || (body_bytes > 1 && prev_byte == Some(b'`'));
-                cur.step(1);
-                let close_end = cur.pos();
-                if !tick_ok {
-                    return InlineOutcome::Miss(Miss::Refused { at: close_end });
-                }
-                let read_to = (close_end + 1).min(probe.host_bounds.end);
-                probe.emit_delimiter(
-                    Bounds::new(pos, open_end),
-                    MarkRole::Open,
-                    MarkState::Paired,
-                    RuleId::FORMULA_INLINE,
-                );
-                if open_end < at {
-                    probe.emit_content(Bounds::new(open_end, at), false);
-                }
-                probe.emit_delimiter(
-                    Bounds::new(at, close_end),
-                    MarkRole::Close,
-                    MarkState::Paired,
-                    RuleId::FORMULA_INLINE,
-                );
-                return InlineOutcome::Atom {
-                    next_pos: close_end,
-                    read_to,
-                    state: ElemState {
-                        rule: RuleId::FORMULA_INLINE,
-                        flag: if starts_with_tick { 4 } else { 0 },
-                        word_a: 0,
-                        word_b: 0,
-                        aux: NONE_LINK,
-                    },
-                };
-            }
-            // Skipped `$`: if part of `$$`, consume both `$`s together.
-            if next_after == Some(b'$') {
-                cur.step(2);
-                body_bytes += 2;
-            } else {
-                cur.step(1);
-                body_bytes += 1;
-            }
-            prev_byte = Some(b'$');
-            continue;
+        if next_after == Some(b'$') {
+            after_cur.step(1);
+            search_from = after_cur.pos();
+        } else {
+            search_from = close_end;
         }
-        prev_byte = Some(b);
-        body_bytes += 1;
-        cur.step(1);
     }
 
     probe.mark_mode_barren(sub_mode, open_end);
@@ -589,11 +724,22 @@ fn scan_dollar(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
 
 fn lower_inline(view: &LowerView<'_>, state: ElemState, _children: Vec<Node>) -> Kind {
     let mut body = view.raw_inline_literal(false, true, true);
+    let has_open = view.bounds.start == view.actual_bounds.start;
+    let has_close = view.bounds.end == view.actual_bounds.end;
     let mode = match state.flag {
         0 => Placement::Embedded,
         4 => {
-            if body.len() > 1 && body.starts_with('`') && body.ends_with('`') {
-                body = body[1..body.len() - 1].to_string();
+            if view.whole_in_window {
+                if body.len() > 1 && body.starts_with('`') && body.ends_with('`') {
+                    body = body[1..body.len() - 1].to_string();
+                }
+            } else {
+                if has_open && body.starts_with('`') {
+                    body.remove(0);
+                }
+                if has_close && body.ends_with('`') {
+                    body.pop();
+                }
             }
             Placement::Embedded
         }
@@ -607,7 +753,15 @@ fn lower_inline(view: &LowerView<'_>, state: ElemState, _children: Vec<Node>) ->
             Placement::Standalone
         }
     };
-    formula_whole(&mut body);
+    if view.whole_in_window {
+        formula_whole(&mut body);
+    } else {
+        let delim_len = match state.flag {
+            0 => 1,
+            _ => 2,
+        };
+        view.trim_clipped_outer_pad(&mut body, delim_len, true);
+    }
     Kind::Formula {
         mode,
         literal: body,

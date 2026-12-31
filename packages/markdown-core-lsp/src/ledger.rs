@@ -12,7 +12,7 @@
 
 use crate::facts::{derive, Facts};
 use markdown_core::ast::Bounds;
-use markdown_core::session::{EditDiff, OwnerId, Snapshot};
+use markdown_core::session::{CommittedEdit, EditDiff, OwnerId, ShellField, Snapshot};
 use std::collections::{HashMap, HashSet};
 
 /// The facts of one part of a tile.
@@ -275,7 +275,9 @@ impl Ledger {
     /// Bring the ledger from the snapshot `diff` starts at to `snapshot`,
     /// where it ends.
     pub fn apply(&mut self, snapshot: &Snapshot, diff: &EditDiff) {
+        let mut refreshed = HashSet::with_capacity(diff.tiles.len());
         for delta in &diff.tiles {
+            refreshed.insert(delta.owner);
             let Some(after) = delta.after else {
                 self.take(delta.owner);
                 continue;
@@ -284,22 +286,43 @@ impl Ledger {
                 .tile_index_of(delta.owner)
                 .expect("a tile of the diff is in the snapshot");
             let parts = self.take(delta.owner);
-            let parts = match (delta.before, delta.touched) {
-                (Some(before), Some(touched)) => {
-                    let head = touched.start - after.start;
-                    let tail = after.end - touched.end;
-                    let old_tail = (before.end - before.start) - tail;
-                    // Parts that end at or before `touched` are kept, and so
-                    // are those that start in the unchanged tail: those move
-                    // with the tile's end, as they hold no start.
-                    let steps = &mut self.steps;
-                    let (left, rest) = split(parts.root, 0, &|_, end| end <= head, steps);
-                    let (_, right) = split(rest, bytes(&left), &|start, _| start < old_tail, steps);
-                    self.fill(snapshot, tile, left, right)
-                }
+            let parts = match delta.before {
+                Some(before) if !delta.touched_parts.is_empty() => self.refill_touched(
+                    snapshot,
+                    tile,
+                    before,
+                    after,
+                    &delta.touched_parts,
+                    &diff.text_edits,
+                    parts,
+                ),
+                Some(before) if (before.end - before.start) == (after.end - after.start) => parts,
                 _ => self.fill(snapshot, tile, None, None),
             };
             self.put(delta.owner, parts);
+        }
+
+        for container in &diff.containers {
+            if !container.altered_fields.has(ShellField::Level) {
+                continue;
+            }
+            if let Some(first_tile) = snapshot.tile_at_byte(container.bounds.start) {
+                for tile in first_tile..snapshot.tile_count() {
+                    let Some(bounds) = snapshot.tile_bounds_at(tile) else {
+                        break;
+                    };
+                    if bounds.start >= container.bounds.end {
+                        break;
+                    }
+                    let owner = snapshot.tile_owner_at(tile).expect("a tile has an owner");
+                    if !refreshed.insert(owner) {
+                        continue;
+                    }
+                    let _ = self.take(owner);
+                    let parts = self.fill(snapshot, tile, None, None);
+                    self.put(owner, parts);
+                }
+            }
         }
     }
 
@@ -337,6 +360,95 @@ impl Ledger {
             }
         }
         self.tiles.insert(owner, parts);
+    }
+
+    /// Preserves every kept treap subtree inside `after \ touched_parts` in `O(k log P)`
+    /// and reads only the `k` touched gaps.
+    #[allow(clippy::too_many_arguments)]
+    fn refill_touched(
+        &mut self,
+        snapshot: &Snapshot,
+        tile: usize,
+        before: Bounds,
+        after: Bounds,
+        touched_parts: &[Bounds],
+        edits: &[CommittedEdit],
+        parts: Parts,
+    ) -> Parts {
+        let old_len = before.end - before.start;
+        let new_len = after.end - after.start;
+        let mut rem_old = parts.root;
+        let mut old_cur = 0usize;
+        let mut kept_runs: Vec<(usize, Tree)> = Vec::with_capacity(touched_parts.len() + 1);
+
+        let mut u_start = after.start;
+        for next_end in touched_parts
+            .iter()
+            .map(|b| (b.start, Some(b.end)))
+            .chain(std::iter::once((after.end, None)))
+        {
+            let (u_end, next_u_start) = next_end;
+            if u_start < u_end {
+                let old_abs_s = unshift_untouched(edits, u_start);
+                let old_rel_s = old_abs_s.saturating_sub(before.start).min(old_len);
+                let old_rel_e = (old_rel_s + (u_end - u_start)).min(old_len);
+                if old_cur < old_rel_s {
+                    let (dropped, rest) = split(
+                        rem_old,
+                        old_cur,
+                        &|start, _| start < old_rel_s,
+                        &mut self.steps,
+                    );
+                    old_cur += bytes(&dropped);
+                    rem_old = rest;
+                }
+                if old_cur < old_rel_e {
+                    let (kept, rest) = split(
+                        rem_old,
+                        old_cur,
+                        &|_, end| end <= old_rel_e,
+                        &mut self.steps,
+                    );
+                    if kept.is_some() {
+                        let new_rel_s = (u_start - after.start) + (old_cur - old_rel_s);
+                        old_cur += bytes(&kept);
+                        kept_runs.push((new_rel_s, kept));
+                    }
+                    rem_old = rest;
+                }
+            }
+            if let Some(ns) = next_u_start {
+                u_start = ns;
+            }
+        }
+
+        let mut acc: Tree = None;
+        for (gap_start, right_opt) in kept_runs
+            .into_iter()
+            .map(|(s, t)| (s, Some(t)))
+            .chain(std::iter::once((new_len, None)))
+        {
+            while bytes(&acc) < gap_start {
+                let at = bytes(&acc);
+                let (start, part) = self.read(snapshot, tile, after.start, at);
+                debug_assert_eq!(start, at, "a part read at a kept border starts there");
+                self.seed = self.seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                acc = merge(
+                    acc,
+                    Some(Node::leaf(part, mixed(self.seed))),
+                    &mut self.steps,
+                );
+            }
+            if let Some(mut right) = right_opt {
+                let end = bytes(&acc);
+                if end > gap_start {
+                    right = split(right, gap_start, &|from, _| from < end, &mut self.steps).1;
+                }
+                acc = merge(acc, right, &mut self.steps);
+            }
+        }
+        debug_assert_eq!(bytes(&acc), new_len, "the parts partition the tile");
+        Parts { root: acc }
     }
 
     /// The parts of tile `tile`: `left`, which starts the tile, then the
@@ -404,4 +516,18 @@ fn mixed(seed: u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
+}
+
+fn unshift_untouched(edits: &[CommittedEdit], new_pos: usize) -> usize {
+    let mut old_total: usize = 0;
+    let mut new_total: usize = 0;
+    for edit in edits {
+        if edit.new_range.end <= new_pos {
+            old_total += edit.old_range.end - edit.old_range.start;
+            new_total += edit.new_range.end - edit.new_range.start;
+        } else {
+            break;
+        }
+    }
+    new_pos.saturating_sub(new_total) + old_total
 }

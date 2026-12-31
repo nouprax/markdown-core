@@ -57,6 +57,8 @@ const ROW_SAME: u32 = {
     }
     turns
 };
+/// The turns of a dead stretch: each place ends in [`ROW_DEAD`].
+const ROW_ALL_DEAD: u32 = 0x00FF_FFFF;
 
 /// Where a delimiter row is after `byte`, from `place`.
 const fn row_turn(place: u32, byte: u8) -> u32 {
@@ -114,7 +116,9 @@ impl RowScan {
         let mut marks = 0usize;
         let mut kept = false;
         for byte in slice {
-            out.turns = turned(out.turns, ROW_TURNS[usize::from(*byte)]);
+            if out.turns != ROW_ALL_DEAD {
+                out.turns = turned(out.turns, ROW_TURNS[usize::from(*byte)]);
+            }
             if !matches!(byte, b'\t' | b' ') {
                 let mark = if *byte == b'|' && !kept {
                     out.pipes += 1;
@@ -199,6 +203,18 @@ impl RowScan {
         self.lone && self.first == Mark::Pipe
     }
 
+    /// Count of unescaped pipes in the stretch.
+    #[must_use]
+    pub const fn pipes(&self) -> u32 {
+        self.pipes
+    }
+
+    /// First and last byte of the stretch when non-vacant.
+    #[must_use]
+    pub const fn ends(&self) -> Option<(u8, u8)> {
+        self.ends
+    }
+
     /// How much cells the stretch has as the delimiter row of a table,
     /// when it is one: cells of `-` with an optional `:` at either end,
     /// between pipes, with a pipe or a colon in the row.
@@ -216,6 +232,9 @@ impl RowScan {
 
 /// The turns of a stretch and then the turns `right` of the next.
 const fn turned(left: u32, right: u32) -> u32 {
+    if left == ROW_ALL_DEAD || right == ROW_ALL_DEAD {
+        return ROW_ALL_DEAD;
+    }
     let mut out = 0;
     let mut place = 0;
     while place < 8 {

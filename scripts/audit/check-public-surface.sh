@@ -14,8 +14,8 @@ fail() {
 # unreviewed surface.
 abi_header=packages/markdown-core-rs/include/markdown_core_wire.h
 abi_source=packages/markdown-core-rs/src/ffi.rs
-declared=$(sed -n -E 's/^[a-z_0-9]+ \*?(markdown_core_[a-z_0-9]+)\(.*/\1/p' "$abi_header" | sort)
-exported=$(sed -n -E 's/^pub (unsafe )?extern "C" fn (markdown_core_[a-z_0-9]+)\(.*/\2/p' "$abi_source" | sort)
+declared=$(sed -n -E 's/^[a-z_0-9]+ \*?(markdown_core_[a-z_0-9]+)\(.*/\1/p' "$abi_header" | LC_ALL=C sort)
+exported=$(sed -n -E 's/^pub (unsafe )?extern "C" fn (markdown_core_[a-z_0-9]+)\(.*/\2/p' "$abi_source" | LC_ALL=C sort)
 expected=$(printf '%s\n' \
     markdown_core_alloc \
     markdown_core_release \
@@ -28,11 +28,14 @@ expected=$(printf '%s\n' \
     markdown_core_session_set_profile \
     markdown_core_session_snapshot \
     markdown_core_session_text \
+    markdown_core_snapshot_cell_column_at \
     markdown_core_snapshot_close \
     markdown_core_snapshot_container_bounds \
     markdown_core_snapshot_document \
+    markdown_core_snapshot_part_table_columns \
     markdown_core_snapshot_partner_of \
     markdown_core_snapshot_revision \
+    markdown_core_snapshot_table_columns \
     markdown_core_snapshot_text \
     markdown_core_snapshot_tile_at \
     markdown_core_snapshot_tile_count \

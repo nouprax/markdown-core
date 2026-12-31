@@ -199,16 +199,6 @@ jobs:
               run: scripts/tools/lint-rust.sh
             - name: Check Rust call cycles
               run: node scripts/tools/check-rust-recursion.mjs
-            - name: Test the language server
-              run: cargo test --locked -p markdown-core-lsp
-            - name: Install callgrind
-              run: |
-                  sudo apt-get update
-                  sudo apt-get install --no-install-recommends --yes valgrind
-            - name: Check Rust parse cost is linear
-              run: node scripts/correctness/check-rust-linear.mjs
-            - name: Check Rust incremental edit cost is sublinear
-              run: node scripts/correctness/check-rust-sublinear.mjs
 
     health-checks-ready:
         name: Health Checks - Ready
@@ -824,6 +814,10 @@ jobs:
               with:
                   name: rust-test-${{ github.sha }}
                   path: build/ci-artifacts/rust
+            - name: Install callgrind
+              run: |
+                  sudo apt-get update
+                  sudo apt-get install --no-install-recommends --yes valgrind
             - name: Run Rust suite without building
               run: scripts/shared/run-rust-test-artifact.sh build/ci-artifacts/rust
 

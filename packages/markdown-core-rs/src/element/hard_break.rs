@@ -33,6 +33,7 @@ pub const SPEC: ElementSpec = ElementSpec {
     block: None,
     inline: Some(InlineHooks {
         is_word_break: true,
+        is_escape_prefix: true,
         ..InlineHooks::simple(scan, None)
     }),
     semantic: SemanticHooks {
@@ -60,8 +61,9 @@ pub const SPACE_SPEC: ElementSpec = ElementSpec {
     requires: &[],
     block: None,
     inline: Some(InlineHooks {
+        is_word_break: true,
         is_tail_space_break: true,
-        ..InlineHooks::simple(scan_space_stub, None)
+        ..InlineHooks::simple(scan_space, None)
     }),
     semantic: SemanticHooks {
         role: ElemRole::Inline,
@@ -77,10 +79,60 @@ pub const SPACE_SPEC: ElementSpec = ElementSpec {
     },
 };
 
-fn scan_space_stub(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
-    InlineOutcome::Miss(Miss::Refused {
-        at: probe.cursor.pos(),
-    })
+fn scan_space(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
+    let mut cur = probe.cursor;
+    let ws_start = cur.pos();
+    let mut tail_spaces = 0usize;
+    while cur.pos() < probe.host_bounds.end {
+        match cur.peek() {
+            Some(b' ') => {
+                tail_spaces += 1;
+                cur.step(1);
+            }
+            Some(b'\t') => {
+                tail_spaces = 0;
+                cur.step(1);
+            }
+            _ => break,
+        }
+    }
+    let ws_end = cur.pos();
+    let Some(next) = cur.peek() else {
+        return InlineOutcome::Miss(Miss::Exhausted {
+            read_to: probe.host_bounds.end,
+        });
+    };
+    if next != b'\n' && next != b'\r' {
+        return InlineOutcome::Miss(Miss::Refused {
+            at: (ws_end + 1).min(probe.host_bounds.end),
+        });
+    }
+    if next == b'\r' && cur.peek_rel(1) == Some(b'\n') {
+        cur.step(2);
+    } else {
+        cur.step(1);
+    }
+    let eol_end = cur.pos().min(probe.host_bounds.end);
+    if tail_spaces < 2 {
+        return InlineOutcome::Miss(Miss::Refused { at: eol_end });
+    }
+    probe.emit_lone_delimiter(
+        Bounds::new(ws_start, ws_end),
+        MarkRole::Open,
+        MarkState::Paired,
+        RuleId::HARD_BREAK_SPACE,
+    );
+    InlineOutcome::Atom {
+        next_pos: ws_end,
+        read_to: eol_end,
+        state: ElemState {
+            rule: RuleId::HARD_BREAK_SPACE,
+            flag: 0,
+            word_a: 0,
+            word_b: 0,
+            aux: NONE_LINK,
+        },
+    }
 }
 
 fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
@@ -112,7 +164,7 @@ fn scan(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
 
     let slash_end = (pos + 1).min(probe.host_bounds.end);
     let end = (pos + len).min(probe.host_bounds.end);
-    probe.emit_delimiter(
+    probe.emit_lone_delimiter(
         Bounds::new(pos, slash_end),
         MarkRole::Open,
         MarkState::Paired,

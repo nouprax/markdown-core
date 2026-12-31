@@ -50,6 +50,9 @@ export interface NativeExports extends WebAssembly.Exports {
     markdown_core_snapshot_tile_nodes_in(held: number, tile: number, start: number, end: number): number;
     markdown_core_snapshot_partner_of(held: number, tile: number, token: number): bigint;
     markdown_core_snapshot_container_bounds(held: number, tile: number, depth: number): bigint;
+    markdown_core_snapshot_cell_column_at(held: number, tile: number, offset: number): number;
+    markdown_core_snapshot_table_columns(held: number, tile: number): number;
+    markdown_core_snapshot_part_table_columns(held: number, tile: number, start: number, end: number): number;
 }
 
 const wasmURL = new URL("../markdown-core.wasm", import.meta.url);

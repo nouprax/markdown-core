@@ -15,11 +15,7 @@ const MOST: usize = 4 * 1024;
 /// Shapes whose first place (`fraction` 0) is in a gap of the core's diff
 /// (`docs/architecture/language-server.md` §6): typing there lists more
 /// than a part, so the server reads more.
-const GAPS: &[(&str, &str)] = &[
-    // G8: the info string is a field of the code block that every line of
-    // it shows: an edit in it lists each line.
-    ("fenced-code", "G8"),
-];
+const GAPS: &[(&str, &str)] = &[];
 
 /// A byte between two letters at or after `fraction` of `text` (the first
 /// such byte when none is after it).

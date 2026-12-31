@@ -4,20 +4,22 @@ use crate::ast::{note_end, Attributes, Bounds, Destination, Kind, Mode, Node, No
 use crate::contract::{
     DefKey, ElemState, Feature, MarkRole, MarkState, Miss, Phase, RecTag, RuleId, NONE_LINK,
 };
+use crate::kernel::inline::{ESC_MODE_QUOTE_DOUBLE, ESC_MODE_QUOTE_ONE};
 use crate::kernel::pair::{
-    BRA_GROUP_FOOTNOTE, BRA_GROUP_IMAGE, BRA_GROUP_LINK, BRA_GROUP_NOTE, PAIR_WALLS_LABEL,
+    BRA_GROUP_FOOTNOTE, BRA_GROUP_IMAGE, BRA_GROUP_LINK, BRA_GROUP_NOTE, PAIR_AFTER_FUSABLE_ATOM,
+    PAIR_WALLS_LABEL,
 };
 use crate::kernel::probe::{
     attach_attrs_to_node, BuiltChild, ByteMask, CommandHooks, DraftEvent, ElemRole, ElementSpec,
     InlineHooks, InlineNodeAction, InlineOutcome, InlineProbe, LowerView, PairCheck, PairToken,
-    PairVerdict, PostTextMode, SemanticHooks, SlotSpec,
+    PairVerdict, PostTextMode, SemanticHooks, SlotSpec, SpanAhead, UnresolvedRefHooks,
 };
 use crate::text::RopeCursor;
-use crate::util::classes::normalize_label;
+use crate::util::classes::{normalize_label, shortest_label};
 use crate::util::constant::LINK_REFERENCE_SIZE_MAX;
 use crate::util::parts::{
-    extract_label_dimensions, scan_attributes_cur, scan_destination_cur, scan_link_label_cur,
-    scan_str_delims_cur, scan_title_cur, PipeMode,
+    decode_escaped_str, extract_label_dimensions, scan_attributes_cur, scan_destination_cur,
+    scan_link_label_cur, scan_str_delims_cur, scan_title_cur, PipeMode,
 };
 
 const fn transparent_post_text_mode(_: ElemState) -> PostTextMode {
@@ -95,6 +97,16 @@ pub const FOOTNOTE_CALL_SPEC: ElementSpec = ElementSpec {
     },
 };
 
+fn bracket_ref_def(state: ElemState, texts: &[Box<str>]) -> Option<DefKey> {
+    if (state.flag & 0xFF) == 1 && state.aux != NONE_LINK {
+        texts
+            .get(state.aux as usize)
+            .map(|s| DefKey::LinkRef(s.to_string()))
+    } else {
+        None
+    }
+}
+
 pub const IMAGE_START_SPEC: ElementSpec = ElementSpec {
     id: RuleId::IMAGE_START,
     name: "image_start",
@@ -108,6 +120,7 @@ pub const IMAGE_START_SPEC: ElementSpec = ElementSpec {
     inline: Some(InlineHooks {
         attaches_inline_attrs: crate::kernel::probe::accepts_inline_attrs,
         post_text_mode: link_post_text_mode,
+        ref_def_of_state: Some(bracket_ref_def),
         ..InlineHooks::simple(scan_image_open, None)
     }),
     semantic: SemanticHooks {
@@ -127,6 +140,56 @@ pub const IMAGE_START_SPEC: ElementSpec = ElementSpec {
     },
 };
 
+const fn veto_bracket_cut(
+    _store: &crate::text::TextStore,
+    _span: (usize, usize, usize),
+    (_prev2, prev1, byte): (u8, u8, u8),
+) -> bool {
+    (matches!(prev1, b' ' | b'\t') && byte == b'[')
+        || matches!((prev1, byte), (b'!' | b'^', b'[') | (b'[', b'^'))
+}
+
+fn definable_label(text: &str, skip_indent: bool, allow_blank: bool) -> bool {
+    let (mut escaped, mut count, mut blank) = (false, 0, true);
+    let (mut line, mut lead, mut before) = (None, false, '\0');
+    for c in text.chars() {
+        if !escaped && matches!(c, '[' | ']') {
+            return false;
+        }
+        match c {
+            '\n' if before == '\r' => {}
+            '\n' | '\r' if line == Some(true) => return false,
+            '\n' | '\r' => {
+                (line, lead) = (Some(true), true);
+                count += usize::from(!skip_indent);
+            }
+            ' ' | '\t' if lead => {}
+            ' ' | '\t' => count += 1,
+            _ => {
+                (line, lead, blank) = (Some(false), false, false);
+                count += 1;
+            }
+        }
+        before = c;
+        escaped = !escaped && c == '\\';
+        if count > LINK_REFERENCE_SIZE_MAX {
+            return false;
+        }
+    }
+    (allow_blank || !blank) && !escaped
+}
+
+fn format_ref_label(text: &str, skip_indent: bool, caret: bool) -> Option<String> {
+    if !definable_label(text, skip_indent, caret) {
+        return None;
+    }
+    let norm = normalize_label(text);
+    if !caret {
+        return Some(norm);
+    }
+    (shortest_label(&norm) < LINK_REFERENCE_SIZE_MAX).then(|| format!("^{norm}"))
+}
+
 pub const LINK_START_SPEC: ElementSpec = ElementSpec {
     id: RuleId::LINK_START,
     name: "link_start",
@@ -140,6 +203,15 @@ pub const LINK_START_SPEC: ElementSpec = ElementSpec {
     inline: Some(InlineHooks {
         forms_link: true,
         attaches_inline_attrs: crate::kernel::probe::accepts_inline_attrs,
+        veto_cut_at: Some(veto_bracket_cut),
+        ref_def_of_state: Some(bracket_ref_def),
+        unresolved_ref: Some(UnresolvedRefHooks {
+            open_code: b'[',
+            close_code: b']',
+            escape_code: b'\\',
+            max_chars: LINK_REFERENCE_SIZE_MAX,
+            format_ref_label,
+        }),
         ..InlineHooks::simple(scan_link_open, None)
     }),
     semantic: SemanticHooks {
@@ -288,27 +360,30 @@ fn scan_footnote_call_open(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
 fn scan_image_open(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
     let mut cur = probe.cursor;
     let pos = cur.pos();
-    if cur.peek() == Some(b'!') && cur.peek_rel(1) == Some(b'[') {
-        if cur.peek_rel(2) == Some(b'^') {
-            return InlineOutcome::Miss(Miss::Refused {
-                at: (pos + 3).min(probe.host_bounds.end),
-            });
+    if cur.peek() == Some(b'!') {
+        probe.note_partial((pos + 1).min(probe.host_bounds.end));
+        if cur.peek_rel(1) == Some(b'[') {
+            if cur.peek_rel(2) == Some(b'^') {
+                return InlineOutcome::Miss(Miss::Refused {
+                    at: (pos + 3).min(probe.host_bounds.end),
+                });
+            }
+            cur.step(2);
+            let end = cur.pos();
+            let read_to = (end + 1).min(probe.host_bounds.end);
+            return InlineOutcome::Candidate {
+                next_pos: end,
+                read_to,
+                token: PairToken {
+                    rule: RuleId::IMAGE_START,
+                    group: BRA_GROUP_IMAGE,
+                    can_open: true,
+                    can_close: false,
+                    run_len: 2,
+                    flag: 0,
+                },
+            };
         }
-        cur.step(2);
-        let end = cur.pos();
-        let read_to = (end + 1).min(probe.host_bounds.end);
-        return InlineOutcome::Candidate {
-            next_pos: end,
-            read_to,
-            token: PairToken {
-                rule: RuleId::IMAGE_START,
-                group: BRA_GROUP_IMAGE,
-                can_open: true,
-                can_close: false,
-                run_len: 2,
-                flag: 0,
-            },
-        };
     }
     let miss = if cur.left() < 2 {
         Miss::Exhausted {
@@ -370,34 +445,21 @@ fn scan_label_end(probe: &mut InlineProbe<'_, '_>) -> InlineOutcome {
     })
 }
 
-fn has_non_blank_note_cur(base_cur: &RopeCursor<'_>, bounds: Bounds) -> bool {
+fn extract_norm_label_cur(
+    open_cur: &RopeCursor<'_>,
+    bounds: Bounds,
+    for_footnote: bool,
+) -> (Option<String>, bool, usize) {
     if bounds.start >= bounds.end {
-        return false;
+        return (for_footnote.then(String::new), false, bounds.start);
     }
-    let mut cur = base_cur.with_bounds(bounds);
-    while let Some(b) = cur.peek() {
-        if !matches!(b, b' ' | b'\t') {
-            return true;
-        }
-        cur.step(1);
-    }
-    false
-}
-
-fn extract_norm_label_cur(base_cur: &RopeCursor<'_>, bounds: Bounds) -> Option<String> {
-    if bounds.start >= bounds.end {
-        return None;
-    }
-    if bounds.end - bounds.start > LINK_REFERENCE_SIZE_MAX * 4
-        && base_cur.store().line_end_from(bounds.start) >= bounds.end
-    {
-        return None;
-    }
-    let mut cur = base_cur.with_bounds(bounds);
+    let mut cur = open_cur.with_bounds(bounds);
     let mut cleaned = Vec::with_capacity((bounds.end - bounds.start).min(256));
     let mut scalars = 0usize;
     let mut has_ink = false;
     let mut after_eol = false;
+    let mut escaped = false;
+    let mut has_open_bra = false;
     while let Some(b) = cur.peek() {
         if after_eol {
             if matches!(b, b' ' | b'\t') {
@@ -414,37 +476,58 @@ fn extract_norm_label_cur(base_cur: &RopeCursor<'_>, bounds: Bounds) -> Option<S
             }
             scalars += 1;
             if scalars > LINK_REFERENCE_SIZE_MAX {
-                return None;
+                return (None, has_open_bra, cur.pos());
             }
             cleaned.push(b' ');
             after_eol = true;
+            escaped = false;
             continue;
+        }
+        if !escaped {
+            if b == b']' {
+                cur.step(1);
+                return (None, has_open_bra, cur.pos());
+            }
+            if b == b'[' {
+                if !for_footnote {
+                    cur.step(1);
+                    return (None, true, cur.pos());
+                }
+                has_open_bra = true;
+            }
         }
         if !matches!(b, b' ' | b'\t') {
             has_ink = true;
         }
+        cur.step(1);
         if (b & 0xC0) != 0x80 {
             scalars += 1;
             if scalars > LINK_REFERENCE_SIZE_MAX {
-                return None;
+                return (None, has_open_bra, cur.pos());
             }
         }
         cleaned.push(b);
-        cur.step(1);
+        escaped = !escaped && b == b'\\';
     }
+    let read_to = cur.pos();
     if !has_ink {
-        return None;
+        return (for_footnote.then(String::new), has_open_bra, read_to);
     }
     let norm = normalize_label(&String::from_utf8_lossy(&cleaned));
-    (!norm.is_empty()).then_some(norm)
+    (
+        (for_footnote || !norm.is_empty()).then_some(norm),
+        has_open_bra,
+        read_to,
+    )
 }
 
 struct ParsedResource {
-    dest: String,
+    dest: Option<String>,
     dest_bounds: Option<Bounds>,
     dest_bracketed: bool,
-    title: Option<(String, Bounds)>,
+    title: Option<(Option<String>, Bounds)>,
     end_pos: usize,
+    read_to: usize,
 }
 
 struct ResourceFail {
@@ -477,8 +560,10 @@ fn skip_inline_ws_cur(base_cur: &RopeCursor<'_>, pos: usize, limit: usize) -> Re
     Ok(cur.pos())
 }
 
+#[allow(clippy::too_many_lines)]
 fn parse_resource_suffix_cur(
     base_cur: &RopeCursor<'_>,
+    ahead: SpanAhead<'_>,
     start: usize,
     limit: usize,
 ) -> Result<ParsedResource, ResourceFail> {
@@ -505,12 +590,14 @@ fn parse_resource_suffix_cur(
     let mut pcur = base_cur.with_bounds(Bounds::new(pos, limit));
     if pcur.peek() == Some(b')') {
         pcur.step(1);
+        let end_p = pcur.pos();
         return Ok(ParsedResource {
-            dest: String::new(),
+            dest: Some(String::new()),
             dest_bounds: None,
             dest_bracketed: false,
             title: None,
-            end_pos: pcur.pos(),
+            end_pos: end_p,
+            read_to: end_p,
         });
     }
     if pcur.at_end() {
@@ -523,21 +610,41 @@ fn parse_resource_suffix_cur(
 
     let dest_bracketed = pcur.peek() == Some(b'<');
     let mut quotes = Vec::new();
-    let (dest, after_dest) = match scan_destination_cur(base_cur, pos, limit, true) {
-        Ok(pair) => pair,
-        Err(Miss::Exhausted { read_to }) => {
-            return Err(ResourceFail {
-                exhausted: true,
-                read_to: read_to.min(limit),
-                quotes,
-            });
+    let (dest, after_dest) = if dest_bracketed {
+        match scan_destination_cur(base_cur, pos, limit, true) {
+            Ok((d, end_d)) => (Some(d), end_d),
+            Err(Miss::Exhausted { read_to }) => {
+                return Err(ResourceFail {
+                    exhausted: true,
+                    read_to: read_to.min(limit),
+                    quotes,
+                });
+            }
+            Err(Miss::Refused { at }) => {
+                return Err(ResourceFail {
+                    exhausted: false,
+                    read_to: (at + 1).min(limit),
+                    quotes,
+                });
+            }
         }
-        Err(Miss::Refused { at }) => {
-            return Err(ResourceFail {
-                exhausted: false,
-                read_to: (at + 1).min(limit),
-                quotes,
-            });
+    } else {
+        match ahead.find_raw_dest_stop(pos, false, limit) {
+            Ok(end_d) => (None, end_d),
+            Err(Miss::Exhausted { read_to }) => {
+                return Err(ResourceFail {
+                    exhausted: true,
+                    read_to: read_to.min(limit),
+                    quotes,
+                });
+            }
+            Err(Miss::Refused { at }) => {
+                return Err(ResourceFail {
+                    exhausted: false,
+                    read_to: at.min(limit),
+                    quotes,
+                });
+            }
         }
     };
     let dest_bounds = (pos < after_dest).then_some(Bounds::new(pos, after_dest));
@@ -555,12 +662,14 @@ fn parse_resource_suffix_cur(
     let mut wcur = base_cur.with_bounds(Bounds::new(ws_pos, limit));
     if wcur.peek() == Some(b')') {
         wcur.step(1);
+        let end_p = wcur.pos();
         return Ok(ParsedResource {
             dest,
             dest_bounds,
             dest_bracketed,
             title: None,
-            end_pos: wcur.pos(),
+            end_pos: end_p,
+            read_to: end_p,
         });
     }
     if wcur.at_end() {
@@ -578,50 +687,97 @@ fn parse_resource_suffix_cur(
         });
     }
 
-    let has_title_opener = matches!(wcur.peek(), Some(b'"' | b'\'' | b'('));
-    let (title, after_title) = match scan_title_cur(base_cur, ws_pos, limit, false) {
-        Ok(pair) => pair,
-        Err(Miss::Exhausted { read_to }) => {
-            if has_title_opener {
-                quotes.push(ws_pos);
+    let open_title_byte = wcur.peek();
+    let has_title_opener = matches!(open_title_byte, Some(b'"' | b'\'' | b'('));
+    let mut one_line_unclosed = false;
+    let fast_one_line_title = match open_title_byte {
+        Some(q @ (b'"' | b'\'')) => {
+            let esc_mode = if q == b'"' {
+                ESC_MODE_QUOTE_DOUBLE
+            } else {
+                ESC_MODE_QUOTE_ONE
+            };
+            let mut after_open_q = wcur;
+            after_open_q.step(1);
+            let line_end_at_ws = base_cur.store().line_end_from(ws_pos);
+            let found = ahead.find_esc_close(after_open_q.pos(), esc_mode, false, limit);
+            if found.is_none()
+                && line_end_at_ws >= limit
+                && (ahead.has_esc_or_amp(Bounds::new(after_open_q.pos(), limit)) == Some(false)
+                    || !base_cur
+                        .store()
+                        .has_quote_in(Bounds::new(after_open_q.pos(), limit)))
+            {
+                one_line_unclosed = true;
             }
-            return Err(ResourceFail {
-                exhausted: true,
-                read_to: read_to.min(limit),
-                quotes,
-            });
+            found.filter(|cb| line_end_at_ws >= cb.end)
         }
-        Err(Miss::Refused { at }) => {
-            if has_title_opener {
-                quotes.push(ws_pos);
-            }
-            return Err(ResourceFail {
-                exhausted: false,
-                read_to: (at + 1).min(limit),
-                quotes,
-            });
-        }
+        _ => None,
     };
-    quotes.push(ws_pos);
-    let close_quote_pos = {
-        let mut tc = base_cur.with_bounds(Bounds::new(ws_pos, after_title));
-        let mut last_pos = ws_pos;
-        while tc.peek().is_some() {
-            last_pos = tc.pos();
-            tc.step(1);
-        }
-        last_pos
-    };
-    if close_quote_pos > ws_pos {
-        quotes.push(close_quote_pos);
+
+    if one_line_unclosed {
+        quotes.push(ws_pos);
+        return Err(ResourceFail {
+            exhausted: true,
+            read_to: limit,
+            quotes,
+        });
     }
+
+    let (title, after_title, close_quote_pos, title_read_to, title_exhausted) =
+        if let Some(cb) = fast_one_line_title {
+            quotes.push(ws_pos);
+            if cb.start > ws_pos {
+                quotes.push(cb.start);
+            }
+            (None, cb.end, cb.start, cb.end, false)
+        } else {
+            let parsed_title = match scan_title_cur(base_cur, ws_pos, limit, false) {
+                Ok(parsed) => parsed,
+                Err(Miss::Exhausted { read_to }) => {
+                    if has_title_opener {
+                        quotes.push(ws_pos);
+                    }
+                    return Err(ResourceFail {
+                        exhausted: true,
+                        read_to: read_to.min(limit),
+                        quotes,
+                    });
+                }
+                Err(Miss::Refused { at }) => {
+                    if has_title_opener {
+                        quotes.push(ws_pos);
+                    }
+                    return Err(ResourceFail {
+                        exhausted: false,
+                        read_to: (at + 1).min(limit),
+                        quotes,
+                    });
+                }
+            };
+            quotes.push(ws_pos);
+            let cq_pos = base_cur
+                .prev_pos_before(ws_pos, parsed_title.end_pos)
+                .map_or(ws_pos, |(p, _)| p);
+            if !parsed_title.exhausted && cq_pos > ws_pos {
+                quotes.push(cq_pos);
+            }
+            (
+                Some(parsed_title.value),
+                parsed_title.end_pos,
+                cq_pos,
+                parsed_title.read_to,
+                parsed_title.exhausted,
+            )
+        };
+    let _ = close_quote_pos;
 
     let close_ws = match skip_inline_ws_cur(base_cur, after_title, limit) {
         Ok(p) => p,
         Err(err_at) => {
             return Err(ResourceFail {
-                exhausted: false,
-                read_to: err_at.min(limit),
+                exhausted: title_exhausted,
+                read_to: err_at.max(title_read_to).min(limit),
                 quotes,
             });
         }
@@ -629,14 +785,16 @@ fn parse_resource_suffix_cur(
     let mut ccur = base_cur.with_bounds(Bounds::new(close_ws, limit));
     if ccur.peek() == Some(b')') {
         ccur.step(1);
+        let end_p = ccur.pos();
         Ok(ParsedResource {
             dest,
             dest_bounds,
             dest_bracketed,
             title: Some((title, Bounds::new(ws_pos, after_title))),
-            end_pos: ccur.pos(),
+            end_pos: end_p,
+            read_to: end_p.max(title_read_to),
         })
-    } else if ccur.at_end() {
+    } else if ccur.at_end() || title_exhausted {
         Err(ResourceFail {
             exhausted: true,
             read_to: limit,
@@ -645,335 +803,29 @@ fn parse_resource_suffix_cur(
     } else {
         Err(ResourceFail {
             exhausted: false,
-            read_to: (close_ws + 1).min(limit),
+            read_to: (close_ws + 1).max(title_read_to).min(limit),
             quotes,
         })
     }
 }
 
-fn is_cite_key_char(ch: char) -> bool {
-    ch == '_'
-        || (crate::util::classes::classes(ch)
-            & (crate::util::classes::LETTER | crate::util::classes::NUMBER))
-            != 0
-}
-
-const fn is_cite_joiner_byte(byte: u8) -> bool {
-    matches!(
-        byte,
-        b':' | b'.' | b'#' | b'$' | b'%' | b'&' | b'-' | b'+' | b'?' | b'<' | b'>' | b'~' | b'/'
-    )
-}
-
-fn prev_char_cur(base_cur: &RopeCursor<'_>, floor: usize, end: usize) -> Option<(usize, char)> {
-    let (prev_pos, _) = base_cur.prev_pos_before(floor, end)?;
-    let ch = base_cur.prev_char_at(floor, end)?;
-    let start_pos = if ch.len_utf8() == 1 {
-        prev_pos
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+fn label_rel_meta(
+    open_bounds: Bounds,
+    open_take: usize,
+    close_start: usize,
+    suffix_end: usize,
+) -> (u16, u32) {
+    let open_len = open_bounds.end.saturating_sub(open_bounds.start);
+    let take = if open_take == 0 || open_take > open_len {
+        open_len
     } else {
-        let mut p = end;
-        for _ in 0..ch.len_utf8() {
-            (p, _) = base_cur.prev_pos_before(floor, p)?;
-        }
-        p
+        open_take
     };
-    Some((start_pos, ch))
-}
-
-fn scan_bracket_cite_shape(check: &PairCheck<'_, '_>, bounds: Bounds) -> (bool, bool, bool, bool) {
-    let mut has_semi = false;
-    let mut first_has_key = false;
-    let mut mid_has_key = true;
-    let mut cur_sec_has_key = false;
-    let mut seen_semi = false;
-    let mut has_non_blank = false;
-    let mut depth = 0usize;
-
-    let mut span_idx = check
-        .opaque_spans
-        .partition_point(|(b, _)| b.end <= bounds.start);
-    let mut cur = check.cursor.with_bounds(bounds);
-
-    while let Some(b) = cur.peek() {
-        let pos = cur.pos();
-        while check
-            .opaque_spans
-            .get(span_idx)
-            .is_some_and(|(sb, _)| sb.end <= pos)
-        {
-            span_idx += 1;
-        }
-        if let Some(&(sb, atom_rule)) = check.opaque_spans.get(span_idx) {
-            if sb.start == pos && sb.end <= bounds.end {
-                has_non_blank = true;
-                if atom_rule == Some(RuleId::CITATION_INLINE) && depth == 0 {
-                    cur_sec_has_key = true;
-                }
-                cur.advance_to(sb.end);
-                span_idx += 1;
-                continue;
-            }
-        }
-
-        if !matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-            has_non_blank = true;
-        }
-        if b == b'\\' {
-            cur.step(1);
-            if let Some(nb) = cur.peek() {
-                if !matches!(nb, b'\r' | b'\n') {
-                    has_non_blank = true;
-                    cur.step(1);
-                }
-            }
-            continue;
-        }
-        if b == b'`' {
-            let start_t = pos;
-            while cur.peek() == Some(b'`') {
-                cur.step(1);
-            }
-            let tick_end = cur.pos();
-            let ticks = tick_end - start_t;
-            if start_t < check.opaque_from {
-                if let Some(close_b) = check.ahead.find_tick_run(tick_end, ticks, bounds.end) {
-                    cur.advance_to(close_b.end);
-                }
-            }
-            continue;
-        }
-        if b == b'[' {
-            depth += 1;
-            cur.step(1);
-            continue;
-        }
-        if b == b']' {
-            depth = depth.saturating_sub(1);
-            cur.step(1);
-            continue;
-        }
-        if depth == 0 && b == b';' {
-            if seen_semi {
-                mid_has_key = mid_has_key && cur_sec_has_key;
-            } else {
-                first_has_key = cur_sec_has_key;
-                seen_semi = true;
-            }
-            has_semi = true;
-            cur_sec_has_key = false;
-            cur.step(1);
-            continue;
-        }
-        if pos < check.opaque_from && depth == 0 && matches!(b, b'@' | b'-') {
-            let prev_is_key = check
-                .cursor
-                .prev_char_at(bounds.start, pos)
-                .is_some_and(is_cite_key_char);
-            if !prev_is_key {
-                let mut mcur = cur;
-                let has_at = if b == b'-' {
-                    if mcur.peek_rel(1) == Some(b'@') {
-                        mcur.step(2);
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    mcur.step(1);
-                    true
-                };
-                if has_at {
-                    if let Some(after_at) = mcur.peek() {
-                        if after_at == b'{' {
-                            mcur.step(1);
-                            let body_start = mcur.pos();
-                            let mut bdepth = 0usize;
-                            let mut closed_at = None;
-                            while let Some(pb) = mcur.peek() {
-                                let p = mcur.pos();
-                                if matches!(pb, b' ' | b'\t' | b'\r' | b'\n')
-                                    || (pb == b'}' && p == body_start)
-                                {
-                                    break;
-                                }
-                                if pb == b'}' && bdepth == 0 {
-                                    mcur.step(1);
-                                    closed_at = Some(mcur.pos());
-                                    break;
-                                }
-                                if pb == b'{' {
-                                    bdepth += 1;
-                                } else if pb == b'}' {
-                                    bdepth -= 1;
-                                }
-                                mcur.step(1);
-                            }
-                            if let Some(next_p) = closed_at {
-                                cur_sec_has_key = true;
-                                cur.advance_to(next_p);
-                                continue;
-                            }
-                        } else if let Some(ch) = mcur.peek_char() {
-                            if is_cite_key_char(ch) {
-                                mcur.step(ch.len_utf8());
-                                cur_sec_has_key = true;
-                                cur.advance_to(mcur.pos());
-                                continue;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        cur.step(1);
-    }
-
-    if !seen_semi {
-        first_has_key = cur_sec_has_key;
-    }
-    let last_has_key = cur_sec_has_key;
-
-    let is_group = first_has_key && mid_has_key && (!has_semi || last_has_key);
-    let is_tail = !has_semi || (mid_has_key && last_has_key);
-    (has_non_blank, is_group, is_tail, first_has_key)
-}
-
-fn check_prior_author_key(check: &PairCheck<'_, '_>, bra_start: usize) -> bool {
-    let host_start = check.host_bounds.start;
-    if bra_start <= host_start + 1 {
-        return false;
-    }
-    let base_cur = check.cursor;
-    let mut pos = bra_start;
-    let mut saw_eol = false;
-    while let Some((prev_pos, prev_b)) = base_cur.prev_pos_before(host_start, pos) {
-        match prev_b {
-            b' ' | b'\t' => pos = prev_pos,
-            b'\n' if !saw_eol => {
-                saw_eol = true;
-                pos = prev_pos;
-                if let Some((cr_pos, b'\r')) = base_cur.prev_pos_before(host_start, pos) {
-                    pos = cr_pos;
-                }
-            }
-            b'\r' if !saw_eol => {
-                saw_eol = true;
-                pos = prev_pos;
-            }
-            _ => break,
-        }
-    }
-    if pos <= host_start + 1 {
-        return false;
-    }
-    if pos > check.opaque_from {
-        let idx = check.opaque_spans.partition_point(|(b, _)| b.end <= pos);
-        return idx > 0
-            && check.opaque_spans[idx - 1].0.end == pos
-            && check.opaque_spans[idx - 1].1 == Some(RuleId::CITATION_INLINE);
-    }
-
-    let Some((last_pos, last_b)) = base_cur.prev_pos_before(host_start, pos) else {
-        return false;
-    };
-    if last_b == b'}' {
-        let mut scan = last_pos;
-        let mut depth = 0usize;
-        while let Some((prev_p, b)) = base_cur.prev_pos_before(host_start, scan) {
-            scan = prev_p;
-            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-                return false;
-            }
-            if b == b'}' {
-                depth += 1;
-            } else if b == b'{' {
-                if depth == 0 {
-                    let Some((at_idx, at_b)) = base_cur.prev_pos_before(host_start, scan) else {
-                        return false;
-                    };
-                    if at_b != b'@' || scan + 1 >= last_pos {
-                        return false;
-                    }
-                    let marker_start = match base_cur.prev_pos_before(host_start, at_idx) {
-                        Some((dp, b'-')) => dp,
-                        _ => at_idx,
-                    };
-                    let mut slashes = 0usize;
-                    let mut s = marker_start;
-                    while let Some((sp, sb)) = base_cur.prev_pos_before(host_start, s) {
-                        if sb == b'\\' {
-                            slashes += 1;
-                            s = sp;
-                        } else {
-                            break;
-                        }
-                    }
-                    if !slashes.is_multiple_of(2) {
-                        return false;
-                    }
-                    return !base_cur
-                        .prev_char_at(host_start, marker_start)
-                        .is_some_and(is_cite_key_char);
-                }
-                depth -= 1;
-            }
-        }
-        return false;
-    }
-
-    let Some((mut cur_pos, last_ch)) = prev_char_cur(&base_cur, host_start, pos) else {
-        return false;
-    };
-    if !is_cite_key_char(last_ch) {
-        return false;
-    }
-    while let Some((prev_pos, ch)) = prev_char_cur(&base_cur, host_start, cur_pos) {
-        if is_cite_key_char(ch) {
-            cur_pos = prev_pos;
-            continue;
-        }
-        if ch.is_ascii() && is_cite_joiner_byte(ch as u8) {
-            if let Some((before_pos, before_ch)) = prev_char_cur(&base_cur, host_start, prev_pos) {
-                if is_cite_key_char(before_ch) {
-                    cur_pos = before_pos;
-                    continue;
-                }
-            }
-        }
-        if ch == '@' {
-            let marker_start = match base_cur.prev_pos_before(host_start, prev_pos) {
-                Some((dp, b'-')) => {
-                    if base_cur
-                        .prev_char_at(host_start, dp)
-                        .is_some_and(is_cite_key_char)
-                    {
-                        prev_pos
-                    } else {
-                        dp
-                    }
-                }
-                _ => prev_pos,
-            };
-            let mut slashes = 0usize;
-            let mut s = marker_start;
-            while let Some((sp, sb)) = base_cur.prev_pos_before(host_start, s) {
-                if sb == b'\\' {
-                    slashes += 1;
-                    s = sp;
-                } else {
-                    break;
-                }
-            }
-            if !slashes.is_multiple_of(2) {
-                return false;
-            }
-            return !base_cur
-                .prev_char_at(host_start, marker_start)
-                .is_some_and(is_cite_key_char);
-        }
-        break;
-    }
-    false
+    let open_two_bit = u16::from(take >= 2) << 12;
+    let suffix_len = suffix_end.saturating_sub(close_start) as u32;
+    (open_two_bit, suffix_len)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -987,19 +839,21 @@ fn pair_label_end(
     };
     let base_cur = check.cursor;
     let host_end = check.host_bounds.end;
+    let close_start = check.close_bounds.start;
     let close_end = check.close_bounds.end;
-    let inner_bounds = Bounds::new(open_bounds.end, check.close_bounds.start);
+    let inner_bounds = Bounds::new(open_bounds.end, close_start);
 
     // 1. `INLINE_NOTE_START` (`^[...]`): takes NO suffix and requires at least one non-blank byte.
     if open.rule == RuleId::INLINE_NOTE_START {
-        if !has_non_blank_note_cur(&base_cur, inner_bounds) {
+        if !check.inner_span.has_non_space_tab {
             return PairVerdict::Pass;
         }
+        let (open_bit, suffix_len) = label_rel_meta(open_bounds, 2, close_start, close_end);
         return PairVerdict::Paired {
             state: ElemState {
                 rule: RuleId::INLINE_NOTE_START,
-                flag: 3,
-                word_a: 0,
+                flag: 3 | open_bit,
+                word_a: suffix_len,
                 word_b: 0,
                 aux: NONE_LINK,
             },
@@ -1015,45 +869,107 @@ fn pair_label_end(
     let next_byte = check.cursor.peek();
     let mut suffix_unclosed: Option<(usize, Vec<usize>)> = None;
     let mut suffix_literal_marks: Vec<usize> = Vec::new();
+    let mut max_read = (close_end + 1).min(host_end);
 
     // 2. `Feature::Spans`: `[text]{attrs}`
     if check.has_feature(Feature::Spans)
         && check.has_feature(Feature::Attributes)
         && next_byte == Some(b'{')
     {
-        match scan_attributes_cur(&base_cur, close_end, host_end, false) {
-            Ok(parsed) => {
-                let suffix_end = parsed.end_pos;
-                let ab = Bounds::new(close_end, suffix_end);
-                check
-                    .sink
-                    .push_parsed_attrs_frame(RuleId::ATTRIBUTES_INLINE, 0, ab, parsed);
-                let open_take =
-                    if matches!(open.rule, RuleId::IMAGE_START | RuleId::FOOTNOTE_CALL_START) {
-                        1
-                    } else {
-                        open.run_len
+        let open_take = if matches!(open.rule, RuleId::IMAGE_START | RuleId::FOOTNOTE_CALL_START) {
+            1
+        } else {
+            open.run_len
+        };
+        let mut need_full_attr_scan = true;
+        if let Some(ahead_res) = check.ahead.find_attr_close(close_end + 1, host_end) {
+            match ahead_res {
+                Ok((suffix_end, false, has_anchor)) => {
+                    let (open_bit, suffix_len) =
+                        label_rel_meta(open_bounds, open_take, close_start, suffix_end);
+                    let ab = Bounds::new(close_end, suffix_end);
+                    check.sink.events.push(DraftEvent::Enter {
+                        start: ab.start,
+                        state: ElemState {
+                            rule: RuleId::ATTRIBUTES_INLINE,
+                            flag: 0,
+                            word_a: u32::from(has_anchor),
+                            word_b: 0,
+                            aux: NONE_LINK,
+                        },
+                    });
+                    check.sink.push_parsed_attrs_leaves(
+                        RuleId::ATTRIBUTES_INLINE,
+                        ab,
+                        &[],
+                        NONE_LINK,
+                    );
+                    check.sink.events.push(DraftEvent::Exit {
+                        end: ab.end,
+                        rule: RuleId::ATTRIBUTES_INLINE,
+                    });
+                    return PairVerdict::Paired {
+                        state: ElemState {
+                            rule: RuleId::SPAN_PAIR,
+                            flag: 4 | open_bit,
+                            word_a: suffix_len,
+                            word_b: 0,
+                            aux: NONE_LINK,
+                        },
+                        open_take,
+                        close_take: 1,
+                        suffix_end: Some(suffix_end),
+                        read_to: suffix_end,
+                        forms_link: false,
+                        lone_close: false,
                     };
-                return PairVerdict::Paired {
-                    state: ElemState {
-                        rule: RuleId::SPAN_PAIR,
-                        flag: 4,
-                        word_a: 0,
-                        word_b: 0,
-                        aux: NONE_LINK,
-                    },
-                    open_take,
-                    close_take: 1,
-                    suffix_end: Some(suffix_end),
-                    read_to: suffix_end,
-                    forms_link: false,
-                    lone_close: false,
-                };
+                }
+                Ok((_suffix_end, true, _)) => {}
+                Err(Miss::Exhausted { read_to }) => {
+                    max_read = max_read.max(read_to.min(host_end));
+                    suffix_unclosed = Some((1, Vec::new()));
+                    need_full_attr_scan = false;
+                }
+                Err(Miss::Refused { at }) => {
+                    max_read = max_read.max((at + 1).min(host_end));
+                    need_full_attr_scan = false;
+                }
             }
-            Err(Miss::Exhausted { .. }) => {
-                suffix_unclosed = Some((1, Vec::new()));
+        }
+        if need_full_attr_scan {
+            match scan_attributes_cur(&base_cur, close_end, host_end, false) {
+                Ok(parsed) => {
+                    let suffix_end = parsed.end_pos;
+                    let (open_bit, suffix_len) =
+                        label_rel_meta(open_bounds, open_take, close_start, suffix_end);
+                    let ab = Bounds::new(close_end, suffix_end);
+                    check
+                        .sink
+                        .push_parsed_attrs_frame(RuleId::ATTRIBUTES_INLINE, 0, ab, parsed);
+                    return PairVerdict::Paired {
+                        state: ElemState {
+                            rule: RuleId::SPAN_PAIR,
+                            flag: 4 | open_bit,
+                            word_a: suffix_len,
+                            word_b: 0,
+                            aux: NONE_LINK,
+                        },
+                        open_take,
+                        close_take: 1,
+                        suffix_end: Some(suffix_end),
+                        read_to: suffix_end,
+                        forms_link: false,
+                        lone_close: false,
+                    };
+                }
+                Err(Miss::Exhausted { read_to }) => {
+                    max_read = max_read.max(read_to.min(host_end));
+                    suffix_unclosed = Some((1, Vec::new()));
+                }
+                Err(Miss::Refused { at }) => {
+                    max_read = max_read.max((at + 1).min(host_end));
+                }
             }
-            Err(Miss::Refused { .. }) => {}
         }
     }
 
@@ -1064,7 +980,14 @@ fn pair_label_end(
             return PairVerdict::UnclosedSuffix {
                 extra_close_len: extra,
                 quote_marks: quotes,
-                read_to: host_end,
+                read_to: max_read.max(host_end),
+            };
+        }
+        if max_read > close_end {
+            return PairVerdict::Unresolved {
+                probed_def: None,
+                literal_marks: Vec::new(),
+                read_to: max_read,
             };
         }
         return PairVerdict::Pass;
@@ -1072,16 +995,16 @@ fn pair_label_end(
 
     let mut effective_rule = open.rule;
     let mut effective_open_take = open.run_len;
-    let mut max_read = (close_end + 1).min(host_end);
     let mut probed_unresolved: Option<DefKey> = None;
 
     // Fast path for active `[...](dest "title")` / `![...](dest "title")`
     let mut resource_failed = false;
     if !inactive && open.rule != RuleId::FOOTNOTE_CALL_START && next_byte == Some(b'(') {
-        match parse_resource_suffix_cur(&base_cur, close_end, host_end) {
+        match parse_resource_suffix_cur(&base_cur, check.ahead, close_end, host_end) {
             Ok(res) => {
                 return emit_resource_verdict(
                     check,
+                    open_bounds,
                     effective_rule,
                     effective_open_take,
                     close_end,
@@ -1101,7 +1024,7 @@ fn pair_label_end(
         }
     }
 
-    let mut norm_id = extract_norm_label_cur(&base_cur, inner_bounds);
+    let mut loaded_norm: Option<Option<String>> = None;
 
     // 3. `FOOTNOTE_CALL_START` (`[^id]`)
     let mut resource_exhausted_paren = false;
@@ -1113,14 +1036,19 @@ fn pair_label_end(
     let paren_end = open_paren_after_close.pos();
 
     if !inactive && open.rule == RuleId::FOOTNOTE_CALL_START {
-        if let Some(ref id) = norm_id {
-            if check.defs.has_footnote(id) {
+        let (fn_norm, has_open_bra, open_read_to) =
+            extract_norm_label_cur(&check.open_cursor, inner_bounds, true);
+        check.sink.note_open_read(open_read_to);
+        if let Some(id) = fn_norm.as_ref().filter(|s| !s.is_empty()) {
+            if check.check_footnote(id) {
                 if matches!(next_byte, Some(b'(' | b'[')) {
                     if next_byte == Some(b'(') {
-                        match parse_resource_suffix_cur(&base_cur, close_end, host_end) {
+                        match parse_resource_suffix_cur(&base_cur, check.ahead, close_end, host_end)
+                        {
                             Ok(res) => {
                                 return emit_resource_verdict(
                                     check,
+                                    open_bounds,
                                     RuleId::LINK_START,
                                     1,
                                     close_end,
@@ -1133,36 +1061,44 @@ fn pair_label_end(
                                     check.sink.push_post_mark(
                                         Bounds::new(close_end, paren_end),
                                         RecTag::delimiter(MarkRole::Open, MarkState::Unclosed),
-                                        RuleId::LINK_START,
+                                        RuleId(0),
                                     );
                                 }
                             }
                         }
-                    } else if let Ok((outer_b, inner_b)) =
-                        scan_link_label_cur(&base_cur, close_end, host_end, true)
-                    {
-                        max_read = max_read.max(outer_b.end);
-                        let raw_ref = base_cur.slice_str(inner_b);
-                        let ref_norm = normalize_multiline_label(&raw_ref);
-                        if check.defs.has_link_ref(&ref_norm) {
-                            return emit_ref_verdict(
-                                check,
-                                RuleId::LINK_START,
-                                1,
-                                outer_b,
-                                Some(inner_b),
-                                max_read,
-                                ref_norm,
-                            );
+                    } else {
+                        match scan_link_label_cur(&base_cur, close_end, host_end, true) {
+                            Ok((outer_b, inner_b)) => {
+                                max_read = max_read.max(outer_b.end);
+                                let raw_ref = base_cur.slice_str(inner_b);
+                                let ref_norm = normalize_multiline_label(&raw_ref);
+                                if check.check_link_ref(&ref_norm) {
+                                    return emit_ref_verdict(
+                                        check,
+                                        (open_bounds, RuleId::LINK_START, 1),
+                                        outer_b,
+                                        Some(inner_b),
+                                        max_read,
+                                        ref_norm,
+                                    );
+                                }
+                            }
+                            Err(Miss::Exhausted { read_to }) => {
+                                max_read = max_read.max(read_to.min(host_end));
+                            }
+                            Err(Miss::Refused { at }) => {
+                                max_read = max_read.max((at + 1).min(host_end));
+                            }
                         }
                     }
                 }
                 let id_slot = check.sink.push_text(id.clone());
+                let (open_bit, suffix_len) = label_rel_meta(open_bounds, 2, close_start, close_end);
                 return PairVerdict::Paired {
                     state: ElemState {
                         rule: RuleId::FOOTNOTE_CALL_START,
-                        flag: 2,
-                        word_a: 0,
+                        flag: 2 | open_bit,
+                        word_a: suffix_len,
                         word_b: 0,
                         aux: id_slot,
                     },
@@ -1178,7 +1114,11 @@ fn pair_label_end(
         }
         effective_rule = RuleId::LINK_START;
         effective_open_take = 1;
-        norm_id = norm_id.map(|id| format!("^{id}"));
+        loaded_norm = Some(if has_open_bra {
+            None
+        } else {
+            fn_norm.map(|id| format!("^{id}"))
+        });
     }
 
     // 4. Inline resource `(dest "title")` or Full `[label]` / Collapsed `[]` / Shortcut `[label]`
@@ -1186,23 +1126,44 @@ fn pair_label_end(
     let mut tail_allowed = !matches!(next_byte, Some(b'(' | b'['));
     let mut has_ref_tail_label = false;
     let mut unresolved_ref_end = close_end;
-    let own_defined = !inactive
-        && norm_id
+    let mut cached_own_defined: Option<bool> = None;
+    let mut check_own_defined = |chk: &mut PairCheck<'_, '_>,
+                                 norm_slot: &mut Option<Option<String>>,
+                                 probed_unres: &mut Option<DefKey>|
+     -> bool {
+        if let Some(val) = cached_own_defined {
+            return val;
+        }
+        if inactive {
+            cached_own_defined = Some(false);
+            return false;
+        }
+        let own_opt = norm_slot.get_or_insert_with(|| {
+            let (norm_val, _, open_read_to) =
+                extract_norm_label_cur(&chk.open_cursor, inner_bounds, false);
+            chk.sink.note_open_read(open_read_to);
+            norm_val
+        });
+        let defined = own_opt
             .as_deref()
-            .is_some_and(|own_id| check.defs.has_link_ref(own_id));
-    if !inactive {
-        if !own_defined {
-            if let Some(ref own_id) = norm_id {
-                if probed_unresolved.is_none() {
-                    probed_unresolved = Some(DefKey::LinkRef(own_id.clone()));
+            .is_some_and(|own_id| chk.check_link_ref(own_id));
+        if !defined {
+            if let Some(ref own_id) = own_opt {
+                if probed_unres.is_none() {
+                    *probed_unres = Some(DefKey::LinkRef(own_id.clone()));
                 }
             }
         }
+        cached_own_defined = Some(defined);
+        defined
+    };
+
+    if !inactive {
         if next_byte == Some(b'(') {
             if resource_failed {
                 tail_allowed = false;
             } else {
-                match parse_resource_suffix_cur(&base_cur, close_end, host_end) {
+                match parse_resource_suffix_cur(&base_cur, check.ahead, close_end, host_end) {
                     Ok(res) => {
                         if let Some(ref missed_def) = probed_unresolved {
                             check.sink.push_unresolved_def(
@@ -1212,6 +1173,7 @@ fn pair_label_end(
                         }
                         return emit_resource_verdict(
                             check,
+                            open_bounds,
                             effective_rule,
                             effective_open_take,
                             close_end,
@@ -1240,7 +1202,9 @@ fn pair_label_end(
                 max_read = max_read.max(ref_end);
                 has_ref_tail_label = true;
                 tail_allowed = false;
-                if let Some(ref own_id) = norm_id {
+                let own_defined =
+                    check_own_defined(check, &mut loaded_norm, &mut probed_unresolved);
+                if let Some(Some(ref own_id)) = loaded_norm {
                     if own_defined {
                         if let Some(ref missed_def) = probed_unresolved {
                             check.sink.push_unresolved_def(
@@ -1250,8 +1214,7 @@ fn pair_label_end(
                         }
                         return emit_ref_verdict(
                             check,
-                            effective_rule,
-                            effective_open_take,
+                            (open_bounds, effective_rule, effective_open_take),
                             Bounds::new(close_end, ref_end),
                             None,
                             max_read,
@@ -1269,7 +1232,7 @@ fn pair_label_end(
                         tail_allowed = false;
                         let raw_ref = base_cur.slice_str(inner);
                         let ref_norm = normalize_multiline_label(&raw_ref);
-                        if check.defs.has_link_ref(&ref_norm) {
+                        if check.check_link_ref(&ref_norm) {
                             if let Some(ref missed_def) = probed_unresolved {
                                 check.sink.push_unresolved_def(
                                     missed_def.clone(),
@@ -1278,8 +1241,7 @@ fn pair_label_end(
                             }
                             return emit_ref_verdict(
                                 check,
-                                effective_rule,
-                                effective_open_take,
+                                (open_bounds, effective_rule, effective_open_take),
                                 outer,
                                 Some(inner),
                                 max_read,
@@ -1288,7 +1250,12 @@ fn pair_label_end(
                         }
                         probed_unresolved = Some(DefKey::LinkRef(ref_norm));
                         unresolved_ref_end = outer.end;
-                        if own_defined {
+                        let can_be_cite_group = check.has_feature(Feature::Citations)
+                            && matches!(open.rule, RuleId::LINK_START | RuleId::IMAGE_START)
+                            && check.inner_span.cite.is_cite_group();
+                        if can_be_cite_group
+                            && check_own_defined(check, &mut loaded_norm, &mut probed_unresolved)
+                        {
                             return PairVerdict::Unresolved {
                                 probed_def: probed_unresolved.map(|def| {
                                     (def, Bounds::new(open_bounds.start, unresolved_ref_end))
@@ -1299,6 +1266,8 @@ fn pair_label_end(
                         }
                     }
                     Err(miss) => {
+                        let own_defined =
+                            check_own_defined(check, &mut loaded_norm, &mut probed_unresolved);
                         match miss {
                             Miss::Exhausted { read_to } => {
                                 max_read = max_read.max(read_to.min(host_end));
@@ -1318,12 +1287,20 @@ fn pair_label_end(
                                     Bounds::new(open_bounds.start, unresolved_ref_end),
                                 );
                             }
-                            let ref_slot = check.sink.push_text(norm_id.unwrap_or_default());
+                            let ref_slot = check
+                                .sink
+                                .push_text(loaded_norm.flatten().unwrap_or_default());
+                            let (open_bit, suffix_len) = label_rel_meta(
+                                open_bounds,
+                                effective_open_take,
+                                close_start,
+                                close_end,
+                            );
                             return PairVerdict::Paired {
                                 state: ElemState {
                                     rule: effective_rule,
-                                    flag: 1,
-                                    word_a: 0,
+                                    flag: 1 | open_bit,
+                                    word_a: suffix_len,
                                     word_b: 0,
                                     aux: ref_slot,
                                 },
@@ -1341,21 +1318,25 @@ fn pair_label_end(
         }
     }
 
-    let shortcut_defined = own_defined && !has_ref_tail_label;
+    let shortcut_defined =
+        !has_ref_tail_label && check_own_defined(check, &mut loaded_norm, &mut probed_unresolved);
 
     // 5. Pandoc citation tail (`@author [p. 4]`) & citation group (`[@a; @b]` or `![@a]`)
     if check.has_feature(Feature::Citations)
         && matches!(open.rule, RuleId::LINK_START | RuleId::IMAGE_START)
     {
-        let (_, is_cite_group, is_cite_tail, first_has_key) =
-            scan_bracket_cite_shape(check, inner_bounds);
+        let cite = check.inner_span.cite;
+        let is_cite_group = cite.is_cite_group();
+        let is_cite_tail = cite.is_cite_tail();
+        let first_has_key = cite.first_has_key;
+        let (_, cite_suffix_len) = label_rel_meta(open_bounds, 1, close_start, close_end);
         if open.rule == RuleId::IMAGE_START {
             if is_cite_group {
                 if resource_exhausted_paren {
                     check.sink.push_post_mark(
                         Bounds::new(close_end, paren_end),
                         RecTag::delimiter(MarkRole::Open, MarkState::Unclosed),
-                        effective_rule,
+                        RuleId(0),
                     );
                 }
                 if let Some(missed_def) = probed_unresolved {
@@ -1368,7 +1349,7 @@ fn pair_label_end(
                     state: ElemState {
                         rule: RuleId::CITATION_INLINE,
                         flag: 5,
-                        word_a: 0,
+                        word_a: cite_suffix_len,
                         word_b: 0,
                         aux: NONE_LINK,
                     },
@@ -1385,10 +1366,12 @@ fn pair_label_end(
             if tail_allowed
                 && is_cite_tail
                 && !starts_with_caret
-                && check_prior_author_key(check, open_bounds.start)
+                && (open.flag & PAIR_AFTER_FUSABLE_ATOM) != 0
             {
                 let (fb_code, fb_slot) = if shortcut_defined {
-                    let s = check.sink.push_text(norm_id.clone().unwrap_or_default());
+                    let s = check
+                        .sink
+                        .push_text(loaded_norm.clone().flatten().unwrap_or_default());
                     (2u16, s)
                 } else if is_cite_group {
                     (1u16, NONE_LINK)
@@ -1406,7 +1389,7 @@ fn pair_label_end(
                     state: ElemState {
                         rule: RuleId::CITATION_INLINE,
                         flag: 6 | (fb_code << 8) | (u16::from(is_suffix_tail) << 10),
-                        word_a: 0,
+                        word_a: cite_suffix_len,
                         word_b: 0,
                         aux: fb_slot,
                     },
@@ -1423,7 +1406,7 @@ fn pair_label_end(
                     check.sink.push_post_mark(
                         Bounds::new(close_end, paren_end),
                         RecTag::delimiter(MarkRole::Open, MarkState::Unclosed),
-                        effective_rule,
+                        RuleId(0),
                     );
                 }
                 if let Some(missed_def) = probed_unresolved {
@@ -1436,7 +1419,7 @@ fn pair_label_end(
                     state: ElemState {
                         rule: RuleId::CITATION_INLINE,
                         flag: 5,
-                        word_a: 0,
+                        word_a: cite_suffix_len,
                         word_b: 0,
                         aux: NONE_LINK,
                     },
@@ -1457,7 +1440,7 @@ fn pair_label_end(
             check.sink.push_post_mark(
                 Bounds::new(close_end, paren_end),
                 RecTag::delimiter(MarkRole::Open, MarkState::Unclosed),
-                effective_rule,
+                RuleId(0),
             );
         }
         if let Some(missed_def) = probed_unresolved {
@@ -1466,12 +1449,16 @@ fn pair_label_end(
                 Bounds::new(open_bounds.start, unresolved_ref_end),
             );
         }
-        let ref_slot = check.sink.push_text(norm_id.unwrap_or_default());
+        let ref_slot = check
+            .sink
+            .push_text(loaded_norm.flatten().unwrap_or_default());
+        let (open_bit, suffix_len) =
+            label_rel_meta(open_bounds, effective_open_take, close_start, close_end);
         return PairVerdict::Paired {
             state: ElemState {
                 rule: effective_rule,
-                flag: 1,
-                word_a: 0,
+                flag: 1 | open_bit,
+                word_a: suffix_len,
                 word_b: 0,
                 aux: ref_slot,
             },
@@ -1498,7 +1485,7 @@ fn pair_label_end(
         };
     }
 
-    if probed_unresolved.is_some() || !suffix_literal_marks.is_empty() {
+    if probed_unresolved.is_some() || !suffix_literal_marks.is_empty() || max_read > close_end {
         return PairVerdict::Unresolved {
             probed_def: probed_unresolved
                 .map(|def| (def, Bounds::new(open_bounds.start, unresolved_ref_end))),
@@ -1526,14 +1513,18 @@ fn normalize_multiline_label(raw: &str) -> String {
     normalize_label(&cleaned)
 }
 
+#[allow(clippy::too_many_lines, clippy::cast_possible_truncation)]
 fn emit_resource_verdict(
     check: &mut PairCheck<'_, '_>,
+    open_bounds: Bounds,
     rule: RuleId,
     open_take: usize,
     close_end: usize,
     res: ParsedResource,
 ) -> PairVerdict {
     let suffix_end = res.end_pos;
+    let close_start = check.close_bounds.start;
+    let (open_bit, suffix_len) = label_rel_meta(open_bounds, open_take, close_start, suffix_end);
     let base_cur = check.cursor;
     let allow_esc = check.has_rule(RuleId::CHAR_ESCAPE);
     let allow_ref = check.has_rule(RuleId::CHAR_REFERENCE);
@@ -1545,12 +1536,90 @@ fn emit_resource_verdict(
         .prev_pos_before(close_end, suffix_end)
         .map_or_else(|| suffix_end.saturating_sub(1), |(p, _)| p);
 
-    let base_slot = check.sink.push_text(res.dest);
-    let has_title = if let Some((t, _)) = res.title.clone() {
-        let _ = check.sink.push_text(t);
-        true
+    let (inner_dest_bounds, bracket_delims) = if let Some(db) = res.dest_bounds {
+        if res.dest_bracketed && db.start + 2 <= db.end {
+            let mut dc = base_cur.with_bounds(db);
+            dc.step(1);
+            let inner_s = dc.pos();
+            let inner_e = base_cur
+                .prev_pos_before(db.start, db.end)
+                .map_or_else(|| db.end.saturating_sub(1), |(p, _)| p);
+            (
+                Bounds::new(inner_s, inner_e),
+                Some((Bounds::new(db.start, inner_s), Bounds::new(inner_e, db.end))),
+            )
+        } else {
+            (db, None)
+        }
     } else {
-        false
+        (Bounds::new(after_open_paren, after_open_paren), None)
+    };
+
+    let dest_delims = if inner_dest_bounds.start < inner_dest_bounds.end {
+        check
+            .ahead
+            .collect_str_delims(inner_dest_bounds, allow_esc, allow_ref)
+            .unwrap_or_else(|| {
+                scan_str_delims_cur(&base_cur, inner_dest_bounds, allow_esc, allow_ref)
+            })
+    } else {
+        Vec::new()
+    };
+
+    let dest_lead = inner_dest_bounds.start.saturating_sub(close_start);
+    let dest_tail = suffix_end.saturating_sub(inner_dest_bounds.end);
+    let same_piece = check
+        .open_bounds
+        .is_some_and(|ob| ob.start >= check.piece_start);
+    let can_defer_url = same_piece
+        && res.title.is_none()
+        && dest_delims.is_empty()
+        && check.ahead.has_esc_or_amp(inner_dest_bounds) == Some(false)
+        && dest_lead <= 0xFFFF
+        && dest_tail <= 0xFFFF;
+
+    let (base_slot, word_b, has_title) = if can_defer_url {
+        (
+            NONE_LINK,
+            (dest_lead as u32) | ((dest_tail as u32) << 16),
+            false,
+        )
+    } else {
+        let dest_val = res.dest.unwrap_or_else(|| {
+            if inner_dest_bounds.start >= inner_dest_bounds.end {
+                String::new()
+            } else if dest_delims.is_empty()
+                && check.ahead.has_esc_or_amp(inner_dest_bounds) == Some(false)
+            {
+                base_cur.slice_str(inner_dest_bounds)
+            } else {
+                decode_escaped_str(&base_cur.slice_str(inner_dest_bounds), true)
+            }
+        });
+        let slot = check.sink.push_text(dest_val);
+        let t_present = if let Some((ref opt_t, tb)) = res.title {
+            let t_val = if let Some(ref text_val) = opt_t {
+                text_val.clone()
+            } else {
+                let mut tc = base_cur.with_bounds(tb);
+                tc.step(1);
+                let ts = tc.pos();
+                let te = base_cur
+                    .prev_pos_before(tb.start, tb.end)
+                    .map_or_else(|| tb.end.saturating_sub(1), |(p, _)| p);
+                let tb_in = Bounds::new(ts.min(te), te);
+                if check.ahead.has_esc_or_amp(tb_in) == Some(false) {
+                    base_cur.slice_str(tb_in)
+                } else {
+                    decode_escaped_str(&base_cur.slice_str(tb_in), true)
+                }
+            };
+            let _ = check.sink.push_text(t_val);
+            true
+        } else {
+            false
+        };
+        (slot, 0, t_present)
     };
 
     check.sink.push_leaf(
@@ -1565,39 +1634,30 @@ fn emit_resource_verdict(
         if cur_pos < db.start {
             check
                 .sink
-                .push_leaf(Bounds::new(cur_pos, db.start), RecTag::LITERAL, 0, rule.0);
+                .push_leaf(Bounds::new(cur_pos, db.start), RecTag::SPACE, 0, rule.0);
         }
-        if res.dest_bracketed && db.start + 2 <= db.end {
-            let mut dc = base_cur.with_bounds(db);
-            dc.step(1);
-            let inner_s = dc.pos();
-            let inner_e = base_cur
-                .prev_pos_before(db.start, db.end)
-                .map_or_else(|| db.end.saturating_sub(1), |(p, _)| p);
+        if let Some((open_chev, close_chev)) = bracket_delims {
             check.sink.push_leaf(
-                Bounds::new(db.start, inner_s),
+                open_chev,
                 RecTag::delimiter(MarkRole::Open, MarkState::Paired),
                 0,
-                rule.0,
+                0,
             );
-            if inner_s < inner_e {
-                let db_inner = Bounds::new(inner_s, inner_e);
-                let delims = scan_str_delims_cur(&base_cur, db_inner, allow_esc, allow_ref);
+            if inner_dest_bounds.start < inner_dest_bounds.end {
                 check
                     .sink
-                    .push_str_leaves(db_inner, &delims, RecTag::LITERAL, rule);
+                    .push_str_leaves(inner_dest_bounds, &dest_delims, RecTag::CONTENT, rule);
             }
             check.sink.push_leaf(
-                Bounds::new(inner_e, db.end),
+                close_chev,
                 RecTag::delimiter(MarkRole::Close, MarkState::Paired),
                 0,
-                rule.0,
+                0,
             );
         } else {
-            let delims = scan_str_delims_cur(&base_cur, db, allow_esc, allow_ref);
             check
                 .sink
-                .push_str_leaves(db, &delims, RecTag::LITERAL, rule);
+                .push_str_leaves(db, &dest_delims, RecTag::CONTENT, rule);
         }
         cur_pos = db.end;
     }
@@ -1606,7 +1666,7 @@ fn emit_resource_verdict(
         if cur_pos < tb.start {
             check
                 .sink
-                .push_leaf(Bounds::new(cur_pos, tb.start), RecTag::LITERAL, 0, rule.0);
+                .push_leaf(Bounds::new(cur_pos, tb.start), RecTag::SPACE, 0, rule.0);
         }
         let mut tc = base_cur.with_bounds(tb);
         tc.step(1);
@@ -1618,20 +1678,23 @@ fn emit_resource_verdict(
             Bounds::new(tb.start, t_inner_s),
             RecTag::delimiter(MarkRole::Open, MarkState::Paired),
             0,
-            rule.0,
+            0,
         );
         if t_inner_s < t_inner_e {
             let tb_inner = Bounds::new(t_inner_s, t_inner_e);
-            let delims = scan_str_delims_cur(&base_cur, tb_inner, allow_esc, allow_ref);
+            let delims = check
+                .ahead
+                .collect_str_delims(tb_inner, allow_esc, allow_ref)
+                .unwrap_or_else(|| scan_str_delims_cur(&base_cur, tb_inner, allow_esc, allow_ref));
             check
                 .sink
-                .push_str_leaves(tb_inner, &delims, RecTag::LITERAL, rule);
+                .push_str_leaves(tb_inner, &delims, RecTag::CONTENT, rule);
         }
         check.sink.push_leaf(
             Bounds::new(t_inner_e, tb.end),
             RecTag::delimiter(MarkRole::Close, MarkState::Paired),
             0,
-            rule.0,
+            0,
         );
         cur_pos = tb.end;
     }
@@ -1639,7 +1702,7 @@ fn emit_resource_verdict(
     if cur_pos < close_paren_start {
         check.sink.push_leaf(
             Bounds::new(cur_pos, close_paren_start),
-            RecTag::LITERAL,
+            RecTag::SPACE,
             0,
             rule.0,
         );
@@ -1654,15 +1717,15 @@ fn emit_resource_verdict(
     PairVerdict::Paired {
         state: ElemState {
             rule,
-            flag: u16::from(has_title) << 8,
-            word_a: 0,
-            word_b: 0,
+            flag: (u16::from(has_title) << 8) | open_bit,
+            word_a: suffix_len,
+            word_b,
             aux: base_slot,
         },
         open_take,
         close_take: 1,
         suffix_end: Some(suffix_end),
-        read_to: suffix_end,
+        read_to: res.read_to.max(suffix_end),
         forms_link: rule == RuleId::LINK_START,
         lone_close: false,
     }
@@ -1670,8 +1733,7 @@ fn emit_resource_verdict(
 
 fn emit_ref_verdict(
     check: &mut PairCheck<'_, '_>,
-    rule: RuleId,
-    open_take: usize,
+    (open_bounds, rule, open_take): (Bounds, RuleId, usize),
     outer: Bounds,
     inner: Option<Bounds>,
     read_to: usize,
@@ -1681,6 +1743,8 @@ fn emit_ref_verdict(
     let allow_esc = check.has_rule(RuleId::CHAR_ESCAPE);
     let allow_ref = check.has_rule(RuleId::CHAR_REFERENCE);
     let ref_slot = check.sink.push_text(ref_norm);
+    let (open_bit, suffix_len) =
+        label_rel_meta(open_bounds, open_take, check.close_bounds.start, outer.end);
 
     let (open_end, close_start) = if let Some(ib) = inner {
         (ib.start, ib.end)
@@ -1700,10 +1764,13 @@ fn emit_ref_verdict(
     });
     if open_end < close_start {
         let ref_inner = Bounds::new(open_end, close_start);
-        let delims = scan_str_delims_cur(&base_cur, ref_inner, allow_esc, allow_ref);
+        let delims = check
+            .ahead
+            .collect_str_delims(ref_inner, allow_esc, allow_ref)
+            .unwrap_or_else(|| scan_str_delims_cur(&base_cur, ref_inner, allow_esc, allow_ref));
         check
             .sink
-            .push_str_leaves(ref_inner, &delims, RecTag::LITERAL, rule);
+            .push_str_leaves(ref_inner, &delims, RecTag::CONTENT, rule);
     }
     check.sink.events.push(DraftEvent::Leaf {
         bounds: Bounds::new(close_start, outer.end),
@@ -1716,8 +1783,8 @@ fn emit_ref_verdict(
     PairVerdict::Paired {
         state: ElemState {
             rule,
-            flag: 1,
-            word_a: 0,
+            flag: 1 | open_bit,
+            word_a: suffix_len,
             word_b: 0,
             aux: ref_slot,
         },
@@ -1730,11 +1797,29 @@ fn emit_ref_verdict(
     }
 }
 
+fn bracket_label_span(view: &LowerView<'_>, state: ElemState) -> Bounds {
+    if state.word_a > 0 {
+        let take = if (state.flag & (1 << 12)) != 0 { 2 } else { 1 };
+        let full_open_end = (view.actual_bounds.start + take).min(view.actual_bounds.end);
+        let full_close_start = view
+            .actual_bounds
+            .end
+            .saturating_sub(state.word_a as usize)
+            .clamp(full_open_end, view.actual_bounds.end);
+        let raw_open_end = full_open_end.clamp(view.raw_bounds.start, view.raw_bounds.end);
+        let raw_close_start = full_close_start.clamp(raw_open_end, view.raw_bounds.end);
+        view.leaf_span(raw_open_end, raw_close_start)
+    } else {
+        view.bracket_label_bounds()
+    }
+}
+
 fn peel_embed_alt_dimensions(
     view: &LowerView<'_>,
+    state: ElemState,
     content: &mut Vec<Node>,
 ) -> Option<crate::ast::Dimensions> {
-    let inner = view.bracket_label_bounds();
+    let inner = bracket_label_span(view, state);
     if inner.start >= inner.end {
         return None;
     }
@@ -1743,15 +1828,17 @@ fn peel_embed_alt_dimensions(
         let Kind::Text { literal } = &last.kind else {
             return None;
         };
-        if last.end() != inner.end || !literal.bytes().any(|b| b == b'|' || b.is_ascii_digit()) {
+        if last.end() != inner.end
+            || (!view.omit_text_data && !literal.bytes().any(|b| b == b'|' || b.is_ascii_digit()))
+        {
             return None;
         }
         (last.start(), last.end())
     };
     let back_cur = view.text.cursor_in_with_holes(inner, view.holes);
     let slice_start = back_cur
-        .prev_pos_before(inner.start, from)
-        .map_or(from, |(p, _)| p);
+        .prev_char_pos_before(inner.start, from)
+        .unwrap_or(from);
     let tail_bounds = Bounds::new(slice_start, to);
     let tail_slice = view
         .text
@@ -1779,12 +1866,20 @@ fn peel_embed_alt_dimensions(
     let Kind::Text { literal } = &mut last.kind else {
         return None;
     };
-    let take_size = drop_raw_bytes - sep_width.saturating_sub(1);
-    if take_size >= literal.len() {
-        content.pop();
+    if view.omit_text_data {
+        if from >= cut {
+            content.pop();
+        } else {
+            last.span.end = cut;
+        }
     } else {
-        literal.truncate(literal.len() - take_size);
-        last.span.end = cut;
+        let take_size = drop_raw_bytes - sep_width.saturating_sub(1);
+        if take_size >= literal.len() {
+            content.pop();
+        } else {
+            literal.truncate(literal.len() - take_size);
+            last.span.end = cut;
+        }
     }
     Some(dims)
 }
@@ -1796,7 +1891,7 @@ fn lower_bracket_inline(
     block_anc: Option<String>,
     block_attrs: Attributes,
 ) -> InlineNodeAction {
-    let label = view.bracket_label_bounds();
+    let label = bracket_label_span(view, state);
     let open_end = label.start;
     let label_end = label.end;
 
@@ -1824,16 +1919,24 @@ fn lower_bracket(view: &LowerView<'_>, state: ElemState, mut children: Vec<Node>
         4 => Kind::Span { content: children },
         // `InlineNote` (`^[text]`)
         3 => {
-            let inner = view.bracket_label_bounds();
+            let inner = bracket_label_span(view, state);
             let cit_end = if inner.start < inner.end {
                 note_end(|at| view.text.byte_at(at), inner.start, inner.end)
             } else {
                 view.bounds.end
             };
-            let cit_span = if inner.start < inner.end {
+            let raw_cit_span = if inner.start < inner.end {
                 view.leaf_span(inner.start, cit_end)
             } else {
                 view.bounds
+            };
+            let cit_span = if view.whole_in_window {
+                raw_cit_span
+            } else {
+                Bounds::new(
+                    raw_cit_span.start.clamp(view.bounds.start, view.bounds.end),
+                    raw_cit_span.end.clamp(view.bounds.start, view.bounds.end),
+                )
             };
             let note = Node::new(
                 Kind::Footnote {
@@ -1857,15 +1960,25 @@ fn lower_bracket(view: &LowerView<'_>, state: ElemState, mut children: Vec<Node>
         // `FootnoteCall` (`[^id]`)
         2 => {
             let label = view.aux_text(state.aux).unwrap_or("").to_string();
-            let cit_start = (view.bounds.start + 1).min(view.bounds.end.saturating_sub(1));
-            let cit_end = view.bounds.end.saturating_sub(1).max(cit_start);
+            let raw_cit_start =
+                (view.actual_bounds.start + 1).min(view.actual_bounds.end.saturating_sub(1));
+            let raw_cit_end = view.actual_bounds.end.saturating_sub(1).max(raw_cit_start);
+            let raw_cit_span = view.leaf_span(raw_cit_start, raw_cit_end);
+            let cit_span = if view.whole_in_window {
+                raw_cit_span
+            } else {
+                Bounds::new(
+                    raw_cit_span.start.clamp(view.bounds.start, view.bounds.end),
+                    raw_cit_span.end.clamp(view.bounds.start, view.bounds.end),
+                )
+            };
             let citation = Node::new(
                 Kind::Citation {
                     referent: Referent::Footnote(Note::Label(label)),
                     prefix: Vec::new(),
                     suffix: Vec::new(),
                 },
-                view.leaf_span(cit_start, cit_end),
+                cit_span,
             );
             Kind::Cite {
                 citations: vec![citation],
@@ -1894,18 +2007,31 @@ fn lower_bracket(view: &LowerView<'_>, state: ElemState, mut children: Vec<Node>
         _ => {
             let is_embed = state.rule == RuleId::IMAGE_START;
             let dimensions = if is_embed {
-                peel_embed_alt_dimensions(view, &mut children)
+                peel_embed_alt_dimensions(view, state, &mut children)
             } else {
                 None
             };
             let (dest, title) = if mode == 1 {
-                let ref_label = view.aux_text(state.aux).unwrap_or("").to_string();
+                let ref_label = view.aux_owned(state.aux).unwrap_or_default();
                 (Destination::Reference(ref_label), None)
+            } else if state.aux == NONE_LINK {
+                let raw_close_start = view.actual_bounds.end.saturating_sub(state.word_a as usize);
+                let d_start = raw_close_start + (state.word_b & 0xFFFF) as usize;
+                let d_end = view
+                    .actual_bounds
+                    .end
+                    .saturating_sub((state.word_b >> 16) as usize);
+                let url = if d_start < d_end {
+                    view.slice_in(Bounds::new(d_start, d_end))
+                } else {
+                    String::new()
+                };
+                (Destination::Url(url), None)
             } else {
-                let url = view.aux_text(state.aux).unwrap_or("").to_string();
+                let url = view.aux_owned(state.aux).unwrap_or_default();
                 let has_title = (state.flag & (1 << 8)) != 0;
                 let t = has_title
-                    .then(|| view.aux_text(state.aux.wrapping_add(1)).map(str::to_string))
+                    .then(|| view.aux_owned(state.aux.wrapping_add(1)))
                     .flatten();
                 (Destination::Url(url), t)
             };

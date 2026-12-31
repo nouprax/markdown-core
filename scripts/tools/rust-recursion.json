@@ -2,24 +2,6 @@
     "note": "Every call cycle of the Rust core, which scripts/tools/check-rust-recursion.mjs checks. Every cycle is bounded and says why: no recursion may follow the input's depth, which on WebAssembly has no stack to grow.",
     "cycles": [
         {
-            "id": "tokenizer",
-            "status": "bounded",
-            "why": "Container nesting is a stack of containers inside one tokenizer, not a call per level: push runs the construct steps, which reach push again only through subtokenize of a linked content run or a flow tokenizer the document tokenizer owns, document then flow then content: three levels, whatever the input's depth.",
-            "functions": ["markdown_core::subtokenize::subtokenize", "markdown_core::tokenizer::push_impl"]
-        },
-        {
-            "id": "ast-blocks",
-            "status": "bounded",
-            "why": "build makes every node in exit order before its parent, so block finds each child built; the fallback to building it directly runs only for a node build has not reached, which holds no unbuilt block: one level.",
-            "functions": ["<markdown_core::to_ast::Compiler>::block"]
-        },
-        {
-            "id": "ast-inlines",
-            "status": "bounded",
-            "why": "build makes every node in exit order before its parent, so inline finds each child built; the fallback to building it directly runs only for a node build has not reached, which holds no unbuilt inline: one level.",
-            "functions": ["<markdown_core::to_ast::Compiler>::inline"]
-        },
-        {
             "id": "ast-drop",
             "status": "bounded",
             "why": "Node's Drop moves what each child holds onto a heap list and leaves an empty shell, so the drop glue it calls drops shells that own no nodes: one level, whatever the tree's depth.",
@@ -28,7 +10,7 @@
         {
             "id": "ast-alike",
             "status": "bounded",
-            "why": "Two callers. Node::alike takes the nodes that each of two nodes owns onto a heap list and leaves a thematic break for each, so the equality it calls is of two nodes that own leaves. The diff of two paths (session::driver::told) calls it on the shells of two NodeHeads, which own no node. Two levels at most, whatever the tree's depth.",
+            "why": "Two callers. Node::alike takes the nodes that each of two nodes owns onto a heap list and leaves a thematic break for each, so the equality it calls is of two nodes that own leaves. Container shell comparison (session::driver) calls it on the shells of two NodeHeads, which own no node. Two levels at most, whatever the tree's depth.",
             "functions": ["<markdown_core::ast::Node as core::cmp::PartialEq>::eq"]
         },
         {
@@ -41,28 +23,18 @@
             ]
         },
         {
-            "id": "tokenizer-drop",
-            "status": "bounded",
-            "why": "Only the document tokenizer owns a child tokenizer, which reads flow and owns none: two levels.",
-            "functions": ["core::ptr::drop_glue::<markdown_core::tokenizer::Tokenizer>"]
-        },
-        {
-            "id": "skip",
-            "status": "bounded",
-            "why": "move_one recurses only at a line ending, to the container prefix of the next line, which holds none.",
-            "functions": ["<markdown_core::tokenizer::Tokenizer>::move_to"]
-        },
-        {
-            "id": "dest",
-            "status": "bounded",
-            "why": "A destination, then its text: two levels.",
-            "functions": ["<markdown_core::to_ast::Compiler>::dest"]
-        },
-        {
             "id": "sort",
             "status": "bounded",
             "why": "The standard library's sorts recurse to a depth logarithmic in the length.",
             "functions": ["core::slice::sort::"]
+        },
+        {
+            "id": "btree-clone",
+            "status": "bounded",
+            "why": "The standard library's BTreeMap::clone walks B-tree nodes of branching factor 6..=11, so its recursion depth is logarithmic in the entry count: at most 26 for any map a 64-bit address space holds.",
+            "functions": [
+                "<alloc::collections::btree::map::BTreeMap<_, _, _> as core::clone::Clone>::clone::clone_subtree::"
+            ]
         },
         {
             "id": "sum-tree-drop",
@@ -70,17 +42,12 @@
             "why": "Dropping a tree node drops its children, one tier lower. A tree node holds 4 to 8 children one tier lower (a root holds what there is), so the tier count is logarithmic in the count of items: at most 32 for any tree a 64-bit address space holds.",
             "functions": [
                 "core::ptr::drop_glue::<markdown_core::sum::TreeNode<markdown_core::text::TextLeaf>>",
-                "core::ptr::drop_glue::<markdown_core::sum::TreeNode<markdown_core::session::tree::TileRecord>>",
+                "core::ptr::drop_glue::<markdown_core::sum::TreeNode<markdown_core::session::tree::PieceRecord>>",
+                "core::ptr::drop_glue::<markdown_core::sum::TreeNode<markdown_core::session::index::DefCandidate>>",
+                "core::ptr::drop_glue::<markdown_core::sum::TreeNode<markdown_core::session::index::HostDep>>",
                 "core::ptr::drop_glue::<markdown_core::sum::TreeNode<markdown_core::kernel::probe::BraEntry>>",
-                "core::ptr::drop_glue::<markdown_core::sum::TreeNode<markdown_core::kernel::probe::DelimEntry>>",
-                "core::ptr::drop_glue::<markdown_core::sum::TreeNode<markdown_core::kernel::seam::SeamPiece>>"
+                "core::ptr::drop_glue::<markdown_core::sum::TreeNode<markdown_core::kernel::probe::DelimEntry>>"
             ]
-        },
-        {
-            "id": "tile-lines-drop",
-            "status": "bounded",
-            "why": "A tile that reads lines as one holds each line as the tile it is alone (TileRecord::alone), and such a line holds none: the tile that reads tiles as one takes the lines of each that holds some, and not that tile. So dropping a tile drops lines that drop no line: one level.",
-            "functions": ["core::ptr::drop_glue::<markdown_core::session::tree::TileRecord>"]
         },
         {
             "id": "sum-tree-concat",
@@ -111,6 +78,18 @@
             "status": "bounded",
             "why": "walk_back_in calls itself on children of the node it is in, one tier lower each time. A tree node holds 4 to 8 children one tier lower (a root holds what there is), so the tier count is logarithmic in the count of items: at most 32 for any tree a 64-bit address space holds.",
             "functions": ["markdown_core::sum::walk_back_in::"]
+        },
+        {
+            "id": "sum-tree-replace-same",
+            "status": "bounded",
+            "why": "replace_same calls itself on children of the node overlapping the replaced span, one tier lower each time. A tree node holds 4 to 8 children one tier lower (a root holds what there is), so the tier count is logarithmic in the count of items: at most 32 for any tree a 64-bit address space holds.",
+            "functions": ["markdown_core::sum::replace_same::"]
+        },
+        {
+            "id": "sum-tree-tag-node-range",
+            "status": "bounded",
+            "why": "tag_node_range calls itself on the at most two edge children of the node overlapping the tagged span, one tier lower each time. A tree node holds 4 to 8 children one tier lower (a root holds what there is), so the tier count is logarithmic in the count of items: at most 32 for any tree a 64-bit address space holds.",
+            "functions": ["markdown_core::sum::tag_node_range::"]
         }
     ]
 }

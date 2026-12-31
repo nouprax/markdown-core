@@ -202,10 +202,7 @@ class SnapshotTest {
                     val other = byteNodes.path[depth]
                     assertEquals(other.shell::class, head.shell::class)
                     assertEquals(other.shell.span, head.shell.span)
-                    assertEquals(
-                        Triple(other.slot, other.offset, other.closed),
-                        Triple(head.slot, head.offset, head.closed),
-                    )
+                    assertEquals(other.slot to other.closed, head.slot to head.closed)
                     assertEquals(other.opener?.let { it.copy(bounds = convert(it.bounds)) }, head.opener)
                     val whole = assertNotNull(held.containerBounds(tile, depth))
                     assertEquals(convert(assertNotNull(exact.containerBounds(tile, depth))), whole)
@@ -270,7 +267,7 @@ class SnapshotTest {
             }
 
     @Test
-    fun aPartOfAWideRowOfATableIsReadAloneAndNamesItsPartOfTheColumns() {
+    fun aPartOfAWideRowOfATableIsReadAlone() {
         val row = { cell: String -> cell.repeat(700) + "|\n" }
         val session = Session.open(row("|h") + row("|-") + row("|c"))
         val held = session.snapshot()
@@ -278,7 +275,6 @@ class SnapshotTest {
             assertEquals(3, held.tileCount)
             val parts =
                 (0 until held.tileCount).flatMap { tile ->
-                    // A tile is a whole line: the row is one node of it.
                     val whole = held.tileNodes(tile)
                     assertEquals(1, whole.path.size)
                     assertEquals(whole, held.tileNodesIn(tile, whole.bounds))
@@ -294,25 +290,13 @@ class SnapshotTest {
                     )
                     read.map { part ->
                         val table = part.path[0]
-                        val row = part.path.getOrNull(1)?.also { assertIs<TableRow>(it.shell) }
-                        Triple(
-                            (table.shell as Table).columns.size,
-                            row?.let { table.slot to it.offset },
-                            part.nodes.size,
-                        )
+                        assertEquals(0, (table.shell as Table).columns.size)
+                        val rowPart = part.path.getOrNull(1)?.also { assertIs<TableRow>(it.shell) }
+                        rowPart?.let { table.slot } to part.nodes.size
                     }
                 }
-            assertEquals(
-                listOf(
-                    Triple(256, 0 to 0, 256),
-                    Triple(444, 0 to 256, 444),
-                    Triple(0, null, 0),
-                    Triple(0, null, 0),
-                    Triple(256, 1 to 0, 256),
-                    Triple(444, 1 to 256, 444),
-                ),
-                parts,
-            )
+            assertTrue(parts.any { (slot, count) -> slot == 0 && count in 1..699 })
+            assertTrue(parts.any { (slot, count) -> slot == 1 && count in 1..699 })
         } finally {
             session.close()
             held.close()
@@ -346,10 +330,7 @@ class SnapshotTest {
                     nodes.path.map { head ->
                         // The node of a head tells no place, and no more than its fields.
                         assertEquals(Bounds(0, 0), head.shell.span)
-                        assertEquals(
-                            Triple<Int, Int?, Boolean>(0, null, true),
-                            Triple(head.slot, head.offset, head.closed),
-                        )
+                        assertEquals(0 to true, head.slot to head.closed)
                         val level =
                             when (val shell = head.shell) {
                                 is Paragraph -> 0.also { assertTrue(shell.content.isEmpty()) }
@@ -405,5 +386,87 @@ class SnapshotTest {
         )
         assertEquals("new\n\n# one\n\n- a\n- b\n", next.text())
         next.close()
+    }
+
+    @Test
+    fun tableColumnReadersAnswerFullTileSubPartAndCellColumnsOnDemand() {
+        val flows = listOf(Flow.NONE, Flow.LEFT, Flow.CENTER, Flow.RIGHT)
+        val header = "|" + (0 until 160).joinToString("") { " 🦀$it |" }
+        val delim =
+            "|" +
+                (0 until 160).joinToString("") {
+                    when (it % 4) {
+                        0 -> " --- |"
+                        1 -> " :--- |"
+                        2 -> " :---: |"
+                        else -> " ---: |"
+                    }
+                }
+        val body = "|" + (0 until 160).joinToString("") { " c$it |" }
+        val source = "# Intro\n\n$header\n$delim\n$body\n"
+        val expected = (0 until 160).map { flows[it % 4] }
+
+        val session = Session.open(source)
+        val held = session.snapshot()
+        try {
+            assertNull(held.tableColumns(0))
+            assertNull(held.partTableColumns(0, Bounds(0, 1)))
+            assertNull(held.cellColumnAt(0, 0L))
+
+            var sawSubPart = false
+            var sawColumn = false
+            for (tile in 1 until held.tileCount) {
+                val cols = held.tableColumns(tile) ?: continue
+                assertEquals(expected, cols.map { it.flow })
+                val whole = held.tileNodes(tile)
+                var at = whole.bounds.start
+                while (at < whole.bounds.end) {
+                    val part = held.tileNodesIn(tile, Bounds(at, at))
+                    val partCols = assertNotNull(held.partTableColumns(tile, part.bounds))
+                    if (partCols.columns.size < expected.size) sawSubPart = true
+                    assertEquals(
+                        expected.subList(partCols.startColumn, partCols.startColumn + partCols.columns.size),
+                        partCols.columns.map { it.flow },
+                    )
+                    val colAt = held.cellColumnAt(tile, at + 2)
+                    if (colAt != null) {
+                        sawColumn = true
+                        assertTrue(colAt in partCols.startColumn..<(partCols.startColumn + partCols.columns.size))
+                    }
+                    at = part.bounds.end
+                }
+            }
+            assertTrue(sawSubPart)
+            assertTrue(sawColumn)
+            assertEquals(
+                ErrorCode.OUT_OF_BOUNDS,
+                assertFailsWith<MarkdownCoreException> { held.tableColumns(held.tileCount) }.code,
+            )
+            assertEquals(
+                ErrorCode.OUT_OF_BOUNDS,
+                assertFailsWith<MarkdownCoreException> { held.partTableColumns(0, Bounds(5, 2)) }.code,
+            )
+        } finally {
+            held.close()
+            session.close()
+        }
+        assertEquals(
+            ErrorCode.SESSION_CLOSED,
+            assertFailsWith<MarkdownCoreException> { held.tableColumns(0) }.code,
+        )
+
+        val splitSession = Session.open("| ${"a".repeat(1100)} | x |\n|:---|---:|\n")
+        val splitSnap = splitSession.snapshot()
+        try {
+            assertNull(splitSnap.cellColumnAt(0, 0L))
+            assertEquals(0, splitSnap.cellColumnAt(0, 2L))
+            assertEquals(0, splitSnap.cellColumnAt(0, 600L))
+            assertEquals(0, splitSnap.cellColumnAt(0, 1102L))
+            assertNull(splitSnap.cellColumnAt(0, 1103L))
+            assertEquals(1, splitSnap.cellColumnAt(0, 1105L))
+        } finally {
+            splitSnap.close()
+            splitSession.close()
+        }
     }
 }

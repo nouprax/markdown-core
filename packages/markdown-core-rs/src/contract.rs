@@ -5,13 +5,11 @@
 //! Pure data definitions at the bottom of the tier hierarchy alongside [`crate::ast`]:
 //! this module reaches no higher tier.
 
-#[cfg(any(test, feature = "kernel-harness"))]
 use crate::ast::Attributes;
 use crate::ast::Bounds;
 pub use crate::features::{Base, Feature};
 
 /// Sentinel `u32` slot or mate index indicating absence (`u32::MAX`).
-#[cfg(any(test, feature = "kernel-harness"))]
 pub const NONE_LINK: u32 = u32::MAX;
 
 /// Stable fingerprint of a compiled dialect profile.
@@ -184,7 +182,6 @@ pub enum MarkRole {
 }
 
 impl MarkRole {
-    #[cfg(any(test, feature = "kernel-harness"))]
     pub const fn from_code(code: u8) -> Option<Self> {
         match code {
             0 => Some(Self::Open),
@@ -211,7 +208,6 @@ pub enum MarkState {
 }
 
 impl MarkState {
-    #[cfg(any(test, feature = "kernel-harness"))]
     pub const fn from_code(code: u8) -> Option<Self> {
         match code {
             0 => Some(Self::Paired),
@@ -226,9 +222,8 @@ impl MarkState {
 /// Exact 16-byte opaque state carried for an open container or block/inline construct.
 ///
 /// Interpreted exclusively by the owning `ElementSpec` callbacks (`rule`).
-#[cfg(any(test, feature = "kernel-harness"))]
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ElemState {
     pub rule: RuleId,
     pub flag: u16,
@@ -237,20 +232,29 @@ pub struct ElemState {
     pub aux: u32,
 }
 
-#[cfg(any(test, feature = "kernel-harness"))]
+impl Default for ElemState {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            rule: RuleId::default(),
+            flag: 0,
+            word_a: 0,
+            word_b: 0,
+            aux: NONE_LINK,
+        }
+    }
+}
+
 const _: () = assert!(core::mem::size_of::<ElemState>() == 16);
 
 /// Flag bit on `RecTag::EXIT`: `Exit` carries a cross-piece `FoldPrior` state in `TapeAux::states[link]`.
-#[cfg(any(test, feature = "kernel-harness"))]
 pub const EXIT_FOLDED: u8 = 1;
 
 /// Packed `u8` tag inside [`TapeRec`].
-#[cfg(any(test, feature = "kernel-harness"))]
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 #[repr(transparent)]
 pub struct RecTag(pub u8);
 
-#[cfg(any(test, feature = "kernel-harness"))]
 impl RecTag {
     pub const ENTER: Self = Self(0);
     pub const EXIT: Self = Self(1);
@@ -258,6 +262,7 @@ impl RecTag {
     pub const PREFIX: Self = Self(3);
     pub const SPACE: Self = Self(4);
     pub const LITERAL: Self = Self(5);
+    pub const HOST: Self = Self(15);
     const DELIM_BASE: u8 = 16;
 
     pub const fn delimiter(role: MarkRole, state: MarkState) -> Self {
@@ -279,12 +284,11 @@ impl RecTag {
     }
 
     pub const fn is_leaf(self) -> bool {
-        self.0 >= Self::CONTENT.0
+        self.0 >= Self::CONTENT.0 && self.0 != Self::HOST.0
     }
 }
 
 /// Exact 16-byte relative syntax record: the sole syntax IR stored on a piece.
-#[cfg(any(test, feature = "kernel-harness"))]
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct TapeRec {
@@ -296,11 +300,9 @@ pub struct TapeRec {
     pub rule_or_depth: u16,
 }
 
-#[cfg(any(test, feature = "kernel-harness"))]
 const _: () = assert!(core::mem::size_of::<TapeRec>() == 16);
 
 /// Per-piece immutable side table referenced by [`TapeRec::link`] and [`ElemState::aux`].
-#[cfg(any(test, feature = "kernel-harness"))]
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct TapeAux {
     pub states: Box<[ElemState]>,
@@ -310,7 +312,6 @@ pub struct TapeAux {
 }
 
 /// Uniform failure classification for `MarkState` (`Unclosed` vs `Literal`) and `BarrenCache`.
-#[cfg(any(test, feature = "kernel-harness"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Miss {
     /// Input reached piece/host/document border while construct remained completable.
@@ -327,7 +328,6 @@ pub enum DefKey {
 }
 
 /// Definition contributed by a block owner.
-#[cfg(any(test, feature = "kernel-harness"))]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DefRecord {
     pub local_ord: u32,
@@ -336,3 +336,19 @@ pub struct DefRecord {
     pub title: Option<String>,
     pub bounds: Bounds,
 }
+
+/// Action returned by a custom inline rule when probing a slice.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CustomInlineMatch {
+    /// Consumed UTF-8 bytes from the probe cursor.
+    pub consumed: usize,
+    /// Conservative read horizon relative to the inline buffer start.
+    pub read_end: usize,
+    /// Emitted inline literal.
+    pub literal: String,
+    /// Whether to emit as [`crate::ast::Kind::Code`] (`true`) or [`crate::ast::Kind::Text`] (`false`).
+    pub as_code: bool,
+}
+
+/// Pure function pointer for custom inline rules registered in tests or extensions.
+pub type CustomInlineFn = fn(input: &[u8], cursor: usize) -> Result<CustomInlineMatch, usize>;

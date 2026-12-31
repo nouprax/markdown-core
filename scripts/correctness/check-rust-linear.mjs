@@ -20,12 +20,14 @@ const crate = join(repo, "packages/markdown-core-rs");
 const target = process.env.CARGO_TARGET_DIR ?? join(repo, "target");
 const LIMIT = 4.5;
 
-execFileSync(
-    "cargo",
-    ["build", "--release", "--quiet", "--features", "kernel-harness", "--example", "linear", "--target-dir", target],
-    { cwd: crate, stdio: "inherit" }
-);
-const binary = join(target, "release/examples/linear");
+const prebuilt = process.env.MARKDOWN_CORE_LINEAR_BINARY;
+if (!prebuilt) {
+    execFileSync("cargo", ["build", "--release", "--quiet", "--example", "linear", "--target-dir", target], {
+        cwd: crate,
+        stdio: "inherit"
+    });
+}
+const binary = prebuilt ?? join(target, "release/examples/linear");
 const only = new Set(process.argv.slice(2));
 const shapes = execFileSync(binary, { encoding: "utf8" })
     .trim()

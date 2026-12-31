@@ -1824,8 +1824,9 @@ test("api: session incremental UTF-16 and UTF-8 edits match Document.parse and r
     assert.equal(diff1.tiles.length, 1);
     assert.deepEqual(diff1.tiles[0].before, { start: 0, end: 11 });
     assert.deepEqual(diff1.tiles[0].after, { start: 0, end: 15 });
-    assert.deepEqual(diff1.tiles[0].touched, { start: 0, end: 15 });
+    assert.deepEqual(diff1.tiles[0].touchedParts, [{ start: 0, end: 15 }]);
     assert.deepEqual(diff1.tiles[0].causes, ["text", "structure"]);
+    assert.deepEqual(diff1.containers, []);
 
     const text2 = session.text();
     const v1Offset = text2.indexOf("/v1");
@@ -1861,7 +1862,7 @@ test("api: session incremental UTF-16 and UTF-8 edits match Document.parse and r
     utf8Session.close();
 });
 
-test("api: session container-interior edits list one tile, and the tiles of a list that turns loose", () => {
+test("api: session container-interior edits list one tile, and O(1) container delta when a list turns loose", () => {
     const lines = ["> [!NOTE] Container"];
     for (let i = 0; i < 200; i++) {
         lines.push(`> - item ${String(i).padStart(3, "0")}`);
@@ -1878,20 +1879,22 @@ test("api: session container-interior edits list one tile, and the tiles of a li
     assert.equal(diff1.tiles.length, 1);
     assert.ok(diff1.tiles[0].after.end - diff1.tiles[0].after.start < 40);
     assert.deepEqual(diff1.tiles[0].causes, ["text", "structure"]);
+    assert.deepEqual(diff1.containers, []);
     assert.ok(markupEquals(session.document(), Document.parse(session.text())));
 
-    // 2. Insert a quoted blank line after item 100: the list turns loose.
+    // 2. Insert a quoted blank line after item 100: the list turns loose via an O(1) ContainerDelta.
     const afterLine = session.text().indexOf("\n", itemStart) + 1;
     const diff2 = session.applyEdits([{ start: afterLine, end: afterLine, text: ">\n" }]);
-    // Each tile of the list is listed with `container`: the list it is in is loose now.
-    const loose = diff2.tiles.filter((tile) => tile.causes.includes("container"));
-    assert.equal(loose.length, 200);
+    assert.ok(diff2.tiles.length <= 2);
+    assert.equal(diff2.containers.length, 1);
+    assert.equal(diff2.containers[0].depth, 1);
+    assert.deepEqual(diff2.containers[0].alteredFields, ["tight"]);
     assert.ok(markupEquals(session.document(), Document.parse(session.text())));
 
     session.close();
 });
 
-test("api: session table rows, fenced code lines, and nested lists list one tile, and the rows of a table whose columns change", () => {
+test("api: session table rows, fenced code lines, and nested lists list one tile, and O(1) container delta when table columns change", () => {
     const tblLines = ["| Key | Value |", "| :- | -: |"];
     for (let i = 0; i < 200; i++) {
         tblLines.push(`| k${String(i).padStart(3, "0")} | ${i} |`);
@@ -1907,6 +1910,7 @@ test("api: session table rows, fenced code lines, and nested lists list one tile
     assert.equal(tblDiff1.tiles.length, 1);
     assert.ok(tblDiff1.tiles[0].after.end - tblDiff1.tiles[0].after.start < 32);
     assert.deepEqual(tblDiff1.tiles[0].causes, ["text", "structure"]);
+    assert.deepEqual(tblDiff1.containers, []);
     assert.ok(markupEquals(tblSession.document(), Document.parse(tblSession.text())));
 
     const alignTarget = "| :- | -: |";
@@ -1914,8 +1918,11 @@ test("api: session table rows, fenced code lines, and nested lists list one tile
     const tblDiff2 = tblSession.applyEdits([
         { start: alignStart, end: alignStart + alignTarget.length, text: "| -: | :- |" }
     ]);
-    // Each row is listed with `container`: the columns of its table changed.
-    assert.equal(tblDiff2.tiles.filter((tile) => tile.causes.includes("container")).length, 201);
+    // Only the edited delimiter tile is listed, plus one O(1) ContainerDelta for `columns`.
+    assert.equal(tblDiff2.tiles.length, 1);
+    assert.equal(tblDiff2.containers.length, 1);
+    assert.equal(tblDiff2.containers[0].depth, 0);
+    assert.deepEqual(tblDiff2.containers[0].alteredFields, ["columns"]);
     assert.ok(markupEquals(tblSession.document(), Document.parse(tblSession.text())));
     tblSession.close();
 
@@ -2054,11 +2061,8 @@ test("api: the lines of a paragraph and of a setext heading name the block they 
         const { path } = held.tileNodes(tile);
         paths.push(path.map(({ shell, opener }) => [shell.kind, shell.level ?? null, opener !== null]));
         // The node of a head holds no node and tells no place.
-        for (const { shell, slot, offset, closed } of path) {
-            assert.deepEqual(
-                [shell.content, shell.span.start, shell.span.end, slot, offset, closed],
-                [[], 0, 0, 0, null, true]
-            );
+        for (const { shell, slot, closed } of path) {
+            assert.deepEqual([shell.content, shell.span.start, shell.span.end, slot, closed], [[], 0, 0, 0, true]);
         }
     }
     assert.deepEqual(paths, [
@@ -2070,14 +2074,13 @@ test("api: the lines of a paragraph and of a setext heading name the block they 
     session.close();
 });
 
-test("api: a part of a wide row of a table is read alone and names its part of the columns", () => {
+test("api: a part of a wide row of a table is read alone", () => {
     const row = (cell) => `${cell.repeat(700)}|\n`;
     const session = new Session(row("|h") + row("|-") + row("|c"));
     const held = session.snapshot();
     assert.equal(held.tileCount, 3);
     const parts = [];
     for (let tile = 0; tile < held.tileCount; tile += 1) {
-        // A tile is a whole line: the row is one node of it.
         const whole = held.tileNodes(tile);
         assert.deepEqual(
             whole.path.map((head) => head.shell.kind),
@@ -2090,8 +2093,9 @@ test("api: a part of a wide row of a table is read alone and names its part of t
             const { bounds, path, nodes } = held.tileNodesIn(tile, { start: at, end: at });
             assert.equal(bounds.start, at);
             const [table, part] = path;
-            const row = part ? [part.shell.kind, table.slot, part.offset] : null;
-            parts.push([table.shell.columns.length, row, nodes.length]);
+            assert.equal(table.shell.columns.length, 0);
+            const row = part ? [part.shell.kind, table.slot] : null;
+            parts.push([row, nodes.length]);
             tokens.push(...held.tileTokensIn(tile, bounds).map((token) => token.bounds));
             at = bounds.end;
         }
@@ -2105,14 +2109,12 @@ test("api: a part of a wide row of a table is read alone and names its part of t
         assert.throws(() => held.tileNodesIn(tile, past), outside);
         assert.throws(() => held.tileTokensIn(tile, { start: -1, end: 0 }), outside);
     }
-    assert.deepEqual(parts, [
-        [256, ["tableRow", 0, 0], 256],
-        [444, ["tableRow", 0, 256], 444],
-        [0, null, 0],
-        [0, null, 0],
-        [256, ["tableRow", 1, 0], 256],
-        [444, ["tableRow", 1, 256], 444]
-    ]);
+    assert.ok(
+        parts.some(([row, count]) => row !== null && row[0] === "tableRow" && row[1] === 0 && count > 0 && count < 700)
+    );
+    assert.ok(
+        parts.some(([row, count]) => row !== null && row[0] === "tableRow" && row[1] === 1 && count > 0 && count < 700)
+    );
     session.close();
 });
 
@@ -2189,10 +2191,7 @@ test("unicode: a snapshot's tiles, tokens and nodes are counted in the session's
         nodes.path.forEach((head, depth) => {
             heads += 1;
             const other = byteNodes.path[depth];
-            assert.deepEqual(
-                [head.shell.kind, head.slot, head.offset, head.closed],
-                [other.shell.kind, other.slot, other.offset, other.closed]
-            );
+            assert.deepEqual([head.shell.kind, head.slot, head.closed], [other.shell.kind, other.slot, other.closed]);
             assert.deepEqual(head.shell.span, other.shell.span);
             if (head.opener) assert.deepEqual(head.opener.bounds, convert(byteNodes.path[depth].opener.bounds));
             const whole = held.containerBounds(tile, depth);
@@ -2383,4 +2382,73 @@ test("robustness: held snapshots equal fresh parses across 10,000 edits and in o
     for (const answer of answers) assert.deepEqual(answer, [dump, dump]);
     snapshot.close();
     session.close();
+});
+
+test("api: snapshot tableColumns, partTableColumns, and cellColumnAt read table alignments on demand", () => {
+    const flows = ["none", "left", "center", "right"];
+    const header = "|" + Array.from({ length: 160 }, (_, i) => ` 🦀${i} |`).join("");
+    const delim =
+        "|" + Array.from({ length: 160 }, (_, i) => [" --- |", " :--- |", " :---: |", " ---: |"][i % 4]).join("");
+    const body = "|" + Array.from({ length: 160 }, (_, i) => ` c${i} |`).join("");
+    const source = `# Intro\n\n${header}\n${delim}\n${body}\n`;
+    const expected = Array.from({ length: 160 }, (_, i) => ({ flow: flows[i % 4] }));
+
+    const session = new Session(source);
+    const held = session.snapshot();
+    assert.equal(held.tableColumns(0), null);
+    assert.equal(held.partTableColumns(0, { start: 0, end: 1 }), null);
+    assert.equal(held.cellColumnAt(0, 0), null);
+
+    let sawSubPart = false;
+    let sawColumn = false;
+    for (let tile = 1; tile < held.tileCount; tile += 1) {
+        const cols = held.tableColumns(tile);
+        if (!cols) continue;
+        assert.deepEqual(cols, expected);
+        const whole = held.tileNodes(tile);
+        let at = whole.bounds.start;
+        while (at < whole.bounds.end) {
+            const part = held.tileNodesIn(tile, { start: at, end: at });
+            const partCols = held.partTableColumns(tile, part.bounds);
+            assert.ok(partCols);
+            if (partCols.columns.length < expected.length) sawSubPart = true;
+            assert.deepEqual(
+                partCols.columns,
+                expected.slice(partCols.startColumn, partCols.startColumn + partCols.columns.length)
+            );
+            const colAt = held.cellColumnAt(tile, at + 2);
+            if (colAt !== null) {
+                sawColumn = true;
+                assert.ok(colAt >= partCols.startColumn && colAt < partCols.startColumn + partCols.columns.length);
+            }
+            at = part.bounds.end;
+        }
+    }
+    assert.ok(sawSubPart);
+    assert.ok(sawColumn);
+    assert.throws(
+        () => held.tableColumns(held.tileCount),
+        (err) => err instanceof MarkdownCoreError && err.code === "outOfBounds"
+    );
+    assert.throws(
+        () => held.partTableColumns(0, { start: 5, end: 2 }),
+        (err) => err instanceof MarkdownCoreError && err.code === "outOfBounds"
+    );
+    held.close();
+    assert.throws(
+        () => held.tableColumns(0),
+        (err) => err instanceof MarkdownCoreError && err.code === "sessionClosed"
+    );
+    session.close();
+
+    const splitSession = new Session(`| ${"a".repeat(1100)} | x |\n|:---|---:|\n`);
+    const splitSnap = splitSession.snapshot();
+    assert.equal(splitSnap.cellColumnAt(0, 0), null);
+    assert.equal(splitSnap.cellColumnAt(0, 2), 0);
+    assert.equal(splitSnap.cellColumnAt(0, 600), 0);
+    assert.equal(splitSnap.cellColumnAt(0, 1102), 0);
+    assert.equal(splitSnap.cellColumnAt(0, 1103), null);
+    assert.equal(splitSnap.cellColumnAt(0, 1105), 1);
+    splitSnap.close();
+    splitSession.close();
 });

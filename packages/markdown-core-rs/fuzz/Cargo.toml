@@ -15,6 +15,9 @@ honggfuzz = "0.5"
 [dependencies.markdown-core]
 path = ".."
 
+[dependencies.markdown-core-oracle]
+path = "../../markdown-core-oracle"
+
 # Prevent this from interfering with workspaces
 [workspace]
 members = ["."]

@@ -5,14 +5,32 @@ use crate::contract::{
     ElemState, Feature, MarkRole, MarkState, Miss, Phase, RecTag, RuleId, NONE_LINK,
 };
 use crate::kernel::probe::{
-    attach_attrs_to_node, BlockHooks, BlockProbe, BuiltChild, ByteMask, ContOutcome, ElementSpec,
-    FlowKind, InlineNodeAction, LowerView, ProbeOutcome, SemanticHooks,
+    attach_attrs_to_node, BlockHooks, BlockPeerKind, BlockProbe, BuiltChild, ByteMask, ContOutcome,
+    ElementSpec, FlowKind, InlineNodeAction, LowerView, ProbeOutcome, SemanticHooks,
 };
 use crate::util::constant::TAB_SIZE;
 use crate::util::parts::{
     is_blank_range, scan_attributes, scan_directive_label_cur, scan_directive_name, scan_indent_at,
     strip_line_end, LinePos,
 };
+
+const fn peer_kind(state: ElemState) -> BlockPeerKind {
+    BlockPeerKind::FencedBox {
+        closed: (state.flag & 1) != 0,
+    }
+}
+
+fn shell_of(view: &LowerView<'_>, state: ElemState, sealed: bool) -> (Kind, u32, bool) {
+    (
+        Kind::DirectiveBlock {
+            name: view.aux_text(state.aux).unwrap_or("").to_string(),
+            label: None,
+            content: Vec::new(),
+        },
+        1,
+        sealed,
+    )
+}
 
 pub const SPEC: ElementSpec = ElementSpec {
     id: RuleId::DIRECTIVE_CONTAINER,
@@ -23,7 +41,12 @@ pub const SPEC: ElementSpec = ElementSpec {
     before: &[RuleId::DEFINITION_BODY],
     after: &[],
     requires: &[RuleId::DIRECTIVE_LABEL],
-    block: Some(BlockHooks::simple(open, Some(cont))),
+    block: Some(BlockHooks {
+        peer_kind,
+        shell_of: Some(shell_of),
+        retains_tail_blanks: true,
+        ..BlockHooks::simple(open, Some(cont))
+    }),
     inline: None,
     semantic: SemanticHooks {
         lower_block: Some(lower_block),
@@ -152,12 +175,20 @@ fn open(probe: &mut BlockProbe<'_, '_>) -> ProbeOutcome {
             .sink
             .push_parsed_attrs_frame(RuleId::ATTRIBUTES_INLINE, 1, ab, pa);
     }
-    if pos < probe.line_bounds.end {
+    if pos < line_no_eol {
         probe.emit_leaf(
-            Bounds::new(pos, probe.line_bounds.end),
+            Bounds::new(pos, line_no_eol),
+            RecTag::SPACE,
+            0,
+            RuleId::DIRECTIVE_CONTAINER.0,
+        );
+    }
+    if line_no_eol < probe.line_bounds.end {
+        probe.emit_leaf(
+            Bounds::new(line_no_eol, probe.line_bounds.end),
             RecTag::SPACE,
             1,
-            RuleId::DIRECTIVE_CONTAINER.0,
+            0,
         );
     }
     probe.set_out_spaces(0);
@@ -193,7 +224,6 @@ fn cont(probe: &mut BlockProbe<'_, '_>, mut state: ElemState) -> ContOutcome {
         let fence_end = cur.pos();
         if colons >= need_colons && is_blank_range(probe.store, fence_end, line_no_eol) {
             state.flag |= 1;
-            state.word_b = fence_end as u32;
             if start_lp.pos < nb.pos {
                 probe.emit_leaf(
                     Bounds::new(start_lp.pos, nb.pos),

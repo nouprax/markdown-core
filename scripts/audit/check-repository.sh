@@ -49,15 +49,17 @@ fi
 
 large_file_report=$(mktemp)
 trap 'rm -f "$large_file_report"' EXIT
-# The Swift parser framework's universal libraries hold two architectures
-# each and are tracked so SwiftPM consumers of the repository resolve the
-# parser; they have their own 10 MiB limit.
+# The Swift parser framework tracks stripped static libraries per Apple slice
+# (one architecture for iOS device, two architectures each for the macOS and
+# iOS simulator universal libraries) so SwiftPM consumers resolve the parser
+# without a Rust toolchain; they have their own reviewed 6 MiB / 12 MiB limits.
 git ls-files | while IFS= read -r path; do
     [ -f "$path" ] || continue
     size=$(wc -c <"$path" | tr -d ' ')
     limit=5242880
     case "$path" in
-        packages/swift-markdown-core/MarkdownCoreWire.xcframework/*/libmarkdown_core.a) limit=10485760 ;;
+        packages/swift-markdown-core/MarkdownCoreWire.xcframework/ios-arm64/libmarkdown_core.a) limit=6291456 ;;
+        packages/swift-markdown-core/MarkdownCoreWire.xcframework/*/libmarkdown_core.a) limit=12582912 ;;
     esac
     if [ "$size" -gt "$limit" ]; then
         printf '%s (%s bytes, limit %s)\n' "$path" "$size" "$limit"

@@ -267,8 +267,10 @@ static jlong JNICALL native_held_number(
         return (jlong)markdown_core_snapshot_partner_of(snapshot, (uint32_t)first, (uint32_t)second);
     case 5:
         return (jlong)markdown_core_snapshot_container_bounds(snapshot, (uint32_t)first, (uint16_t)second);
-    default:
+    case 6:
         return (jlong)markdown_core_snapshot_unit_at(snapshot, (uint32_t)first);
+    default:
+        return (jlong)markdown_core_snapshot_cell_column_at(snapshot, (uint32_t)first, (uint32_t)second);
     }
 }
 
@@ -303,8 +305,14 @@ static jbyteArray JNICALL native_held_payload(
     case 4:
         message = markdown_core_snapshot_tile_tokens_in(snapshot, (uint32_t)tile, (uint32_t)start, (uint32_t)end);
         break;
-    default:
+    case 5:
         message = markdown_core_snapshot_tile_nodes_in(snapshot, (uint32_t)tile, (uint32_t)start, (uint32_t)end);
+        break;
+    case 6:
+        message = markdown_core_snapshot_table_columns(snapshot, (uint32_t)tile);
+        break;
+    default:
+        message = markdown_core_snapshot_part_table_columns(snapshot, (uint32_t)tile, (uint32_t)start, (uint32_t)end);
         break;
     }
     return message_array(environment, message);

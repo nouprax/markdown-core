@@ -43,7 +43,7 @@ export const lengthOffset = 4;
 /** The byte offset of the u8 status, after the message length. */
 export const statusOffset = 8;
 
-const flows: readonly Flow[] = ["none", "left", "center", "right"];
+export const flows: readonly Flow[] = ["none", "left", "center", "right"];
 const placements: readonly Placement[] = ["embedded", "standalone"];
 const bibModes: readonly BibMode[] = ["normal", "authorInText", "suppressAuthor"];
 const flavors: readonly ListFlavor[] = ["bullet", "ordered"];
@@ -135,7 +135,6 @@ export class Decoder {
         const bounds = this.bounds();
         const heads = this.list(() => ({
             slot: this.u32(),
-            offset: this.optional(() => this.u32()),
             closed: this.bool(),
             opener: this.optional(() => ({ bounds: this.bounds(), headNodes: this.u32() }))
         }));
